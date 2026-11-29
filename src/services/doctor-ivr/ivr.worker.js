@@ -1,5 +1,4 @@
 'use strict';
-const { createHash } = require('node:crypto');
 const { t } = require('../../i18n');
 const ivr = require('./ivr.service');
 const { questionSpeech } = require('./question-speech');
@@ -85,7 +84,7 @@ async function prepare(pool) {
       for (let index = 0; index < content.questions.length; index++) {
         const q = content.questions[index];
         const spoken = questionSpeech(content, q.id);
-        const hash = createHash('sha256').update(spoken).digest('hex');
+        const hash = ivr.questionAudioHash(spoken);
         if (
           (
             await pool.query(

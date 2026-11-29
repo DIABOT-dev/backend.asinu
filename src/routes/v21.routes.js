@@ -1,4 +1,5 @@
 'use strict';
+const { requestedNarrator } = require('../services/voice/narrator');
 const express = require('express'),
   rateLimit = require('express-rate-limit');
 const { requireAuth } = require('../middleware/auth.middleware');
@@ -246,9 +247,11 @@ module.exports = (pool) => {
         req.user.id,
         req.params.id,
         req.query.phase || 'prompt',
-        req.headers['accept-language']
+        req.headers['accept-language'],
+        false,
+        requestedNarrator(req)
       );
-      res.type(result.mime_type || 'audio/wav').send(result.audio_data);
+      res.set('Cache-Control', 'no-store').type(result.mime_type || 'audio/wav').send(result.audio_data);
     })
   );
   r.get(
@@ -260,9 +263,10 @@ module.exports = (pool) => {
         req.params.id,
         'consent',
         req.headers['accept-language'],
-        true
+        true,
+        requestedNarrator(req)
       );
-      res.type(result.mime_type || 'audio/wav').send(result.audio_data);
+      res.set('Cache-Control', 'no-store').type(result.mime_type || 'audio/wav').send(result.audio_data);
     })
   );
   return r;

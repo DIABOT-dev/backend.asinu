@@ -1297,22 +1297,27 @@ async function patientAction(pool, user, id, input, file = null) {
     return serialize(db, await getSession(db, id, user));
   });
 }
-async function questionAudio(pool, user, id, questionId) {
+function questionAudioHash(spoken, voice) {
+  return crypto.createHash('sha256').update(audioVersion('vi', voice)).update('\n').update(spoken).digest('hex');
+}
+async function questionAudio(pool, user, id, questionId, voice) {
   assertEnabled();
   if (questionId.startsWith(answerAudioPrefix))
     throw error('IVR_NOT_FOUND', 'Không tìm thấy câu hỏi.', 404);
   const s = await getSession(pool, id, user);
   await scope(pool, { tenant_id: s.tenant_id, task_id: s.task_id, app_user_id: user });
+  const spoken = questionSpeech(reveal(user, 'question-set', s.content_enc), questionId);
+  if (!spoken) throw error('IVR_NOT_FOUND', 'Không tìm thấy câu hỏi.', 404);
   const item = (
     await pool.query(
-      'SELECT audio_enc,mime_type FROM doctor_ivr_audio_cache WHERE question_set_id=$1 AND question_id=$2',
-      [s.question_set_id, questionId]
+      'SELECT audio_enc,mime_type FROM doctor_ivr_audio_cache WHERE question_set_id=$1 AND question_id=$2 AND content_hash=$3',
+      [s.question_set_id, questionId, questionAudioHash(spoken, voice)]
     )
   ).rows[0];
-  if (!item) throw error('IVR_AUDIO_PENDING', 'Âm thanh đang chuẩn bị.', 503);
+  if (!item) return patientAudio(pool, s, spoken, { voice });
   return { base64: reveal(user, 'tts', item.audio_enc), mimeType: item.mime_type };
 }
-async function answerAudio(pool, user, id, questionId, optionId) {
+async function answerAudio(pool, user, id, questionId, optionId, voice) {
   assertEnabled();
   const session = await getSession(pool, id, user);
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
@@ -1330,9 +1335,9 @@ async function answerAudio(pool, user, id, questionId, optionId) {
     if (!saved.rowCount) throw notFound();
   }
 
-  return patientAudio(pool, session, `Bạn đã chọn: ${option.label}`);
+  return patientAudio(pool, session, `Bạn đã chọn: ${option.label}`, { voice, timeoutMs: 8000 });
 }
-async function closingAudio(pool, user, id) {
+async function closingAudio(pool, user, id, voice) {
   assertEnabled();
   const session = await getSession(pool, id, user);
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
@@ -1346,9 +1351,9 @@ async function closingAudio(pool, user, id) {
   const safety = flagged.rowCount
     ? session.policy?.safety_message || String(process.env.DOCTOR_IVR_SAFETY_MESSAGE || '')
     : '';
-  return patientAudio(pool, session, [content.closing, safety].filter(Boolean).join(' '));
+  return patientAudio(pool, session, [content.closing, safety].filter(Boolean).join(' '), { voice, timeoutMs: 8000 });
 }
-async function replyAudio(pool, user, id) {
+async function replyAudio(pool, user, id, voice) {
   assertEnabled();
   const session = await getSession(pool, id, user);
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
@@ -1358,13 +1363,13 @@ async function replyAudio(pool, user, id) {
   if (typeof reply !== 'string' || !reply.trim())
     throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
   if (!(await mayProcessAi(pool, user))) throw consentError();
-  const recording = await withAiUser(pool, user, () => getSpeechAudio(user, reply, 'vi'));
+  const recording = await withAiUser(pool, user, () => getSpeechAudio(user, reply, 'vi', voice));
   return { base64: recording.audio_data.toString('base64'), mimeType: recording.mime_type };
 }
 
-async function patientAudio(pool, session, spoken) {
+async function patientAudio(pool, session, spoken, { voice, timeoutMs }) {
   const user = session.user_id;
-  const hash = crypto.createHash('sha256').update(audioVersion('vi')).update(spoken).digest('hex');
+  const hash = crypto.createHash('sha256').update(audioVersion('vi', voice)).update(spoken).digest('hex');
   const cacheId = `${answerAudioPrefix}${hash}`;
   const jobKey = `${user}:${hash}`;
   let job = patientAudioJobs.get(jobKey);
@@ -1379,7 +1384,7 @@ async function patientAudio(pool, session, spoken) {
       if (cached) return cached;
 
       const audio = await withAiUser(pool, user, () =>
-        synthesizeText(spoken, 'vi', { timeoutMs: 8000 })
+        synthesizeText(spoken, 'vi', { voice, timeoutMs })
       );
       const raw = audio.audio_data || audio.base64;
       const base64 = Buffer.isBuffer(raw) ? raw.toString('base64') : raw;
@@ -1459,6 +1464,7 @@ module.exports = {
   patientGet,
   patientAction,
   questionAudio,
+  questionAudioHash,
   answerAudio,
   closingAudio,
   replyAudio,

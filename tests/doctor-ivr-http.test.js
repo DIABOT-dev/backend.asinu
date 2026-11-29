@@ -99,10 +99,10 @@ describe('patient IVR HTTP contract with actual authentication and input validat
     ivr.replyAudio.mockResolvedValue(audio);
     expect((await request(app).get(path)).status).toBe(401);
     expect(ivr.replyAudio).not.toHaveBeenCalled();
-    const result = await request(app).get(path).auth(token, { type: 'bearer' });
+    const result = await request(app).get(path).set('X-Asinu-Narrator', 'anh-khoi').auth(token, { type: 'bearer' });
     expect(result.status).toBe(200);
     expect(result.headers['cache-control']).toBe('no-store');
-    expect(ivr.replyAudio).toHaveBeenCalledWith(pool, 1, id);
+    expect(ivr.replyAudio).toHaveBeenCalledWith(pool, 1, id, 'Anh Khôi');
     expect(result.body.data).toEqual(audio);
   });
 });

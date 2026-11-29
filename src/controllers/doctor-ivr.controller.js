@@ -4,6 +4,7 @@ const { t, getLang } = require('../i18n');
 const ivr = require('../services/doctor-ivr/ivr.service');
 const calls = require('../services/doctor-ivr/ivr.calls');
 const policy = require('../services/doctor-ivr/ivr.policy');
+const { requestedNarrator } = require('../services/voice/narrator');
 const uuid = (value) => z.string().uuid().parse(value);
 const previewInput = z
   .object({
@@ -207,7 +208,8 @@ function createDoctorIvrController(pool) {
           pool,
           req.user.id,
           uuid(req.params.id),
-          String(req.params.questionId)
+          String(req.params.questionId),
+          requestedNarrator(req)
         )
       )
     ),
@@ -219,15 +221,16 @@ function createDoctorIvrController(pool) {
           req.user.id,
           uuid(req.params.id),
           req.params.questionId,
-          req.params.optionId
+          req.params.optionId,
+          requestedNarrator(req)
         )
       )
     ),
     closingAudio: handle(async (req, res) =>
-      json(res, await ivr.closingAudio(pool, req.user.id, uuid(req.params.id)))
+      json(res, await ivr.closingAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req)))
     ),
     replyAudio: handle(async (req, res) =>
-      json(res, await ivr.replyAudio(pool, req.user.id, uuid(req.params.id)))
+      json(res, await ivr.replyAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req)))
     ),
     media: handle(async (req, res) => {
       const result = await ivr.media(

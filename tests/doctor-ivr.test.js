@@ -368,6 +368,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     // Reload the worker after spies so every external side effect remains mocked.
     // The service itself stays connected to the same isolated Pool.
     jest.doMock('../src/services/checkin-call/audio.service', () => ({
+      ...jest.requireActual('../src/services/checkin-call/audio.service'),
       synthesizeText: jest.fn(async () => ({
         audio_data: Buffer.from('fixture-tts'),
         mime_type: 'audio/mpeg',
@@ -564,7 +565,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     expect(prefetched).toEqual({ base64: Buffer.from('fixture-tts').toString('base64'), mimeType: 'audio/mpeg' });
     expect(concurrent).toEqual(prefetched);
     expect(synthesizeAudio).toHaveBeenCalledTimes(1);
-    expect(synthesizeAudio).toHaveBeenCalledWith('Bạn đã chọn: Từ hôm trước', 'vi', { timeoutMs: 8000 });
+    expect(synthesizeAudio).toHaveBeenCalledWith('Bạn đã chọn: Từ hôm trước', 'vi', expect.objectContaining({ timeoutMs: 8000 }));
     session = await answer(session, 'q1', 'q1_b');
     expect(session.current_question_id).toBe('q2');
     await expect(load()).resolves.toEqual(prefetched);
@@ -582,7 +583,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     ]);
     await expect(ivr.closingAudio(pool, 2, id)).rejects.toMatchObject({ statusCode: 404 });
     await expect(ivr.closingAudio(pool, 1, id)).resolves.toEqual(prefetched);
-    expect(synthesizeAudio).toHaveBeenLastCalledWith(`${questions.closing} ${safety}`, 'vi', { timeoutMs: 8000 });
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(`${questions.closing} ${safety}`, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
   });
   test('private templates remain encrypted and feature flag stops new sessions', async () => {
     await invoke('template', { content: clone(content()), name: 'Mẫu riêng' });

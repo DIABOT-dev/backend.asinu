@@ -119,7 +119,7 @@ function splitConclusionText(text, language = 'vi') {
   return result;
 }
 
-async function synthesizeConclusion(text, language, version) {
+async function synthesizeConclusion(text, language, version, voice) {
   if (!text || text.length > MAX_CONCLUSION_TEXT_LENGTH) {
     throw Object.assign(new Error('Invalid conclusion text length'), {
       statusCode: 400,
@@ -144,6 +144,7 @@ async function synthesizeConclusion(text, language, version) {
           await synthesisSlot(deadline, async () => {
             const data = await audio.synthesizeText(segments[index], language, {
               timeoutMs: deadline - Date.now(),
+              voice,
             });
             recordingVersions.add(data.audio_version);
             const mp3 = data.mime_type === 'audio/mpeg' ? data : await encodeMp3(data.audio_data);
@@ -166,13 +167,13 @@ async function synthesizeConclusion(text, language, version) {
   return { ...complete, audio_version: [...recordingVersions][0] || version };
 }
 
-async function getSpeechAudio(userId, input, requestedLanguage = 'vi') {
+async function getSpeechAudio(userId, input, requestedLanguage = 'vi', voice) {
   if (!Number.isSafeInteger(Number(userId)) || Number(userId) <= 0) {
     throw Object.assign(new Error('Recipient is required'), { statusCode: 401 });
   }
   const language = audio.normalizeLanguage(requestedLanguage);
   const text = normalizeCheckinSpeech(input, language).normalize('NFC').replace(/\s+/g, ' ').trim();
-  const version = audio.audioVersion(language);
+  const version = audio.audioVersion(language, voice);
   const key = createHash('sha256')
     .update(JSON.stringify([String(userId), language, version, text]))
     .digest('hex');
@@ -188,7 +189,7 @@ async function getSpeechAudio(userId, input, requestedLanguage = 'vi') {
   let job = pending.get(key);
   if (!job) {
     if (pending.size >= MAX_PENDING_RECORDINGS) throw unavailable('Conclusion synthesis is busy');
-    job = synthesizeConclusion(text, language, version).then((data) => {
+    job = synthesizeConclusion(text, language, version, voice).then((data) => {
       const size = data.audio_data.length;
       if (data.audio_version === version && size <= MAX_CACHE_BYTES) {
         while (recordings.size >= 64 || cacheBytes + size > MAX_CACHE_BYTES) {
@@ -210,8 +211,8 @@ async function getSpeechAudio(userId, input, requestedLanguage = 'vi') {
   }
 }
 
-function getConclusionAudio(userId, input, requestedLanguage = 'vi') {
-  return getSpeechAudio(userId, conclusionText(input, requestedLanguage), requestedLanguage);
+function getConclusionAudio(userId, input, requestedLanguage = 'vi', voice) {
+  return getSpeechAudio(userId, conclusionText(input, requestedLanguage), requestedLanguage, voice);
 }
 
 async function prepareConclusionAudio(userId, result, language, waitMs = PREWARM_WAIT_MS) {

@@ -303,7 +303,7 @@ async function userNotice(pool, attemptId, userId, requestedLanguage = 'vi') {
   return notice;
 }
 
-async function userAudio(pool, attemptId, userId, key, lang = 'vi', expectedVersion) {
+async function userAudio(pool, attemptId, userId, key, lang = 'vi', expectedVersion, voice) {
   const notice = await userNotice(pool, attemptId, userId, lang);
   if (expectedVersion && expectedVersion !== notice.version) {
     throw Object.assign(new Error('Notice changed'), {
@@ -317,14 +317,14 @@ async function userAudio(pool, attemptId, userId, key, lang = 'vi', expectedVers
       statusCode: 404,
       i18nKey: 'checkinCall.error.unknown_audio',
     });
-  const version = audio.audioVersion(lang);
+  const version = audio.audioVersion(lang, voice);
   const hash = createHash('sha256')
     .update(`${userId}:${attemptId}:${lang}:${version}:${text}`)
     .digest('hex');
   const stored = recordings.get(hash);
   if (stored?.expires > Date.now()) return stored.data;
   if (inFlight.has(hash)) return inFlight.get(hash);
-  const task = audio.synthesizeText(text, lang).then((data) => {
+  const task = audio.synthesizeText(text, lang, { voice }).then((data) => {
     // A config change during synthesis must not populate the old cache key.
     if (data.audio_version !== version) return data;
     if (recordings.size >= 64) recordings.delete(recordings.keys().next().value);

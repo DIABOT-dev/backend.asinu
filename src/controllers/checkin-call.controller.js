@@ -7,6 +7,7 @@ const personalization = require('../services/checkin-call/personalization.servic
 const nativeActions = require('../services/checkin-call/native-action.service');
 const { createAttemptToken } = require('../services/checkin-call/access.service');
 const { getLang, t } = require('../i18n');
+const { requestedNarrator } = require('../services/voice/narrator');
 
 function respond(req, res, error) {
   const status = error.statusCode || 500;
@@ -69,11 +70,12 @@ function createCheckinCallController(pool) {
     getAudioConfig: handle(async (req, res) => {
       res.set('Cache-Control', 'no-store');
       const language = getLang(req);
+      const voice = requestedNarrator(req);
       return res.json({
         ok: true,
-        version: audio.audioVersion(language),
+        version: audio.audioVersion(language, voice),
         language,
-        mimeType: audio.audioMimeType(language),
+        mimeType: audio.audioMimeType(language, voice),
       });
     }),
     declineNativeCall: handle(async (req, res) => {
@@ -107,7 +109,8 @@ function createCheckinCallController(pool) {
         req.user.id,
         req.params.key,
         getLang(req),
-        req.get('X-Checkin-Notice-Version')
+        req.get('X-Checkin-Notice-Version'),
+        requestedNarrator(req)
       );
       return res.json(publicAudio(data));
     }),
@@ -150,12 +153,12 @@ function createCheckinCallController(pool) {
     }),
     getAudio: handle(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      const data = await audio.getAudio(pool, req.params.key, getLang(req));
+      const data = await audio.getAudio(pool, req.params.key, getLang(req), requestedNarrator(req));
       return res.json(publicAudio(data));
     }),
     synthesizeConclusion: handle(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      const data = await getConclusionAudio(req.user.id, req.body?.text, getLang(req));
+      const data = await getConclusionAudio(req.user.id, req.body?.text, getLang(req), requestedNarrator(req));
       return res.json(publicAudio(data));
     }),
     getAttempt: handle(async (req, res) => {
@@ -169,7 +172,7 @@ function createCheckinCallController(pool) {
     }),
     getFamilyAudio: handle(async (req, res) => {
       res.set('Cache-Control', 'no-store');
-      const data = await service.getFamilyAudio(pool, req.params.id, req.user.id, getLang(req));
+      const data = await service.getFamilyAudio(pool, req.params.id, req.user.id, getLang(req), requestedNarrator(req));
       return res.json(publicAudio(data));
     }),
     answerEpisode: handle(async (req, res) => {

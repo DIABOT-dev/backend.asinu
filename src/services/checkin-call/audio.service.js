@@ -3,10 +3,10 @@ const { createHash } = require('crypto');
 const { t } = require('../../i18n');
 const { synthesizeSpeech, voiceMimeType } = require('../voice/vieneu.service');
 const { encodeMp3 } = require('../voice/mp3.service');
+const { TUAN_ANH_VOICE: DEFAULT_ASINU_VOICE } = require('../voice/narrator');
 const { VI_SPEECH_REVISION, normalizeCheckinSpeech } = require('./speech-text');
 
 const MAX_DYNAMIC_TEXT_LENGTH = 1600;
-const DEFAULT_ASINU_VOICE = 'clone_b935a451-7d65-4b73-a083-d46e56c47d4f';
 
 const AUDIO_KEYS = Object.freeze([
   'user_prompt',
@@ -53,8 +53,7 @@ function synthesisTimeoutMs() {
 }
 
 function voiceForLanguage() {
-  // One Asinu Tuấn Anh identity for all prompts/locales. Language still
-  // versions the transcript/cache, but must not select another narrator.
+  // Requests without a saved narrator keep the configured Asinu default.
   return process.env.VIENEU_VOICE?.trim() || DEFAULT_ASINU_VOICE;
 }
 
@@ -86,8 +85,8 @@ function audioVersion(requestedLanguage = 'vi', selectedVoice) {
     .digest('hex');
 }
 
-function audioMimeType(requestedLanguage = 'vi') {
-  return deliveryMimeType(voiceForLanguage(normalizeLanguage(requestedLanguage)));
+function audioMimeType(requestedLanguage = 'vi', voice) {
+  return deliveryMimeType(voice ?? voiceForLanguage(normalizeLanguage(requestedLanguage)));
 }
 
 async function requestSpeech(phrase, voice, version, timeoutMs = synthesisTimeoutMs()) {
@@ -114,7 +113,7 @@ async function synthesizeText(input, requestedLanguage = 'vi', options = {}) {
   if (phrase.length > MAX_DYNAMIC_TEXT_LENGTH) {
     throw audioError('Conclusion text is too long', 400, 'checkinCall.error.conclusion_too_long');
   }
-  const voice = voiceForLanguage(language);
+  const voice = options.voice ?? voiceForLanguage(language);
   if (!voice) {
     throw audioError(
       'TTS voice is not configured for this language',
@@ -128,12 +127,13 @@ async function synthesizeText(input, requestedLanguage = 'vi', options = {}) {
   return requestSpeech(phrase, voice, audioVersion(language, voice), timeoutMs);
 }
 
-async function getAudio(pool, key, requestedLanguage = 'vi') {
+async function getAudio(pool, key, requestedLanguage = 'vi', selectedVoice) {
   const language = normalizeLanguage(requestedLanguage);
   const phrase = normalizeCheckinSpeech(PHRASES[key]?.[language], language);
   if (!phrase) throw audioError('Unknown audio key', 404, 'checkinCall.error.unknown_audio');
-  const voice = voiceForLanguage(language);
-  const localizedAudioKey = language + ':' + key;
+  const defaultVoice = voiceForLanguage(language);
+  const voice = selectedVoice ?? defaultVoice;
+  const localizedAudioKey = voice === defaultVoice ? language + ':' + key : language + ':' + key + ':' + voice;
   const version = audioVersion(language, voice);
   const hash = createHash('sha256')
     .update(version + '\n' + phrase)

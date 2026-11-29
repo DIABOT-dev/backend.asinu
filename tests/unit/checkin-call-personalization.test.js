@@ -301,7 +301,7 @@ test('personalized synthesis matches the displayed version and coalesces concurr
   ]);
   expect(first).toBe(second);
   expect(audio.synthesizeText).toHaveBeenCalledTimes(1);
-  expect(audio.synthesizeText).toHaveBeenCalledWith(notice.prompts.user_prompt, 'vi');
+  expect(audio.synthesizeText).toHaveBeenCalledWith(notice.prompts.user_prompt, 'vi', { voice: undefined });
   await expect(service.userAudio(pool, 'attempt', 7, 'toString')).rejects.toMatchObject({
     statusCode: 404,
   });

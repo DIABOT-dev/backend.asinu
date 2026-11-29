@@ -148,6 +148,7 @@ describe('check-in call HTTP routes', () => {
     const result = await request(app)
       .get('/checkin-call/attempts/own/user-audio/user_prompt')
       .set('X-Checkin-Notice-Version', 'snapshot')
+      .set('X-Asinu-Narrator', 'anh-khoi')
       .set('accept-language', 'vi')
       .expect(200);
     expect(result.body).toEqual({
@@ -162,7 +163,8 @@ describe('check-in call HTTP routes', () => {
       7,
       'user_prompt',
       'vi',
-      'snapshot'
+      'snapshot',
+      'Anh Khôi'
     );
   });
 
@@ -215,8 +217,8 @@ describe('check-in call HTTP routes', () => {
 
   test('audio metadata is locale-specific, authenticated and never HTTP cached', async () => {
     const response = await request(app).get('/checkin-call/audio-config')
-      .set('accept-language', 'en').expect(200);
-    expect(audio.audioVersion).toHaveBeenCalledWith('en');
+      .set('accept-language', 'en').set('X-Asinu-Narrator', 'ngoc-lan').expect(200);
+    expect(audio.audioVersion).toHaveBeenCalledWith('en', 'Ngọc Lan');
     expect(response.body).toEqual({ ok: true, version: 'voice-v1', language: 'en', mimeType: 'audio/mpeg' });
     expect(response.headers['cache-control']).toBe('no-store');
     expect(router.stack.find((layer) => layer.name === 'requireAuth')).toBeDefined();
@@ -247,7 +249,7 @@ describe('check-in call HTTP routes', () => {
       .get('/checkin-call/attempts/attempt-1/family-audio')
       .set('accept-language', 'en')
       .expect(200);
-    expect(service.getFamilyAudio).toHaveBeenCalledWith(pool, 'attempt-1', 7, 'en');
+    expect(service.getFamilyAudio).toHaveBeenCalledWith(pool, 'attempt-1', 7, 'en', undefined);
     expect(response.body).toEqual({
       ok: true,
       mimeType: 'audio/mpeg',

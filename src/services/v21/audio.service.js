@@ -33,7 +33,7 @@ function phrase(phase, lang = 'vi') {
   if (!PHRASES[phase]) throw c.error('MED_AUDIO_PHASE_INVALID');
   return PHRASES[phase][String(lang).toLowerCase().startsWith('en') ? 'en' : 'vi'];
 }
-async function getAudio(db, user, id, phase, lang = 'vi', consent = false) {
+async function getAudio(db, user, id, phase, lang = 'vi', consent = false, voice) {
   c.uuid.parse(id);
   await c.assertFeature(db, user, 'medication');
   const row = consent
@@ -55,7 +55,7 @@ async function getAudio(db, user, id, phase, lang = 'vi', consent = false) {
   // No names, schedule, photo, free text, or medication details go to TTS.
   const language = String(lang).toLowerCase().startsWith('en') ? 'en' : 'vi';
   try {
-    return await withPublicAiTemplate(() => cache.getConclusionAudio(user, text, language));
+    return await withPublicAiTemplate(() => cache.getConclusionAudio(user, text, language, voice));
   } catch (error) {
     const fs = require('node:fs/promises'),
       path = require('node:path');

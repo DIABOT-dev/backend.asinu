@@ -783,14 +783,14 @@ async function getAttempt(pool, attemptId, userId, lang = 'vi') {
   return attempt;
 }
 
-async function getFamilyAudio(pool, attemptId, userId, lang = 'vi') {
+async function getFamilyAudio(pool, attemptId, userId, lang = 'vi', voice) {
   // Authorize the exact attempt before exposing identity or requesting TTS.
   const attempt = await getAttempt(pool, attemptId, userId, lang);
   if (!attempt || attempt.target_role !== 'FAMILY') {
     throw serviceError('Family attempt not found', 404, 'checkinCall.error.attempt_not_found');
   }
   const language = String(lang).startsWith('en') ? 'en' : 'vi';
-  const version = audioVersion(language);
+  const version = audioVersion(language, voice);
   const hash = createHash('sha256')
     .update(
       JSON.stringify([attemptId, userId, language, version, attempt.family_notice.audio_text])
@@ -800,7 +800,7 @@ async function getFamilyAudio(pool, attemptId, userId, lang = 'vi') {
   if (stored?.expires > Date.now()) return stored.data;
   let pending = familySynthesis.get(hash);
   if (!pending) {
-    pending = withAiUser(pool, attempt[audioDataOwner], () => synthesizeText(attempt.family_notice.audio_text, language)).then((data) => {
+    pending = withAiUser(pool, attempt[audioDataOwner], () => synthesizeText(attempt.family_notice.audio_text, language, { voice })).then((data) => {
       if (data.audio_version === version) {
         if (familyRecordings.size >= 64)
           familyRecordings.delete(familyRecordings.keys().next().value);
