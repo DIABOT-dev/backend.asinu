@@ -275,15 +275,15 @@ test('patient summaries use the declared profile, intake and recorded answers of
   const request = callTextAi.mock.calls[0][0];
   const payload = JSON.parse(request.prompt);
 
-  expect(payload.request).toContain('selected patient for the consultant');
-  expect(payload.request).toContain('third person');
-  expect(payload.request).toContain('recorded medicines and allergies');
-  expect(payload.request).toContain('do not repeat these rows');
-  expect(payload.request).toContain('each unresolved point once');
-  expect(payload.request).toContain('date of that intake or message');
-  expect(payload.request).toContain('A reminder log does not confirm current medication use');
-  expect(payload.request).toContain('reference-only');
-  expect(payload.request).toContain('never be sent to the patient');
+  expect(payload.request).toContain('patient-summary skill');
+  expect(request.system).toContain('concise, third-person handover');
+  expect(request.system).toContain('Treat a later IVR answer as newer evidence');
+  expect(request.system).toContain('put the current concern and latest reported findings first');
+  expect(request.system).toContain('Put each unresolved point once');
+  expect(request.system).toContain('Keep those rows and unrelated daily habits out');
+  expect(request.system).toContain('A medication reminder does not confirm');
+  expect(request.system).toContain('reference-only for the consultant');
+  expect(request.system).not.toContain('PATIENT-FACING VOICE');
   expect(payload.patient_record.observations).toHaveProperty('blood_pressure');
   expect(payload.patient_record.observations).toHaveProperty('medications');
   expect(payload.patient_record.profile).toEqual(current.profile);

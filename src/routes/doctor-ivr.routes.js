@@ -49,6 +49,7 @@ module.exports = function doctorIvrRoutes(pool) {
   router.get('/ivr/sessions/:id/audio/:questionId', requireAuth, controller.questionAudio);
   router.get('/ivr/sessions/:id/audio/:questionId/answers/:optionId', requireAuth, controller.answerAudio);
   router.get('/ivr/sessions/:id/closing-audio', requireAuth, controller.closingAudio);
+  router.get('/ivr/sessions/:id/reply-audio', requireAuth, controller.replyAudio);
   router.get('/ivr/media/:id', controller.media);
   return router;
 };

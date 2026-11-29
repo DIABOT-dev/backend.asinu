@@ -1,5 +1,8 @@
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
 const { withAiUser } = require('../ai/ai-consent.service');
 const { callTextAi } = require('../ai/ai.service');
+const { isAiTimeout } = require('../ai/checkin-wait-policy.service');
 const { logAiInteraction } = require('../ai/ai-logger.service');
 const { filterAiOutput } = require('../ai/ai-safety.service');
 const { getRedFlags } = require('../checkin/emergency-detector');
@@ -42,7 +45,12 @@ const {
 } = require('./doctor-dialogue');
 
 const PROMPT_VERSION = 'doctor-copilot-2026-11-16.11';
-const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-11-26.1';
+const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-11-28.1';
+const PATIENT_SUMMARY_TIMEOUT_MS = 120_000;
+const patientSummarySkill = readFileSync(
+  join(__dirname, 'doctor-skills', 'patient-summary', 'SKILL.md'),
+  'utf8'
+).trim();
 const OUTPUT_SCHEMA_VERSION = 'doctor-copilot-output-v1';
 
 const buildSystemPrompt = ({ locale, touchpoint, intent = 'clinical', communicationStyle }) =>
@@ -100,6 +108,9 @@ const integrationError = (statusCode, code, message) => {
   return error;
 };
 
+const patientSummaryTimeout = () =>
+  integrationError(504, 'DOCTOR_AI_SUMMARY_TIMEOUT', 'The health summary did not finish in time.');
+
 const limitContextText = (value, maximum) => {
   const text = String(value || '');
   if (text.length <= maximum) return text;
@@ -119,14 +130,7 @@ const removeHistoricalConversation = (markdown) => {
 };
 
 const touchpointInstruction = {
-  patient_summary:
-    [
-      'Prepare an overview of the selected patient for the consultant. Use the complete consultation conversation from the first message through the latest exchange, the submitted intake and screening, and the patient answers in ivr_intake including transcribed questions or concerns. In clinical_summary, use the third person and cover each distinct concern, changes over time, findings confirmed in conversation and any specialist advice actually given. Attribute each report to its source. When an intake or dated message says “today”, anchor it to the date of that intake or message in Asia/Ho_Chi_Minh.',
-      'Read all the declared health profile fields in patient_record and integrate relevant history, medicines, allergies, measurements and habits with the current concern. The interface already lists the recorded medicines and allergies, declared history, and latest blood pressure and glucose with their dates, so do not repeat these rows verbatim. Include additional details and any corrections revealed in this consultation. Distinguish declarations from dated observations, and an unanswered question or unavailable recording from a denial.',
-      'Put each unresolved point once in missing_data. Keep actual contradictions in conflicts and use uncertainties only for a distinct limitation that cannot be expressed as a missing fact. Do not repeat a gap from deterministic_tools.missing_data in any model field. Combine questions about current medicine, indication and dose into one point when all are unknown.',
-      'A negative choice on an intake only applies to the listed options. Leave individual symptoms unknown when the options are not documented. A reminder log does not confirm current medication use, indication or actual dose. An empty allergy record does not confirm absence of allergies. Do not add diagnoses or reference knowledge as patient facts.',
-      'Keep patient_reply, follow_up_draft, clarifying_questions and clinical_rationale empty. This overview is reference-only and must never be sent to the patient.',
-    ].join('\n'),
+  patient_summary: 'Summarize this consultation using the patient-summary skill.',
   abnormal_trends:
     'Summarize abnormal measurements and meaningful trends. Separate deterministic rule findings from model interpretation. Do not diagnose.',
   suggested_questions:
@@ -608,6 +612,8 @@ const buildPromptConversation = (context) => {
 
 const createDoctorAiAssist = async (pool, input) => {
   const startedAt = Date.now();
+  const isPatientSummary = input.touchpoint === 'patient_summary';
+  const summaryDeadline = isPatientSummary ? startedAt + PATIENT_SUMMARY_TIMEOUT_MS : null;
   const context = await loadDoctorClinicalContext(pool, input);
   const ruleFindings = evaluateClinicalRules(input.clinical_support.rules, context);
   const questionPlan = buildQuestionPlan({ context, locale: input.locale });
@@ -631,7 +637,7 @@ const createDoctorAiAssist = async (pool, input) => {
     touchpoint: input.touchpoint,
     request: touchpointInstruction[input.touchpoint],
     recent_conversation: buildPromptConversation(context),
-    ...(input.touchpoint === 'patient_summary' ? {
+    ...(isPatientSummary ? {
       consultation_intake: { answers: context.clinical_intake ?? null, screening: context.legal_screening ?? null },
       ivr_intake: context.ivr_intake || [],
     } : {}),
@@ -733,11 +739,13 @@ const createDoctorAiAssist = async (pool, input) => {
       const modelRequest = {
         system:
           dialogue?.system ||
-          buildSystemPrompt({
-            ...input,
-            intent: conversationIntent(context),
-            communicationStyle,
-          }),
+          (isPatientSummary
+            ? patientSummarySkill
+            : buildSystemPrompt({
+                ...input,
+                intent: conversationIntent(context),
+                communicationStyle,
+              })),
         prompt: JSON.stringify(promptPayload),
         ...(dialogue ? { messages: dialogue.messages, preserveMessageRoles: true } : {}),
         ...(requestedModel ? { model: requestedModel } : {}),
@@ -753,7 +761,15 @@ const createDoctorAiAssist = async (pool, input) => {
       let attempt = 0;
       for (;;) {
         try {
-          response = await withAiUser(pool, input.app_user_id, () => callTextAi(modelRequest));
+          const remainingMs = summaryDeadline === null ? null : summaryDeadline - Date.now();
+          if (remainingMs !== null && remainingMs <= 0) throw patientSummaryTimeout();
+          const request =
+            remainingMs === null
+              ? modelRequest
+              : { ...modelRequest, timeoutMs: remainingMs, maxRetries: 0 };
+          response = await withAiUser(pool, input.app_user_id, () => callTextAi(request));
+          if (summaryDeadline !== null && Date.now() >= summaryDeadline)
+            throw patientSummaryTimeout();
           lastResponse = response;
           usage.prompt += Math.max(0, Number(response.usage?.prompt) || 0);
           usage.completion += Math.max(0, Number(response.usage?.completion) || 0);
@@ -845,7 +861,7 @@ const createDoctorAiAssist = async (pool, input) => {
       usage: { input_tokens: inputTokens, output_tokens: outputTokens },
       latency_ms: latencyMs,
       prompt_version:
-        input.touchpoint === 'patient_summary' ? PATIENT_SUMMARY_PROMPT_VERSION : PROMPT_VERSION,
+        isPatientSummary ? PATIENT_SUMMARY_PROMPT_VERSION : PROMPT_VERSION,
       output_schema_version: OUTPUT_SCHEMA_VERSION,
       policy_version: input.clinical_support.policy_version,
       retrieval: {
@@ -901,6 +917,7 @@ const createDoctorAiAssist = async (pool, input) => {
       error: error instanceof Error ? error.message : 'Unknown clinical AI error',
     });
     if (error?.statusCode) throw error;
+    if (summaryDeadline !== null && isAiTimeout(error)) throw patientSummaryTimeout();
     if (error?.code === 'NINEROUTER_HTTP_ERROR' && error.status === 403) {
       throw integrationError(
         503,

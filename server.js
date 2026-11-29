@@ -220,6 +220,7 @@ const GLOBAL_ERROR_MESSAGE_KEYS = {
   DOCTOR_AI_INVALID_RESPONSE: 'error.service_unavailable',
   DOCTOR_AI_CITATION_INVALID: 'error.service_unavailable',
   DOCTOR_AI_PROVIDER_UNAVAILABLE: 'error.service_unavailable',
+  DOCTOR_AI_SUMMARY_TIMEOUT: 'error.doctor_ai_summary_timeout',
   IVR_GENERATION_FAILED: 'doctor_ivr.generation_failed',
   IVR_GENERATION_TIMEOUT: 'doctor_ivr.generation_timeout',
   IVR_SUPPLEMENT_DURATION_LIMIT: 'doctor_ivr.supplement_duration_limit',

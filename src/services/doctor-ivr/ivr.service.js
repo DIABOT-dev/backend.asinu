@@ -8,6 +8,7 @@ const { inspectRecording } = require('./recording');
 const { isAudioBuffer } = require('../../middleware/upload.middleware');
 const { questionSpeech, spokenQuestion } = require('./question-speech');
 const { audioVersion, synthesizeText } = require('../checkin-call/audio.service');
+const { getSpeechAudio } = require('../checkin-call/conclusion-audio.service');
 const { questionSetChanges } = require('./question-set.diff');
 const { patientPolicy, nextEvening, nextCallTime, questionFingerprint } = require('./ivr.policy');
 const { reportFlags, asksForMoreInformation } = require('./content-quality');
@@ -25,7 +26,7 @@ const {
   insertIvrQuestionMessage,
 } = require('../integrations/doctor-messaging.service');
 const { broadcastChatEvent, broadcastIvrInvitationChange } = require('../integrations/doctor-chat-realtime');
-const { hasAiConsent: mayProcessAi, withAiUser } = require('../ai/ai-consent.service');
+const { consentError, hasAiConsent: mayProcessAi, withAiUser } = require('../ai/ai-consent.service');
 const { callTextAi } = require('../ai/ai.service');
 const { getWhisperTranscription } = require('../ai/providers/openai');
 const { isAiTimeout } = require('../ai/checkin-wait-policy.service');
@@ -1347,6 +1348,20 @@ async function closingAudio(pool, user, id) {
     : '';
   return patientAudio(pool, session, [content.closing, safety].filter(Boolean).join(' '));
 }
+async function replyAudio(pool, user, id) {
+  assertEnabled();
+  const session = await getSession(pool, id, user);
+  await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
+  if (!['replied', 'closed'].includes(session.status))
+    throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
+  const reply = reveal(user, 'reply', session.reply_enc);
+  if (typeof reply !== 'string' || !reply.trim())
+    throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
+  if (!(await mayProcessAi(pool, user))) throw consentError();
+  const recording = await withAiUser(pool, user, () => getSpeechAudio(user, reply, 'vi'));
+  return { base64: recording.audio_data.toString('base64'), mimeType: recording.mime_type };
+}
+
 async function patientAudio(pool, session, spoken) {
   const user = session.user_id;
   const hash = crypto.createHash('sha256').update(audioVersion('vi')).update(spoken).digest('hex');
@@ -1446,5 +1461,6 @@ module.exports = {
   questionAudio,
   answerAudio,
   closingAudio,
+  replyAudio,
   media,
 };

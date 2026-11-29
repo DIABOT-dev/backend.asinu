@@ -7,14 +7,50 @@ const patientTurns = (context) => {
     initial?.message &&
     !turns.some((turn) => turn.role === 'patient' && turn.message === initial.message)
   )
-    turns.unshift({ role: 'patient', message: initial.message });
+    turns.unshift({ role: 'patient', message: initial.message, created_at: initial.created_at });
   const latest = context.latest_patient_message;
   if (
     latest?.message &&
     !turns.some((turn) => turn.role === 'patient' && turn.message === latest.message)
   )
-    turns.push({ role: 'patient', message: latest.message });
+    turns.push({ role: 'patient', message: latest.message, created_at: latest.created_at });
   return turns;
+};
+
+const patientEvidence = (context) => {
+  const turns = patientTurns(context);
+  const chat = turns.flatMap((turn, index) => {
+    if (turn.role !== 'patient') return [];
+    const previous = turns[index - 1];
+    return [
+      {
+        answer: turn.message,
+        question: previous?.role === 'doctor' ? previous.message : '',
+        time: Date.parse(turn.created_at) || 0,
+      },
+    ];
+  });
+  const ivr = (context.ivr_intake || []).flatMap((round) =>
+    (round.answers || []).flatMap((response) => {
+      if (
+        response.skipped ||
+        response.needs_review ||
+        !['option', 'voice'].includes(response.answer_type) ||
+        (response.answer_type === 'voice' && response.stt_status !== 'done') ||
+        typeof response.answer !== 'string' ||
+        !response.answer.trim()
+      )
+        return [];
+      return [
+        {
+          answer: response.answer,
+          question: typeof response.question === 'string' ? response.question : '',
+          time: Date.parse(response.answered_at) || 0,
+        },
+      ];
+    })
+  );
+  return ivr.length ? [...ivr, ...chat].sort((a, b) => a.time - b.time) : chat;
 };
 
 const noMedicines =
@@ -49,7 +85,7 @@ const isUnasserted = (text) =>
   );
 const singleNauseaQuestion = (text) =>
   nauseaTopic.test(text) &&
-  !/sốt|nôn|ói|vomit|fever|thuốc|dị ứng|\bhay\b|\bor\b/iu.test(
+  !/sốt|nôn|ói|vomit|fever|thuốc|dị ứng|\s(?:và|hay|hoặc)\s|\b(?:and|or)\b/iu.test(
     text.replace(/buồn nôn|nausea|nauseous/giu, '')
   );
 const nauseaStateIn = (text) => {
@@ -60,17 +96,13 @@ const nauseaStateIn = (text) => {
   }
   return state;
 };
-const nauseaState = (context) => {
-  const turns = patientTurns(context);
+const nauseaState = (evidence) => {
   let state = 'unknown';
-  for (let index = 0; index < turns.length; index += 1) {
-    const turn = turns[index];
-    if (turn.role !== 'patient') continue;
-    if (nauseaTopic.test(turn.message)) state = nauseaStateIn(turn.message);
-    const previous = turns[index - 1];
-    if (previous?.role === 'doctor' && singleNauseaQuestion(previous.message)) {
-      if (shortDenial.test(turn.message)) state = 'absent';
-      if (/^(?:dạ\s+)?(?:có|yes)(?:\s+ạ)?[.!\s]*$/iu.test(turn.message)) state = 'present';
+  for (const { answer, question } of evidence) {
+    if (nauseaTopic.test(answer)) state = nauseaStateIn(answer);
+    if (singleNauseaQuestion(question)) {
+      if (shortDenial.test(answer)) state = 'absent';
+      if (/^(?:dạ\s+)?(?:có|yes)(?:\s+ạ)?[.!\s]*$/iu.test(answer)) state = 'present';
     }
   }
   return state;
@@ -89,14 +121,10 @@ const mealPainState = (text) => {
   return state;
 };
 const documentedFacts = (context) => {
-  const turns = patientTurns(context);
+  const evidence = patientEvidence(context);
   let noCurrentMedicines = false;
   let painAfterMeals = false;
-  for (let index = 0; index < turns.length; index += 1) {
-    const turn = turns[index];
-    if (turn.role !== 'patient') continue;
-    const text = turn.message;
-    const previous = turns[index - 1];
+  for (const { answer: text, question } of evidence) {
     // An explicitly separate allergy clause does not make the preceding
     // medication answer uncertain: "no medicines, unsure about allergies".
     for (const clause of clauses(text).flatMap((part) =>
@@ -106,19 +134,16 @@ const documentedFacts = (context) => {
         noCurrentMedicines = !uncertainty.test(clause) && noMedicines.test(clause);
     }
     if (
-      previous?.role === 'doctor' &&
       shortDenial.test(text) &&
-      /(?:đang|hiện).{0,15}(?:dùng|uống).{0,10}thuốc|taking.{0,15}medication/iu.test(
-        previous.message
-      ) &&
-      !/giảm đau|painkiller|dị ứng|allerg|bệnh nền|\bvà\b|\band\b/iu.test(previous.message) &&
-      (previous.message.match(/[?？]/gu) || []).length <= 1
+      /(?:đang|hiện).{0,15}(?:dùng|uống).{0,10}thuốc|taking.{0,15}medication/iu.test(question) &&
+      !/giảm đau|painkiller|dị ứng|allerg|bệnh nền|\bvà\b|\band\b/iu.test(question) &&
+      (question.match(/[?？]/gu) || []).length <= 1
     )
       noCurrentMedicines = true;
     const relationship = mealPainState(text);
     if (relationship !== 'unknown') painAfterMeals = relationship === 'present';
   }
-  return { noCurrentMedicines, noNausea: nauseaState(context) === 'absent', painAfterMeals };
+  return { noCurrentMedicines, noNausea: nauseaState(evidence) === 'absent', painAfterMeals };
 };
 
 const reconcileMissingData = (context, missing) => {
@@ -156,17 +181,14 @@ const unsupportedDocumentedClaims = (context, output) => {
     errors.push(
       'Do not rule out all acute or dangerous signs from an incomplete remote history. State only the specific negatives actually reported by the patient and attribute them to that report.'
     );
-  const knownAges = new Set(
-    patientTurns(context)
-      .filter((turn) => turn.role === 'patient')
-      .flatMap((turn) => statedAges(turn.message))
-  );
+  const evidence = patientEvidence(context);
+  const knownAges = new Set(evidence.flatMap(({ answer }) => statedAges(answer)));
   if (Number.isFinite(context.profile?.age)) knownAges.add(context.profile.age);
   if (statedAges(asserted).some((age) => !knownAges.has(age)))
     errors.push(
       'Do not invent an exact patient age. When only birth_year is documented, state that birth year instead of calculating or guessing an age.'
     );
-  const knownNausea = nauseaState(context);
+  const knownNausea = nauseaState(evidence);
   if (
     clauses(asserted).some((clause) => {
       if (/trước đó|trước đây|hôm qua|previously|earlier/iu.test(clause)) return false;

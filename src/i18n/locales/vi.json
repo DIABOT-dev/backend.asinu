@@ -110,6 +110,7 @@
   "error.amount_mismatch": "Số tiền thanh toán không khớp với đơn hàng. Giao dịch chưa được ghi nhận.",
   "error.file_too_large": "Tệp vượt quá dung lượng cho phép. Hãy chọn tệp nhỏ hơn rồi thử lại.",
   "error.service_unavailable": "Dịch vụ liên quan đang tạm thời gián đoạn. Dữ liệu của bạn chưa bị thay đổi.",
+  "error.doctor_ai_summary_timeout": "AI chưa hoàn thành bản tổng hợp sức khỏe trong thời gian chờ. Bạn có thể thử lại.",
   "error.patient_not_found": "Không tìm thấy hồ sơ người dùng để tạo yêu cầu tư vấn.",
   "doctor.remote_care_emergency_blocked": "Dấu hiệu được khai báo có thể cần cấp cứu nên không phù hợp để chờ tư vấn từ xa. Hãy gọi 115 hoặc đến cơ sở y tế gần nhất.",
   "doctor.invalid_rating_request": "Thông tin đánh giá chưa hợp lệ. Hãy chọn số sao từ 1 đến 5 và kiểm tra lại mã ca.",

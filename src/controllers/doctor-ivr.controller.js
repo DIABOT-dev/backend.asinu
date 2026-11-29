@@ -226,6 +226,9 @@ function createDoctorIvrController(pool) {
     closingAudio: handle(async (req, res) =>
       json(res, await ivr.closingAudio(pool, req.user.id, uuid(req.params.id)))
     ),
+    replyAudio: handle(async (req, res) =>
+      json(res, await ivr.replyAudio(pool, req.user.id, uuid(req.params.id)))
+    ),
     media: handle(async (req, res) => {
       const result = await ivr.media(
         pool,

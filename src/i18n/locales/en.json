@@ -110,6 +110,7 @@
   "error.amount_mismatch": "The payment amount does not match the order. The transaction was not recorded.",
   "error.file_too_large": "The file is too large. Choose a smaller file and try again.",
   "error.service_unavailable": "A related service is temporarily unavailable. Your data was not changed.",
+  "error.doctor_ai_summary_timeout": "AI did not finish the health summary in time. You can try again.",
   "error.patient_not_found": "The user profile needed to create this consultation was not found.",
   "doctor.remote_care_emergency_blocked": "The reported signs may need emergency care and are not suitable for waiting for remote consultation. Call emergency services or go to the nearest emergency facility.",
   "doctor.invalid_rating_request": "The rating details are invalid. Choose a score from 1 to 5 and check the task code.",

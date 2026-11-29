@@ -1,6 +1,7 @@
 process.env.JWT_SECRET = 'ivr-http-fixture-secret';
 jest.mock('../src/services/doctor-ivr/ivr.service', () => ({
   patientAction: jest.fn(),
+  replyAudio: jest.fn(),
   enabled: jest.fn(() => true),
 }));
 const express = require('express');
@@ -90,5 +91,18 @@ describe('patient IVR HTTP contract with actual authentication and input validat
     const result = await request(app).get('/api/doctor/ivr/config').auth(token, { type: 'bearer' });
     expect(result.status).toBe(200);
     expect(result.body.capabilities).toEqual({ app: true, call: false });
+  });
+
+  test('reply narration requires an authenticated patient and disables HTTP caching', async () => {
+    const path = `/api/doctor/ivr/sessions/${id}/reply-audio`;
+    const audio = { base64: Buffer.from('fixture').toString('base64'), mimeType: 'audio/mpeg' };
+    ivr.replyAudio.mockResolvedValue(audio);
+    expect((await request(app).get(path)).status).toBe(401);
+    expect(ivr.replyAudio).not.toHaveBeenCalled();
+    const result = await request(app).get(path).auth(token, { type: 'bearer' });
+    expect(result.status).toBe(200);
+    expect(result.headers['cache-control']).toBe('no-store');
+    expect(ivr.replyAudio).toHaveBeenCalledWith(pool, 1, id);
+    expect(result.body.data).toEqual(audio);
   });
 });

@@ -114,6 +114,20 @@ const longTranscript = (prefix) =>
       `${prefix} đoạn ${index}: Mình ghi lại thay đổi trong sinh hoạt để theo dõi đầy đủ.`
   ).join(' ');
 
+test('long doctor reply narration preserves every sentence, including repeated clinical instructions', async () => {
+  const repeated = 'Đây là một câu được bác sĩ nhắc lại.';
+  const text = `${repeated} ${longTranscript('Đoạn mẫu')} ${repeated}`;
+  audio.synthesizeText.mockImplementation(async (part) => ({
+    ...recording,
+    audio_data: Buffer.from(part + ' '),
+  }));
+  const result = await service.getSpeechAudio(7, text);
+  expect(result.audio_data.toString().trim()).toBe(text);
+  expect(audio.synthesizeText.mock.calls.length).toBeGreaterThan(1);
+  expect(audio.synthesizeText.mock.calls.every(([part]) => part.length <= 1600)).toBe(true);
+  expect(codec.concatenateMp3).toHaveBeenCalledTimes(1);
+});
+
 test.each(['vi', 'en'])(
   'long %s conclusions synthesize every word in bounded segments and preserve final advice',
   async (language) => {

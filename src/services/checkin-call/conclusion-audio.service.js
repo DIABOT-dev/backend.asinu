@@ -166,12 +166,12 @@ async function synthesizeConclusion(text, language, version) {
   return { ...complete, audio_version: [...recordingVersions][0] || version };
 }
 
-async function getConclusionAudio(userId, input, requestedLanguage = 'vi') {
+async function getSpeechAudio(userId, input, requestedLanguage = 'vi') {
   if (!Number.isSafeInteger(Number(userId)) || Number(userId) <= 0) {
     throw Object.assign(new Error('Recipient is required'), { statusCode: 401 });
   }
   const language = audio.normalizeLanguage(requestedLanguage);
-  const text = conclusionText(input, language);
+  const text = normalizeCheckinSpeech(input, language).normalize('NFC').replace(/\s+/g, ' ').trim();
   const version = audio.audioVersion(language);
   const key = createHash('sha256')
     .update(JSON.stringify([String(userId), language, version, text]))
@@ -210,6 +210,10 @@ async function getConclusionAudio(userId, input, requestedLanguage = 'vi') {
   }
 }
 
+function getConclusionAudio(userId, input, requestedLanguage = 'vi') {
+  return getSpeechAudio(userId, conclusionText(input, requestedLanguage), requestedLanguage);
+}
+
 async function prepareConclusionAudio(userId, result, language, waitMs = PREWARM_WAIT_MS) {
   if (
     !result?.isDone ||
@@ -238,6 +242,7 @@ module.exports = {
   PREWARM_WAIT_MS,
   conclusionText,
   splitConclusionText,
+  getSpeechAudio,
   getConclusionAudio,
   prepareConclusionAudio,
 };

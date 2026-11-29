@@ -20,6 +20,7 @@ docs
 audit_pack_v1_*
 *.md
 !src/services/assistant/skills/**
+!src/services/integrations/doctor-skills/**/SKILL.md
 .DS_Store
 coverage
 .nyc_output

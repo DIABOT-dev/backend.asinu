@@ -81,6 +81,47 @@ test('an unambiguous short answer can deny nausea but uncertainty cannot', () =>
   expect(documentedFacts(value).noNausea).toBe(false);
 });
 
+test('a later IVR answer updates the nausea previously reported in chat', () => {
+  const value = {
+    conversation: [{
+      role: 'patient', message: 'Tôi có buồn nôn.', created_at: '2026-01-01T08:00:00Z',
+    }],
+    ivr_intake: [{
+      answers: [{
+        question: 'Anh có buồn nôn không?',
+        answer: 'Không',
+        answer_type: 'option',
+        answered_at: '2026-01-02T08:00:00Z',
+      }],
+    }],
+  };
+  const report = { clinical_summary: 'Người bệnh cho biết không buồn nôn.' };
+  expect(unsupportedDocumentedClaims(value, report)).toEqual([]);
+  value.conversation.push({
+    role: 'patient', message: 'Bây giờ tôi lại thấy buồn nôn.', created_at: '2026-01-03T08:00:00Z',
+  });
+  expect(unsupportedDocumentedClaims(value, report)).toHaveLength(1);
+});
+
+test.each([
+  { skipped: true, answer_type: 'skip' },
+  { answer_type: 'voice', needs_review: true, stt_status: 'done' },
+  { answer_type: 'voice', stt_status: 'failed' },
+  { question: 'Anh có chóng mặt hoặc buồn nôn không?' },
+])('does not treat an unusable or ambiguous IVR answer as evidence: %j', (changes) => {
+  const value = {
+    ivr_intake: [{
+      answers: [{
+        question: 'Anh có buồn nôn không?',
+        answer: 'Không',
+        answer_type: 'option',
+        ...changes,
+      }],
+    }],
+  };
+  expect(unsupportedDocumentedClaims(value, { clinical_summary: 'Không buồn nôn.' })).toHaveLength(1);
+});
+
 test.each([33, 36])('does not derive or invent exact age %i from a birth year alone', (age) => {
   const value = { ...context('Em đau bụng.'), profile: { birth_year: 1990 } };
   expect(

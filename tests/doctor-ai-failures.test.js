@@ -308,6 +308,30 @@ test('regenerates a summary that broadens a vomiting denial into a nausea denial
   );
 });
 
+test('accepts a health summary based on a confirmed IVR answer', async () => {
+  loadDoctorClinicalContext.mockResolvedValue({
+    profile: {},
+    medications: [],
+    missing_data: [],
+    conflicts: [],
+    initial_patient_statement: { message: 'Tôi đau đầu.' },
+    conversation: [{ role: 'patient', message: 'Tôi đau đầu.' }],
+    ivr_intake: [{
+      answers: [{
+        question: 'Anh có buồn nôn khi đau đầu không?',
+        answer: 'Không',
+        answer_type: 'option',
+        answered_at: '2026-01-02T08:00:00Z',
+      }],
+    }],
+  });
+  const clinical_summary = 'Người bệnh báo đau đầu và cho biết không buồn nôn.';
+  callTextAi.mockResolvedValueOnce({ content: JSON.stringify({ clinical_summary }) });
+  const output = await createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' });
+  expect(output.clinical_summary).toBe(clinical_summary);
+  expect(callTextAi).toHaveBeenCalledTimes(1);
+});
+
 test('triages the submitted complaint even before the first chat message', async () => {
   loadDoctorClinicalContext.mockResolvedValue({
     profile: {},
@@ -345,4 +369,36 @@ test('regenerates an internal English summary when Vietnamese was requested', as
   expect(callTextAi.mock.calls[1][0].system).toContain(
     'Write every human-readable field in Vietnamese'
   );
+});
+
+test('allows a slow health summary attempt and shares its deadline with output correction', async () => {
+  let now = 1000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    callTextAi
+      .mockImplementationOnce(async () => {
+        now += 45_000;
+        return { content: 'Invalid fixture JSON' };
+      })
+      .mockResolvedValueOnce({
+        content: JSON.stringify({ clinical_summary: 'Bệnh nhân đang hỏi về tình trạng đau bụng.' }),
+      });
+    const result = await createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' });
+    expect(result.clinical_summary).toBe('Bệnh nhân đang hỏi về tình trạng đau bụng.');
+    expect(callTextAi.mock.calls.map(([request]) => request.timeoutMs)).toEqual([120_000, 75_000]);
+    expect(callTextAi.mock.calls.every(([request]) => request.maxRetries === 0)).toBe(true);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+test('reports an expired health summary request as a timeout', async () => {
+  callTextAi.mockRejectedValueOnce(Object.assign(new Error('Timed out'), { name: 'AbortError' }));
+  await expect(
+    createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' })
+  ).rejects.toMatchObject({
+    statusCode: 504,
+    code: 'DOCTOR_AI_SUMMARY_TIMEOUT',
+  });
+  expect(callTextAi).toHaveBeenCalledTimes(1);
 });

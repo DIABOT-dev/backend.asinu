@@ -330,9 +330,12 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       )
     );
     jest.resetModules();
-    synthesizeAudio = jest
-      .spyOn(require('../src/services/checkin-call/audio.service'), 'synthesizeText')
-      .mockResolvedValue({ audio_data: Buffer.from('fixture-tts'), mime_type: 'audio/mpeg' });
+    const audioService = require('../src/services/checkin-call/audio.service');
+    synthesizeAudio = jest.spyOn(audioService, 'synthesizeText').mockResolvedValue({
+      audio_data: Buffer.from('fixture-tts'),
+      mime_type: 'audio/mpeg',
+      audio_version: audioService.audioVersion('vi'),
+    });
     jest
       .spyOn(require('../src/services/notification/basic.notification.service'), 'sendAndSave')
       .mockResolvedValue(true);
@@ -522,13 +525,24 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       invoke('reply', { session_id: s.id, reply: 'Bác đang dùng thuốc gì không ạ?' })
     ).rejects.toMatchObject({ code: 'IVR_REPLY_NEEDS_FOLLOW_UP' });
     expect((await ivr.patientGet(pool, 1, s.id)).status).toBe('reported');
+    await expect(ivr.replyAudio(pool, 1, s.id)).rejects.toMatchObject({ statusCode: 404 });
     await invoke('reply', { session_id: s.id, reply: 'Bác sĩ đã xem thông tin của anh/chị.' });
     s = await ivr.patientGet(pool, 1, s.id);
     expect(s.doctor_reply).toContain('đã xem');
     expect(s.report).toBeNull();
+    await expect(ivr.replyAudio(pool, 2, s.id)).rejects.toMatchObject({ statusCode: 404 });
+    const recording = await ivr.replyAudio(pool, 1, s.id);
+    expect(recording).toEqual({
+      base64: Buffer.from('fixture-tts').toString('base64'),
+      mimeType: 'audio/mpeg',
+    });
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(s.doctor_reply, 'vi', expect.any(Object));
     s = await ivr.patientAction(pool, 1, s.id, { action: 'ack' });
     expect(s.status).toBe('closed');
     expect((await ivr.patientAction(pool, 1, s.id, { action: 'ack' })).status).toBe('closed');
+    const synthesisCount = synthesizeAudio.mock.calls.length;
+    await expect(ivr.replyAudio(pool, 1, s.id)).resolves.toEqual(recording);
+    expect(synthesizeAudio).toHaveBeenCalledTimes(synthesisCount);
   });
   test('reads a saved choice through cached VieNeu audio scoped to the patient and question', async () => {
     await newTask('answer-audio');
