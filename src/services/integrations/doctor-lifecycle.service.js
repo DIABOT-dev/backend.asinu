@@ -6,6 +6,34 @@ const { assertTenantAllowed } = require('./doctor-task.service');
 const { verifyDoctorSignature } = require('./doctor-profile.service');
 const { rebuildPatientHealthTimeline } = require('../health/health-timeline.service');
 const { broadcastChatEvent } = require('./doctor-chat-realtime');
+const { reserveNotification } = require('../notification/notification-dispatch.service');
+const { t } = require('../../i18n');
+
+async function reserveAcceptanceNotice(pool, event) {
+  const { app_user_id, tenant_id, app_order_id } = event.payload;
+  const userId = Number(app_user_id);
+  const { rows: [recipient] } = await pool.query(
+    `SELECT language_preference FROM users WHERE id = $1 AND deleted_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM doctor_task_lifecycle_events
+        WHERE app_user_id = $1 AND tenant_id = $2 AND task_id = $3
+          AND status IN ('completed','cancelled','expired','failed') AND occurred_at >= $4)`,
+    [userId, tenant_id, app_order_id, event.occurred_at]
+  );
+  if (!recipient) return;
+  const lang = recipient.language_preference === 'en' ? 'en' : 'vi';
+  await reserveNotification(pool, {
+    userId,
+    type: 'doctor_consultation_accepted',
+    title: t('notification.doctor_consultation_accepted_title', lang),
+    body: t('notification.doctor_consultation_accepted_body', lang),
+    data: {
+      type: 'doctor_consultation_accepted',
+      event_id: event.event_id,
+      tenant_id,
+      task_id: app_order_id,
+    },
+  });
+}
 
 const consultationSummarySchema = z
   .object({
@@ -66,6 +94,7 @@ const isPatientDeletionRace = (error) =>
   [
     'doctor_task_lifecycle_events_app_user_id_fkey',
     'doctor_patient_medical_records_user_id_fkey',
+    'notifications_user_id_fkey',
   ].includes(error?.constraint);
 
 const ignoredDeletedPatientEvent = (event, payload) => ({
@@ -209,13 +238,7 @@ const ingestDoctorLifecycle = async (pool, req) => {
       [event.event_id]
     );
 
-    if (existing.rows[0]) {
-      await settleCredit();
-      await persistConsultationOutcome();
-      return { ...existing.rows[0], duplicate: true };
-    }
-
-    const inserted = await pool.query(
+    const inserted = existing.rows[0] ? null : await pool.query(
       `INSERT INTO doctor_task_lifecycle_events(
          event_id, tenant_id, task_id, app_user_id, event_type, status,
          doctor_ref, medical_record_ref, reason, occurred_at, payload
@@ -248,7 +271,7 @@ const ingestDoctorLifecycle = async (pool, req) => {
     await persistConsultationOutcome();
     // pool.query has committed this INSERT before resolving. Only the winning
     // insert announces the change; existing events and conflict retries stay silent.
-    if (inserted.rows[0]) {
+    if (inserted?.rows[0]) {
       broadcastChatEvent({
         tenantId: payload.tenant_id,
         taskId: payload.app_order_id,
@@ -256,13 +279,16 @@ const ingestDoctorLifecycle = async (pool, req) => {
         data: { task_id: payload.app_order_id, status: payload.status },
       });
     }
+    if (payload.status === 'accepted' && payload.service_flow === 'clinical') {
+      await reserveAcceptanceNotice(pool, event);
+    }
     return {
-      ...(inserted.rows[0] || {
+      ...(existing.rows[0] || inserted?.rows[0] || {
         event_id: event.event_id,
         task_id: payload.app_order_id,
         status: payload.status,
       }),
-      duplicate: false,
+      duplicate: Boolean(existing.rows[0]),
     };
   } catch (error) {
     // A privacy delete may commit after the existence check but before the FK

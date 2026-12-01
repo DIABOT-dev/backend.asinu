@@ -45,6 +45,8 @@ function t(key, lang = 'vi', params = {}) {
     'checkin.conclusion.disclaimer',
     'checkin.conclusion.ai_notice',
     'notification.doctor_ivr_request_title',
+    'notification.doctor_consultation_accepted_title',
+    'notification.doctor_consultation_accepted_body',
   ].includes(key)) {
     text = text.replace(/bác sĩ/gi, 'chuyên gia').replace(/\bdoctor\b/gi, 'specialist');
   }

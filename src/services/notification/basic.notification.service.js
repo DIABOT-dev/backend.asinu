@@ -592,6 +592,8 @@ async function runWeeklyRecap(pool) {
       body = t('push.weekly_recap_body_good', lang, { days });
     } else if (days >= 3) {
       body = t('push.weekly_recap_body_ok', lang, { days });
+    } else if (days === 0) {
+      body = t('push.weekly_recap_body_empty', lang);
     } else {
       body = t('push.weekly_recap_body_low', lang, { days });
     }

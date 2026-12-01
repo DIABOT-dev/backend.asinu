@@ -239,9 +239,8 @@ describeDatabase(
       expect(duplicate).toEqual({ notificationId: first.notificationId, existing: true });
       expect(await inboxCount()).toBe(1);
     });
-    test('an IVR notification stays unique after the cooldown while a new reminder is distinct', async () => {
-      const type = 'doctor_ivr_session';
-      const invitation = message({ event_id: 'doctor_ivr_session:fixture:0' }, type);
+    test.each(['doctor_ivr_session', 'doctor_consultation_accepted'])('%s stays unique after the cooldown while a new event is distinct', async (type) => {
+      const invitation = message({ event_id: `${type}:fixture:0` }, type);
       const first = await reserveNotification(pool, invitation);
       expect(await deliverNotification(pool, first.notificationId)).toMatchObject({ ok: true });
       await pool.query(
@@ -251,7 +250,7 @@ describeDatabase(
       const retry = await reserveNotification(pool, invitation);
       const reminder = await reserveNotification(
         pool,
-        message({ event_id: 'doctor_ivr_session:fixture:1' }, type)
+        message({ event_id: `${type}:fixture:1` }, type)
       );
       expect(retry).toEqual({ notificationId: first.notificationId, existing: true });
       expect(reminder.notificationId).not.toBe(first.notificationId);

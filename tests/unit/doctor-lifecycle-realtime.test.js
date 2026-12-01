@@ -18,11 +18,15 @@ jest.mock('../../src/services/health/health-timeline.service', () => ({
 jest.mock('../../src/services/integrations/doctor-chat-realtime', () => ({
   broadcastChatEvent: jest.fn(),
 }));
+jest.mock('../../src/services/notification/notification-dispatch.service', () => ({
+  reserveNotification: jest.fn(),
+}));
 
 const {
   ingestDoctorLifecycle,
 } = require('../../src/services/integrations/doctor-lifecycle.service');
 const { broadcastChatEvent } = require('../../src/services/integrations/doctor-chat-realtime');
+const { reserveNotification } = require('../../src/services/notification/notification-dispatch.service');
 const {
   rebuildPatientHealthTimeline,
 } = require('../../src/services/health/health-timeline.service');
@@ -52,10 +56,11 @@ function request(status = 'accepted') {
   };
 }
 
-function database({ insert, existing, patient = true, owner = '42' } = {}) {
+function database({ insert, existing, patient = true, owner = '42', ended = false } = {}) {
   return {
     query: jest.fn(async (sql) => {
       if (sql.includes('SELECT 1 FROM users')) return { rows: patient ? [{ exists: 1 }] : [] };
+      if (sql.includes('SELECT language_preference FROM users')) return { rows: ended ? [] : [{ language_preference: 'vi' }] };
       if (sql.includes('FROM doctor_task_outbox')) return { rows: [{ app_user_id: owner }] };
       if (sql.includes('SELECT event_id')) return { rows: existing ? [existing] : [] };
       if (sql.includes('INSERT INTO doctor_task_lifecycle_events')) {
@@ -70,6 +75,28 @@ function database({ insert, existing, patient = true, owner = '42' } = {}) {
 }
 
 beforeEach(() => jest.clearAllMocks());
+
+test('acceptance creates a localized patient notification linked to the correct consultation', async () => {
+  const pool = database();
+  await ingestDoctorLifecycle(pool, request());
+  expect(reserveNotification).toHaveBeenCalledWith(pool, {
+    userId: 42,
+    title: 'Bác sĩ đã nhận ca tư vấn của bạn',
+    body: expect.stringContaining('cuộc trò chuyện'),
+    type: 'doctor_consultation_accepted',
+    data: {
+      type: 'doctor_consultation_accepted',
+      event_id: 'synthetic-lifecycle-event',
+      tenant_id: 'clinic-demo',
+      task_id: 'synthetic-task',
+    },
+  });
+});
+
+test('a delayed acceptance for a case that has already ended does not notify the patient', async () => {
+  await ingestDoctorLifecycle(database({ ended: true }), request());
+  expect(reserveNotification).not.toHaveBeenCalled();
+});
 
 test('emits only after the new lifecycle INSERT has committed through pool autocommit', async () => {
   let finishInsert;

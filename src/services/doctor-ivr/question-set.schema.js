@@ -352,7 +352,7 @@ function materializeGeneratedQuestions(
     title: generated.title,
     est_duration_s: 150,
     greeting: `Chào ${address.toLocaleLowerCase('vi')}. Bác sĩ cần hỏi thêm một vài câu.`,
-    closing: `Cảm ơn ${address.toLocaleLowerCase('vi')}. Bác sĩ sẽ trả lời trên ứng dụng Asinu.`,
+    closing: `Cảm ơn ${address.toLocaleLowerCase('vi')} đã chia sẻ. Khi bác sĩ gửi kết quả, Asinu sẽ báo để ${address.toLocaleLowerCase('vi')} xem lại trong cuộc trò chuyện.`,
     questions: generated.questions
       .map((q, index) => {
         const choices = generatedOptions(q);

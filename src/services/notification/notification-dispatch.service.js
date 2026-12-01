@@ -160,8 +160,8 @@ async function reserveNotification(
     }
     let eventKey = notificationEventKey(data);
     const eventIdentity = explicitEventIdentity(data);
-    const oncePerIvrEvent =
-      eventIdentity.value !== null && ['doctor_ivr_session', 'doctor_ivr_reply'].includes(type);
+    const oncePerDoctorEvent = eventIdentity.value !== null &&
+      ['doctor_ivr_session', 'doctor_ivr_reply', 'doctor_consultation_accepted'].includes(type);
     if (type === 'doctor_message' && !data.messageId && !data.message_id) {
       // Older writers may only supply a task ID. Keep distinct message text
       // in that conversation, but coalesce retries of identical content.
@@ -171,7 +171,7 @@ async function reserveNotification(
     }
     // Different patients/events must not suppress each other's alerts. Retrying
     // a failed push reuses the same inbox row rather than consuming the cap again.
-    if ((cooldownMinutes > 0 || oncePerIvrEvent) && type !== INACTIVITY_NOTICE_TYPE) {
+    if ((cooldownMinutes > 0 || oncePerDoctorEvent) && type !== INACTIVITY_NOTICE_TYPE) {
       const recent = await client.query(
         `SELECT id FROM notifications WHERE user_id = $1 AND type = $2
            AND (event_key IS NOT DISTINCT FROM $3 OR EXISTS (
@@ -191,7 +191,7 @@ async function reserveNotification(
           cooldownMinutes,
           eventIdentity.aliases,
           eventIdentity.value,
-          oncePerIvrEvent,
+          oncePerDoctorEvent,
         ]
       );
       if (recent.rows[0]) {

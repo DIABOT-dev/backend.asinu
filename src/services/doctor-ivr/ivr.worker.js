@@ -405,7 +405,7 @@ async function events(pool, urgent = false) {
       );
       if (
         e.delivery_attempts === 0 &&
-        ['session.sent', 'session.completed', 'session.expired', 'session.unreachable'].includes(e.event_type)
+        ['session.sent', 'session.completed', 'session.reported', 'session.replied', 'session.closed', 'session.expired', 'session.unreachable'].includes(e.event_type)
       ) {
         broadcastIvrInvitationChange(e.tenant_id, e.task_id, e.session_id);
       }
