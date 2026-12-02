@@ -23,7 +23,7 @@ const {
 const { assertTenantAllowed } = require('../integrations/doctor-task.service');
 const {
   loadOwnedTask,
-  insertIvrQuestionMessage,
+  saveIvrQuestionMessage,
 } = require('../integrations/doctor-messaging.service');
 const { broadcastChatEvent, broadcastIvrInvitationChange } = require('../integrations/doctor-chat-realtime');
 const { consentError, hasAiConsent: mayProcessAi, withAiUser } = require('../ai/ai-consent.service');
@@ -937,12 +937,13 @@ async function doctorOperation(pool, input) {
         ]
       );
       await audit(db, s, actor, 'session.preparing', {}, sessionId);
-      const message = await insertIvrQuestionMessage(db, {
+      const message = await saveIvrQuestionMessage(db, {
         tenantId: s.tenant,
         taskId: s.taskId,
         userId: s.user,
         sessionId,
         language: s.language,
+        replaceSessionId: current?.id,
       });
       return {
         question_set_id: id,
@@ -950,6 +951,7 @@ async function doctorOperation(pool, input) {
         session_id: sessionId,
         status: 'draft',
         message_id: message.id,
+        message_edited: message.edited,
       };
     });
     if (result.message_id)
@@ -957,7 +959,11 @@ async function doctorOperation(pool, input) {
         tenantId: s.tenant,
         taskId: s.taskId,
         type: 'chat.message.changed',
-        data: { task_id: s.taskId, message_id: String(result.message_id), action: 'created' },
+        data: {
+          task_id: s.taskId,
+          message_id: String(result.message_id),
+          action: result.message_edited ? 'edited' : 'created',
+        },
       });
     return result;
   }

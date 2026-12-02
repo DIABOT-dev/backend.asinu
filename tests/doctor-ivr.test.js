@@ -723,24 +723,26 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(answer(s, 'q1', 'q1_a')).rejects.toMatchObject({ code: 'IVR_SESSION_ENDED' });
     expect((await ivr.patientGet(pool, 1, s.id)).answers).toHaveLength(0);
   });
-  test('replacing an unopened invitation keeps its history and enables only the new questionnaire', async () => {
+  test('replacing an unopened invitation edits the existing chat message', async () => {
     await newTask('replacement-invitations');
     const { listMessages } = require('../src/services/integrations/doctor-messaging.service');
     const loadChat = () => listMessages(pool, input.tenant_id, input.task_id, 1);
     const original = await invoke('approve', { content: content() });
     await worker.runDoctorIvrWorker(pool);
+    const originalMessage = (await loadChat()).messages[0];
     const sent = await invoke('approve', {
       content: content(),
       replace_session_id: original.session_id,
     });
     await worker.runDoctorIvrWorker(pool);
-    expect((await loadChat()).messages).toEqual(expect.arrayContaining([
+    expect((await loadChat()).messages).toEqual([
       expect.objectContaining({
-        ivr_session_id: original.session_id,
-        ivr_session_status: 'cancelled',
+        id: originalMessage.id,
+        edited_at: expect.any(Date),
+        ivr_session_id: sent.session_id,
+        ivr_session_status: 'sent',
       }),
-      expect.objectContaining({ ivr_session_id: sent.session_id, ivr_session_status: 'sent' }),
-    ]));
+    ]);
     await expect(
       ivr.patientAction(pool, 1, original.session_id, { action: 'start' })
     ).rejects.toMatchObject({ code: 'IVR_SESSION_ENDED' });

@@ -436,8 +436,21 @@ const insertMessage = async (client, input) => {
   return { ...message, duplicate: true };
 };
 
-const insertIvrQuestionMessage = (client, { tenantId, taskId, userId, sessionId, language }) =>
-  insertMessage(client, {
+const saveIvrQuestionMessage = async (
+  client,
+  { tenantId, taskId, userId, sessionId, language, replaceSessionId }
+) => {
+  if (replaceSessionId) {
+    const { rows: [original] } = await client.query(
+      `UPDATE doctor_task_messages SET client_message_id=$5, edited_at=NOW()
+        WHERE tenant_id=$1 AND task_id=$2 AND user_id=$3 AND client_message_id=$4
+          AND sender_type='doctor' AND sender_ref=$6 AND deleted_at IS NULL
+        RETURNING id`,
+      [tenantId, taskId, userId, replaceSessionId, sessionId, ivrQuestionSender]
+    );
+    if (original) return { id: original.id, edited: true };
+  }
+  const message = await insertMessage(client, {
     tenantId,
     taskId,
     userId,
@@ -447,6 +460,8 @@ const insertIvrQuestionMessage = (client, { tenantId, taskId, userId, sessionId,
     content: t('notification.doctor_ivr_request_title', language),
     clientMessageId: sessionId,
   });
+  return { id: message.id, edited: false };
+};
 
 const sendPatientMessage = async (pool, { userId, taskId, input }) => {
   assertTenantAllowed(input.tenant_id);
@@ -1380,7 +1395,7 @@ const doctorMessageAction = async (pool, req, input) => {
 module.exports = {
   loadOwnedTask,
   listMessages,
-  insertIvrQuestionMessage,
+  saveIvrQuestionMessage,
   listPatientTasks,
   sendPatientMessage,
   sendPatientAttachment,
