@@ -4,6 +4,12 @@ const { screenRemoteCareSuitability, normalizeSpecialty } = require('./doctor-ta
 const { enqueueDoctorTask } = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
+const { buildHealthTimeline } = require('../health/health-timeline.service');
+const {
+  readCompletedCheckin,
+  openAttachment,
+  sealAttachment,
+} = require('./doctor-checkin-attachment.service');
 const { t } = require('../../i18n');
 const { reserveConsultationCredit } = require('../payment/consultation-credit.service');
 
@@ -21,10 +27,7 @@ async function loadPatientProjection(pool, userId) {
   return rows[0] || null;
 }
 
-async function requestDoctorTask(pool, userId, input) {
-  const patient = await loadPatientProjection(pool, userId);
-  if (!patient) return { kind: 'PATIENT_NOT_FOUND' };
-
+function screenManualRequest(patient, input) {
   const screening = screenRemoteCareSuitability(input);
   if (!screening.suitable_for_remote_care) {
     return { kind: 'REMOTE_CARE_EMERGENCY_BLOCKED', screening };
@@ -56,30 +59,92 @@ async function requestDoctorTask(pool, userId, input) {
     error.code = 'INVALID_SCREENING_ANSWER';
     throw error;
   }
-  input = {
-    ...input,
-    summary,
-    priority: assessment.risk_level === 'high' ? 'high' : 'normal',
-    clinical_intake: { ...input.clinical_intake, ...assessment.intake },
-    screening_result: {
-      emergency: false,
-      suitable_for_remote_care: true,
-      reason: `consultation_screened_${assessment.risk_level}`,
-      screened_at: assessment.screened_at,
-      screening_version: assessment.screening_version,
+  return {
+    input: {
+      ...input,
+      summary,
+      priority: assessment.risk_level === 'high' ? 'high' : 'normal',
+      clinical_intake: { ...input.clinical_intake, ...assessment.intake },
+      screening_result: {
+        emergency: false,
+        suitable_for_remote_care: true,
+        reason: `consultation_screened_${assessment.risk_level}`,
+        screened_at: assessment.screened_at,
+        screening_version: assessment.screening_version,
+      },
     },
   };
+}
 
+async function requestDoctorTask(pool, userId, input) {
+  const patient = await loadPatientProjection(pool, userId);
+  if (!patient) return { kind: 'PATIENT_NOT_FOUND' };
+
+  if (!input.checkin) {
+    const screened = screenManualRequest(patient, input);
+    if (!screened.input) return screened;
+    input = screened.input;
+  }
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
     const activePatient = await db.query(
-      'SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR SHARE',
+      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin ? 'UPDATE' : 'SHARE'}`,
       [userId]
     );
     if (!activePatient.rows[0]) {
       await db.query('ROLLBACK');
       return { kind: 'PATIENT_NOT_FOUND' };
+    }
+    let newAttachment;
+    if (input.checkin) {
+      if (input.checkin.share_health_record !== true)
+        throw new Error('Check-in sharing consent is required');
+      const existing = await db.query(
+        `SELECT checkin_attachment FROM doctor_task_outbox WHERE event_id=$1 AND tenant_id=$2
+           AND payload->'payload'->>'app_user_id'=$3`,
+        [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId)]
+      );
+      let attachment = openAttachment(userId, existing.rows[0]?.checkin_attachment);
+      if (
+        existing.rows.length &&
+        (attachment?.checkin_id !== input.checkin.checkin_id ||
+          attachment?.phase_id !== input.checkin.phase_id)
+      ) {
+        throw Object.assign(new Error('The request already refers to another intake'), {
+          statusCode: 409,
+          code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT',
+        });
+      }
+      if (!attachment) {
+        const source = await readCompletedCheckin(db, userId, input.checkin, true);
+        if (!source.attachment) {
+          await db.query('ROLLBACK');
+          return source;
+        }
+        attachment = source.attachment;
+        const { markdown } = await buildHealthTimeline(db, userId, { forConsultation: true });
+        newAttachment = sealAttachment(userId, { ...attachment, health_timeline: markdown });
+      }
+      input = {
+        ...input,
+        summary: t('doctor.checkin.attached', patient.language_preference || 'vi'),
+        priority: attachment.severity === 'high' ? 'high' : 'normal',
+        clinical_intake: {
+          source: 'checkin',
+          checkin_id: attachment.checkin_id,
+          phase_id: attachment.phase_id,
+          severity: attachment.severity,
+          share_health_record: true,
+        },
+        screening_result: {
+          emergency: false,
+          suitable_for_remote_care: true,
+          reason: 'completed_checkin',
+          screened_at: attachment.completed_at,
+          screening_version: 'checkin-v1',
+        },
+      };
     }
     if (input.previous_task_id) {
       const previous = await db.query(
@@ -145,6 +210,13 @@ async function requestDoctorTask(pool, userId, input) {
     }
     input = { ...input, credit_state: credit.state === 'none' ? 'none' : 'reserved' };
     const result = await enqueueDoctorTask(db, { user: patient, input });
+    if (newAttachment) {
+      const saved = await db.query(
+        'UPDATE doctor_task_outbox SET checkin_attachment=$2 WHERE event_id=$1 AND checkin_attachment IS NULL',
+        [result.event_id, newAttachment]
+      );
+      if (saved.rowCount !== 1) throw new Error('Could not attach the consented check-in');
+    }
     // Queue the CRM service-order projection beside the Doctor task.
     await enqueueCrmEvent(
       db,

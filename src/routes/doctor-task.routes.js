@@ -17,6 +17,7 @@ const {
 const {
   requestDoctorTask,
   screenDoctorConsultation,
+  previewCheckinAttachment,
   submitDoctorRating,
   requestDoctorPrivacy,
   listDoctorDirectory,
@@ -45,6 +46,7 @@ function doctorTaskRoutes(pool) {
   );
   router.post('/tasks/:taskId/cancel', requireAuth, bindController(cancelPatientTask, pool));
   router.get('/credits', requireAuth, bindController(patientCredits, pool));
+  router.post('/checkin-preview', requireAuth, bindController(previewCheckinAttachment, pool));
   router.post('/screening', requireAuth, bindController(screenDoctorConsultation, pool));
   router.post('/tasks', requireAuth, bindController(requestDoctorTask, pool));
   router.get('/tasks', requireAuth, bindController(listDoctorTasks, pool));

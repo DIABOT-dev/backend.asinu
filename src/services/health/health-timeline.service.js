@@ -29,8 +29,7 @@ const answerText = (answer) => {
   return String(answer ?? '');
 };
 
-/** Rebuild the durable Markdown health timeline used by Doctor AI. */
-const rebuildPatientHealthTimeline = async (pool, userId) => {
+const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {}) => {
   const [
     profileResult,
     checkinResult,
@@ -47,12 +46,17 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
       [userId]
     ),
     pool.query(
-      `SELECT id, session_date, initial_status, current_status, triage_severity,
-            triage_summary, triage_messages, triage_completed_at, updated_at
+      `SELECT id, session_date::text AS session_date, initial_status, current_status, triage_severity,
+            triage_summary, triage_messages, triage_completed_at, occurrence_started_at AS started_at
        FROM health_checkins
       WHERE user_id = $1
-      ORDER BY session_date ASC, id ASC`,
-      [userId]
+      UNION ALL
+      SELECT checkin_id, session_date::text, initial_status, current_status, triage_severity,
+             triage_summary, triage_messages, completed_at, started_at
+        FROM health_checkin_occurrences
+       WHERE $2 AND user_id = $1 AND completed_at IS NOT NULL
+      ORDER BY session_date ASC, started_at ASC, id ASC`,
+      [userId, forConsultation]
     ),
     pool.query(
       `SELECT common.occurred_at, common.log_type, common.source,
@@ -91,7 +95,7 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
         WHERE user_id = $1 ORDER BY recorded_at ASC, id ASC`,
       [userId]
     ),
-    pool.query(
+    forConsultation ? { rows: [] } : pool.query(
       `SELECT task_id, sender_type, message_type, content, created_at
          FROM doctor_task_messages
         WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
@@ -219,14 +223,16 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
   }
   lines.push('');
 
-  lines.push('## Consultation conversation timeline');
-  if (!messagesResult.rows.length) lines.push('- No consultation messages recorded.');
-  for (const message of messagesResult.rows) {
-    lines.push(
-      `- ${escapeMarkdown(message.created_at)} | task ${escapeMarkdown(message.task_id)} | ${message.sender_type === 'patient' ? 'Patient' : 'Doctor'}: ${escapeMarkdown(message.content)}`
-    );
+  if (!forConsultation) {
+    lines.push('## Consultation conversation timeline');
+    if (!messagesResult.rows.length) lines.push('- No consultation messages recorded.');
+    for (const message of messagesResult.rows) {
+      lines.push(
+        `- ${escapeMarkdown(message.created_at)} | task ${escapeMarkdown(message.task_id)} | ${message.sender_type === 'patient' ? 'Patient' : 'Doctor'}: ${escapeMarkdown(message.content)}`
+      );
+    }
+    lines.push('');
   }
-  lines.push('');
 
   lines.push('## Patient attachments');
   if (!filesResult.rows.length) lines.push('- No attachments recorded.');
@@ -237,15 +243,19 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
   }
   lines.push('');
 
-  const markdown = lines.join('\n');
+  return { markdown: lines.join('\n'), checkinCount: rows.length };
+};
+
+const rebuildPatientHealthTimeline = async (pool, userId) => {
+  const { markdown, checkinCount } = await buildHealthTimeline(pool, userId);
   await pool.query(
     `INSERT INTO patient_health_timeline_documents(user_id, content_markdown, checkin_count, updated_at)
      VALUES ($1, $2, $3, NOW())
      ON CONFLICT (user_id) DO UPDATE SET content_markdown = EXCLUDED.content_markdown,
        checkin_count = EXCLUDED.checkin_count, updated_at = NOW()`,
-    [userId, encryptHealthField(userId, 'patient_health_timeline_documents.content_markdown', markdown), rows.length]
+    [userId, encryptHealthField(userId, 'patient_health_timeline_documents.content_markdown', markdown), checkinCount]
   );
   return markdown;
 };
 
-module.exports = { rebuildPatientHealthTimeline };
+module.exports = { buildHealthTimeline, rebuildPatientHealthTimeline };

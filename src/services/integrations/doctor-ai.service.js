@@ -642,6 +642,7 @@ const createDoctorAiAssist = async (pool, input) => {
       ivr_intake: context.ivr_intake || [],
     } : {}),
     patient_record: {
+      ...(context.shared_checkin ? { consultation_checkin: context.shared_checkin } : {}),
       profile: context.profile,
       observations: {
         blood_pressure: context.blood_pressure,

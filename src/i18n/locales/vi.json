@@ -1133,6 +1133,8 @@
   "checkin.conclusion.reading.duong_huyet": "Đường huyết ghi lúc {{time}}: {{value}} {{unit}}.",
   "checkin.conclusion.metric.huyet_ap": "huyết áp",
   "checkin.conclusion.metric.duong_huyet": "đường huyết",
+  "doctor.checkin.attached": "Tư vấn từ kết quả check-in",
+  "doctor.checkin.unavailable": "Phiên check-in này đã thay đổi hoặc chưa có kết quả hoàn tất. Vui lòng mở lại kết quả check-in.",
   "doctor.screening.required": "Vui lòng hoàn thành sàng lọc cho tình trạng hiện tại trước khi gửi yêu cầu.",
   "doctor.screening.question.red_flags": "Bạn có dấu hiệu nào dưới đây ngay lúc này?",
   "doctor.screening.question.associated": "Ngoài vấn đề đã mô tả, bạn còn biểu hiện nào đi kèm?",

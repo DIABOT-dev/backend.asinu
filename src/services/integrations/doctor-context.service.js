@@ -77,7 +77,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
             payload->'payload'->>'summary' AS summary,
             payload->'payload'->'clinical_intake' AS clinical_intake,
             payload->'payload'->'legal_screening' AS legal_screening,
-            created_at
+            checkin_attachment, created_at
        FROM doctor_task_outbox
       WHERE tenant_id = $1 AND payload->>'event_type' = 'doctor.task.requested'
         AND payload->'payload'->>'task_id' = $2 LIMIT 1`,
@@ -186,7 +186,11 @@ const loadDoctorClinicalContext = async (pool, input) => {
     : null;
   if (initialPatientStatement && conversation[0]?.message !== initialPatientStatement.message)
     conversation.unshift(initialPatientStatement);
+  const attachment = require('./doctor-checkin-attachment.service').openAttachment(appUserId, task.rows[0].checkin_attachment);
+  // The longitudinal timeline is already supplied separately for the copilot.
+  if (attachment) delete attachment.health_timeline;
   const context = {
+    ...(attachment ? { shared_checkin: attachment } : {}),
     profile: profile.rows[0] || {},
     blood_pressure: bloodPressure.rows,
     glucose: glucose.rows,

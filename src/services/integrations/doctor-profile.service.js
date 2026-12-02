@@ -1,5 +1,6 @@
 const { decryptHealthRows } = require('../../security/health-field-encryption');
 const crypto = require('crypto');
+const { openAttachment } = require('./doctor-checkin-attachment.service');
 const {
   authenticatedAssetUrl,
   isSupportedPatientFile,
@@ -105,9 +106,9 @@ const loadPatientProfile = async (pool, req) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(req.body);
   const task = await pool.query(
-    `SELECT payload->'payload'->>'app_user_id' AS app_user_id
+    `SELECT payload->'payload'->>'app_user_id' AS app_user_id, checkin_attachment
        FROM doctor_task_outbox
-      WHERE tenant_id = $1
+      WHERE tenant_id = $1 AND payload->>'event_type' = 'doctor.task.requested'
         AND payload->'payload'->>'task_id' = $2
       LIMIT 1`,
     [tenantId, taskId]
@@ -251,6 +252,7 @@ const loadPatientProfile = async (pool, req) => {
     : [];
 
   return {
+    shared_checkin: openAttachment(appUserId, task.rows[0].checkin_attachment),
     avatar_url: patientAvatarUrl(patient.avatar_url),
     gender: patient.gender || null,
     age,

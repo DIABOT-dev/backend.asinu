@@ -197,7 +197,7 @@ const submitPrivacyRequest = async (pool, { userId, input }) => {
     );
   };
   if (input.action === 'export') {
-    const [records, messages, files, lifecycle, timeline] = await Promise.all([
+    const [records, messages, files, lifecycle, timeline, checkinAttachments] = await Promise.all([
       pool.query(
         `SELECT id, record_type, title, diagnosis, summary, treatment, notes,
                 doctor_ref, source_task_id, recorded_at, created_at, updated_at
@@ -232,6 +232,9 @@ const submitPrivacyRequest = async (pool, { userId, input }) => {
           WHERE user_id = $1`,
         [userId]
       ),
+      pool.query(`SELECT payload->'payload'->>'task_id' AS task_id, checkin_attachment FROM doctor_task_outbox
+                   WHERE tenant_id=$1 AND payload->'payload'->>'app_user_id'=$2 AND checkin_attachment IS NOT NULL`,
+        [input.tenant_id, String(userId)]),
     ]);
     records.rows = decryptHealthRows(
       userId,
@@ -269,6 +272,8 @@ const submitPrivacyRequest = async (pool, { userId, input }) => {
     const result = {
       ...response.data,
       asinu_doctor_data: {
+        shared_checkins: checkinAttachments.rows.map(row => ({ task_id: row.task_id,
+          checkin: require('./doctor-checkin-attachment.service').openAttachment(userId, row.checkin_attachment) })),
         ivr_sessions: ivrSessions,
         medical_records: records.rows,
         patient_files: files.rows,
@@ -346,7 +351,7 @@ const submitPrivacyRequest = async (pool, { userId, input }) => {
             SET event_id = 'anon-event-' || id::text,
                 idempotency_key = 'anon-key-' || id::text,
                 status=CASE WHEN status='sent' THEN 'sent' ELSE 'dead' END,
-                locked_at=NULL,
+                locked_at=NULL, checkin_attachment=NULL,
                 last_error=CASE WHEN status='sent' THEN last_error ELSE 'privacy_anonymized' END,
                 payload = jsonb_build_object(
                   'event_id', 'anon-event-' || id::text,

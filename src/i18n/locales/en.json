@@ -1133,6 +1133,8 @@
   "checkin.conclusion.reading.duong_huyet": "Blood glucose recorded at {{time}}: {{value}} {{unit}}.",
   "checkin.conclusion.metric.huyet_ap": "blood pressure",
   "checkin.conclusion.metric.duong_huyet": "blood glucose",
+  "doctor.checkin.attached": "Consultation from a completed check-in",
+  "doctor.checkin.unavailable": "This check-in has changed or has no completed result. Please reopen the check-in result.",
   "doctor.screening.required": "Complete screening for your current concern before submitting a consultation.",
   "doctor.screening.question.red_flags": "Are you experiencing any of these signs right now?",
   "doctor.screening.question.associated": "Besides the concern you described, what other symptoms do you have?",

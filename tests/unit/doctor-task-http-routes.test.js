@@ -28,6 +28,7 @@ jest.mock('../../src/middleware/upload.middleware', () => ({
 }));
 jest.mock('../../src/controllers/doctor-task.controller', () => ({
   screenDoctorConsultation: jest.fn(),
+  previewCheckinAttachment: jest.fn(),
   requestDoctorTask: jest.fn(),
   submitDoctorRating: jest.fn(),
   requestDoctorPrivacy: jest.fn(),
@@ -73,6 +74,7 @@ const routes = [
   ['get', '/tasks/:taskId/reconsultation', 'reconsultationContext'],
   ['post', '/tasks/:taskId/cancel', 'cancelPatientTask'],
   ['get', '/credits', 'patientCredits'],
+  ['post', '/checkin-preview', 'previewCheckinAttachment'],
   ['post', '/screening', 'screenDoctorConsultation'],
   ['post', '/tasks', 'requestDoctorTask'],
   ['get', '/tasks', 'listDoctorTasks'],

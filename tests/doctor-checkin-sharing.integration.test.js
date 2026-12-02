@@ -1,0 +1,191 @@
+'use strict';
+
+const { Client } = require('pg');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const connection = process.env.CHECKIN_TEST_DATABASE_URL;
+(connection ? describe : describe.skip)(
+  'completed check-in consultation on a migrated database',
+  () => {
+    let keyDir;
+    let client, pool, userId, otherId, checkin, input, requestTask, schema, profile, readCheckin;
+    const secret = 'fixture-checkin-integration';
+    const phase = 'fixture-initial';
+    beforeAll(() => {
+      process.env.DOCTOR_TASKS_URL = 'http://doctor.invalid/tasks';
+      process.env.DOCTOR_ASINU_INTEGRATION_SECRET = secret;
+      process.env.DOCTOR_ALLOWED_TENANT_IDS = 'clinic-demo';
+      keyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-sharing-test-'));
+      process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = 'true';
+      process.env.HEALTH_FIELD_KEY_DIRECTORY = keyDir;
+      process.env.OPENBAO_KEYRING_ENABLED = 'false';
+      requestTask =
+        require('../src/services/integrations/doctor-task-request.service').requestDoctorTask;
+      schema = require('../src/services/integrations/doctor-task.policy').doctorTaskRequestSchema;
+      profile = require('../src/services/integrations/doctor-profile.service').loadPatientProfile;
+      readCheckin =
+        require('../src/services/integrations/doctor-checkin-attachment.service').readCompletedCheckin;
+    });
+    afterAll(() => fs.rmSync(keyDir, { recursive: true, force: true }));
+    beforeEach(async () => {
+      client = new Client({ connectionString: connection });
+      await client.connect();
+      await client.query('BEGIN');
+      // Keep every outbox event invisible to background workers, including during retries.
+      const transaction = {
+        query: (sql, values) =>
+          client.query(
+            {
+              BEGIN: 'SAVEPOINT submission',
+              COMMIT: 'RELEASE SAVEPOINT submission',
+              ROLLBACK: 'ROLLBACK TO SAVEPOINT submission',
+            }[sql] || sql,
+            values
+          ),
+        release() {},
+      };
+      pool = { query: client.query.bind(client), connect: async () => transaction };
+      [{ id: userId }, { id: otherId }] = (
+        await client.query(
+          "INSERT INTO users(display_name) VALUES('Check-in fixture'),('Second fixture') RETURNING id"
+        )
+      ).rows;
+      await client.query(
+        'INSERT INTO user_onboarding_profiles(user_id, medical_conditions) VALUES ($1, $2)',
+        [userId, '["Fixture condition"]']
+      );
+      const state = {
+        phase_id: phase,
+        completed: {
+          finalized: true,
+          result: { recordedSymptoms: ['Fixture symptom'], hasRedFlag: false },
+        },
+      };
+      const rows = await client.query(
+        `INSERT INTO health_checkins(user_id,session_date,initial_status,current_status,flow_state,
+      triage_summary,triage_state,triage_messages,triage_severity,triage_completed_at)
+      VALUES($1,CURRENT_DATE,'tired','tired','follow_up','Fixture conclusion',$2,$3,'high',now()) RETURNING id`,
+        [
+          userId,
+          JSON.stringify(state),
+          JSON.stringify([
+            { step: 'symptoms', question: 'Fixture question?', answer: ['Fixture symptom'] },
+          ]),
+        ]
+      );
+      checkin = { checkin_id: Number(rows.rows[0].id), phase_id: phase, share_health_record: true };
+      input = {
+        tenant_id: 'clinic-demo',
+        specialty: 'general',
+        service_flow: 'clinical',
+        task_id: crypto.randomUUID(),
+        consent_version: 'v1',
+        checkin,
+      };
+    });
+    afterEach(async () => {
+      try {
+        await client.query('ROLLBACK');
+      } finally {
+        await client.end();
+      }
+    });
+
+    test('opens the exact consented snapshot through the Doctor profile and reuses it after a new phase', async () => {
+      const valid = schema.parse(input);
+      expect(
+        schema.safeParse({ ...input, checkin: { ...checkin, share_health_record: false } }).success
+      ).toBe(false);
+      expect(schema.safeParse({ ...input, clinical_intake: { severity: 'mild' } }).success).toBe(
+        false
+      );
+      expect(await readCheckin(pool, otherId, checkin)).toEqual({ kind: 'CHECKIN_UNAVAILABLE' });
+      await client.query(
+        `INSERT INTO health_checkin_occurrences
+          (user_id, checkin_id, session_date, initial_status, current_status, flow_state, triage_summary,
+           started_at, completed_at, snapshot_updated_at)
+         VALUES ($1,$2,CURRENT_DATE,'tired','tired','follow_up','Earlier same-day result',
+                 now() - interval '3 hours',now() - interval '2 hours',now() - interval '1 hour')`,
+        [userId, checkin.checkin_id]
+      );
+      expect(await requestTask(pool, userId, valid)).toMatchObject({ kind: 'CREATED' });
+      await client.query(
+        "UPDATE health_checkins SET triage_summary='Changed', triage_state='{}' WHERE id=$1",
+        [checkin.checkin_id]
+      );
+      expect(await requestTask(pool, userId, valid)).toMatchObject({ kind: 'CREATED' });
+      const events = await client.query(
+        'SELECT payload, checkin_attachment FROM doctor_task_outbox WHERE event_id=$1',
+        ['doctor.task.requested:' + input.task_id]
+      );
+      expect(events.rowCount).toBe(1);
+      expect(events.rows[0].checkin_attachment).toMatch(/^asinu:enc:v1:/);
+      expect(events.rows[0].payload.payload).toMatchObject({
+        priority: 'high',
+        clinical_intake: {
+          source: 'checkin',
+          severity: 'high',
+          share_health_record: true,
+        },
+        legal_screening: { screening_version: 'checkin-v1' },
+      });
+      expect(JSON.stringify(events.rows[0].payload)).not.toContain('Fixture conclusion');
+      const body = {
+        task_id: input.task_id,
+        app_user_id: String(userId),
+        tenant_id: input.tenant_id,
+      };
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = crypto
+        .createHmac('sha256', secret)
+        .update(timestamp + '.' + JSON.stringify(body))
+        .digest('hex');
+      const result = await profile(pool, {
+        body,
+        headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
+      });
+      expect(result.shared_checkin).toMatchObject({
+        checkin_id: checkin.checkin_id,
+        phase_id: phase,
+        conclusion: 'Fixture conclusion',
+        answers: [{ question: 'Fixture question?', answer: 'Fixture symptom' }],
+        health_timeline: expect.stringContaining('Fixture condition'),
+      });
+      expect(result.medical_conditions).toEqual(['Fixture condition']);
+      expect(result.shared_checkin.health_timeline).toContain('Earlier same-day result');
+    });
+
+    test('declines stale, incomplete, emergency or in-person assessments without sending a task', async () => {
+      expect(
+        await requestTask(pool, userId, { ...input, checkin: { ...checkin, phase_id: 'older' } })
+      ).toMatchObject({ kind: 'CHECKIN_UNAVAILABLE' });
+      await client.query(
+        "UPDATE health_checkins SET triage_state=jsonb_set(triage_state,'{completed,result,hasRedFlag}','true') WHERE id=$1",
+        [checkin.checkin_id]
+      );
+      expect(await requestTask(pool, userId, input)).toMatchObject({
+        kind: 'CHECKIN_NEEDS_IN_PERSON',
+      });
+      await client.query("UPDATE health_checkins SET triage_severity='emergency' WHERE id=$1", [
+        checkin.checkin_id,
+      ]);
+      expect(await requestTask(pool, userId, input)).toMatchObject({
+        kind: 'REMOTE_CARE_EMERGENCY_BLOCKED',
+      });
+      await client.query('UPDATE health_checkins SET triage_completed_at=NULL WHERE id=$1', [
+        checkin.checkin_id,
+      ]);
+      expect(await requestTask(pool, userId, input)).toMatchObject({ kind: 'CHECKIN_UNAVAILABLE' });
+      expect(
+        (
+          await client.query('SELECT 1 FROM doctor_task_outbox WHERE event_id=$1', [
+            'doctor.task.requested:' + input.task_id,
+          ])
+        ).rowCount
+      ).toBe(0);
+    });
+  }
+);

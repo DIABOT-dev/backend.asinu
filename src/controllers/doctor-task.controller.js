@@ -2,6 +2,7 @@ const { t, getLang } = require('../i18n');
 const { z } = require('zod');
 const {
   doctorTaskRequestSchema,
+  checkinReferenceSchema,
   patientRatingRequestSchema,
   privacyRequestSchema,
   doctorRecommendationRequestSchema,
@@ -54,6 +55,23 @@ const screenDoctorConsultation = async (pool, req, res) => {
   return res.json({ ok: true, data: evaluateConsultationScreening(parsed.data, patient) });
 };
 
+const previewCheckinAttachment = async (pool, req, res) => {
+  const parsed = checkinReferenceSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  const { readCompletedCheckin } = require('../services/integrations/doctor-checkin-attachment.service');
+  const outcome = await readCompletedCheckin(pool, req.user.id, parsed.data);
+  if (!outcome.attachment) return checkinAttachmentError(outcome.kind, req, res);
+  return res.json({ ok: true, data: outcome.attachment });
+};
+
+function checkinAttachmentError(code, req, res) {
+  const messages = { REMOTE_CARE_EMERGENCY_BLOCKED: 'doctor.remote_care_emergency_blocked',
+    CHECKIN_NEEDS_IN_PERSON: 'doctor.screening.result.needs_in_person',
+    CHECKIN_WARNINGS_UNCLEAR: 'doctor.screening.result.incomplete' };
+  return res.status(messages[code] ? 422 : 409).json({ ok: false, code,
+    error: t(messages[code] || 'doctor.checkin.unavailable', getLang(req)) });
+}
+
 const requestDoctorTask = async (pool, req, res) => {
   const parsed = doctorTaskRequestSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -65,6 +83,7 @@ const requestDoctorTask = async (pool, req, res) => {
   }
 
   const outcome = await createDoctorTask(pool, req.user.id, parsed.data);
+  if (parsed.data.checkin && outcome.kind !== 'CREATED' && outcome.kind !== 'PATIENT_NOT_FOUND') return checkinAttachmentError(outcome.kind, req, res);
   if (outcome.kind === 'PATIENT_NOT_FOUND') {
     return res.status(404).json({
       ok: false,
@@ -454,6 +473,7 @@ module.exports = {
   doctorVoiceAccess,
   patientVoiceAccess,
   screenDoctorConsultation,
+  previewCheckinAttachment,
   requestDoctorTask,
   submitDoctorRating,
   requestDoctorPrivacy,

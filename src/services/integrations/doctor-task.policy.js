@@ -12,7 +12,12 @@ const EMPTY_CLINICAL_SUPPORT = Object.freeze({
   rules: [],
 });
 
-const doctorTaskRequestSchema = z
+const checkinReferenceSchema = z.object({
+  checkin_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  phase_id: z.string().trim().min(1).max(160),
+}).strict();
+
+const manualTaskRequestSchema = z
   .object({
     tenant_id: z.string().trim().min(1).max(120),
     specialty: z.string().trim().min(1).max(120),
@@ -40,6 +45,15 @@ const doctorTaskRequestSchema = z
     previous_task_id: z.string().trim().min(1).max(160).optional(),
   })
   .strict();
+
+const doctorTaskRequestSchema = z.union([
+  manualTaskRequestSchema,
+  manualTaskRequestSchema.omit({ summary: true, clinical_intake: true, previous_task_id: true, medical_record_ref: true })
+    .extend({
+      service_flow: z.literal('clinical'),
+      checkin: checkinReferenceSchema.extend({ share_health_record: z.literal(true) }),
+    }).strict(),
+]);
 
 const patientRatingRequestSchema = z
   .object({
@@ -446,7 +460,7 @@ const buildDoctorTaskEnvelope = ({ user, input }) => {
       legal_screening: input.screening_result || screenRemoteCareSuitability(input),
       // Keep the signed Doctor contract stable. The full, server-rendered
       // screening record travels in summary and is persisted in the outbox.
-      clinical_intake: {
+      clinical_intake: input.checkin ? input.clinical_intake : {
         symptom_onset: input.clinical_intake.symptom_onset,
         progression: input.clinical_intake.progression,
         severity: input.clinical_intake.severity,
@@ -495,6 +509,7 @@ const buildPrivacyRequestEnvelope = ({ userId, input }) => {
 };
 
 module.exports = {
+  checkinReferenceSchema,
   doctorTaskRequestSchema,
   patientRatingRequestSchema,
   privacyRequestSchema,
