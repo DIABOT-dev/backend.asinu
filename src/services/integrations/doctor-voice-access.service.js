@@ -2,7 +2,7 @@
 
 const { AccessToken, RoomConfiguration, TrackSource } = require('livekit-server-sdk');
 
-async function issueVoiceAccess(roomId, role) {
+async function issueVoiceAccess(roomId, role, mode = 'voice') {
   const { LIVEKIT_URL: url, LIVEKIT_API_KEY: key, LIVEKIT_API_SECRET: secret } = process.env;
   if (!url || !key || !secret) {
     throw Object.assign(new Error('Consultation audio is unavailable.'), {
@@ -11,10 +11,10 @@ async function issueVoiceAccess(roomId, role) {
   }
   const token = new AccessToken(key, secret, { identity: role, ttl: '2m' });
   token.addGrant({
-    room: `asinu-voice-${roomId}`,
+    room: `asinu-${mode}-${roomId}`,
     roomJoin: true,
     canPublish: true,
-    canPublishSources: [TrackSource.MICROPHONE],
+    canPublishSources: mode === 'video' ? [TrackSource.MICROPHONE, TrackSource.CAMERA] : [TrackSource.MICROPHONE],
     canSubscribe: true,
     canPublishData: false,
   });

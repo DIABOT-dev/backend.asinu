@@ -238,13 +238,14 @@ const patientVoiceAccessSchema = z.object({
   room_id: z.string().uuid(),
 }).strict();
 const doctorVoiceAccessSchema = z.object({
-  operation: z.literal('mint_doctor_consultation_audio'),
+  operation: z.enum(['mint_doctor_consultation_audio', 'mint_doctor_consultation_video']),
   room_id: z.string().uuid(),
 }).strict();
 
-const isCurrentVoiceRoom = async (tenantId, taskId, userId, roomId) => {
+const currentCallRoom = async (tenantId, taskId, userId, roomId) => {
   const status = await requestDoctorTaskStatus({ input: { tenant_id: tenantId, task_id: taskId, app_user_id: userId } });
-  return status?.call_available === true && status.video_room?.provider === 'livekit' && status.video_room.id === roomId;
+  return status?.call_available === true && status.video_room?.provider === 'livekit' && status.video_room.id === roomId
+    ? status.video_room : null;
 };
 
 const patientVoiceAccess = async (pool, req, res) => {
@@ -256,15 +257,16 @@ const patientVoiceAccess = async (pool, req, res) => {
   const app_user_id = String(req.user.id);
   assertTenantAllowed(tenant_id);
   await loadOwnedTask(pool, tenant_id, taskId, app_user_id);
-  if (!(await isCurrentVoiceRoom(tenant_id, taskId, app_user_id, room_id)))
+  const room = await currentCallRoom(tenant_id, taskId, app_user_id, room_id);
+  if (!room)
     return res.status(409).json({ ok: false, code: 'CONSULTATION_CALL_UNAVAILABLE' });
-  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(room_id, 'patient') });
+  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(room_id, 'patient', room.mode === 'video' ? 'video' : 'voice') });
 };
 
 const doctorVoiceAccess = async (_pool, req, res) => {
   const parsed = doctorVoiceAccessSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
-  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(parsed.data.room_id, 'doctor') });
+  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(parsed.data.room_id, 'doctor', parsed.data.operation === 'mint_doctor_consultation_video' ? 'video' : 'voice') });
 };
 
 const callRequestFields = {
@@ -274,7 +276,7 @@ const callRequestFields = {
 const callRequestSchema = z.discriminatedUnion('action', [
   patientVoiceAccessSchema.extend({ action: z.literal('end-room') }),
   patientVoiceAccessSchema.extend({ action: z.literal('room-status') }),
-  z.object({ ...callRequestFields, action: z.literal('request'), mode: z.enum(['voice', 'video']) }).strict(),
+  z.object({ ...callRequestFields, action: z.literal('request'), mode: z.enum(['voice', 'video']), direct_video: z.boolean().optional() }).strict(),
   z.object({ ...callRequestFields, action: z.literal('status') }).strict(),
   z.object({ ...callRequestFields, action: z.literal('cancel') }).strict(),
 ]);
@@ -289,8 +291,8 @@ const requestConsultationCall = async (pool, req, res) => {
   assertTenantAllowed(parsed.data.tenant_id);
   await loadOwnedTask(pool, parsed.data.tenant_id, taskId, userId);
   if (parsed.data.action === 'room-status') {
-    const active = await isCurrentVoiceRoom(parsed.data.tenant_id, taskId, userId, parsed.data.room_id);
-    return res.set('Cache-Control', 'no-store').json({ ok: true, data: { active } });
+    const active = await currentCallRoom(parsed.data.tenant_id, taskId, userId, parsed.data.room_id);
+    return res.set('Cache-Control', 'no-store').json({ ok: true, data: { active: Boolean(active) } });
   }
   const { data } = await deliverDoctorRequest('call-requests', {
     ...parsed.data, task_id: taskId, app_user_id: userId,

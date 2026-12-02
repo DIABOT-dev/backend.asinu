@@ -48,3 +48,18 @@ test('a signed payload for another operation cannot request a doctor grant', asy
   await doctorVoiceAccess({}, { ...req, body: { room_id: roomId } }, response);
   expect(response.status).toHaveBeenCalledWith(400);
 });
+
+test('the authenticated patient and signed doctor receive camera and mic in the same video room', async () => {
+  requestDoctorTaskStatus.mockResolvedValueOnce({ call_available: true, video_room: { provider: 'livekit', id: roomId, mode: 'video' } });
+  const patient = res(), doctor = res();
+  await patientVoiceAccess({}, req, patient);
+  await doctorVoiceAccess({}, { ...req, body: { room_id: roomId, operation: 'mint_doctor_consultation_video' } }, doctor);
+  for (const [response, role] of [[patient, 'patient'], [doctor, 'doctor']]) {
+    const { token } = response.json.mock.calls[0][0].data;
+    const claims = await new TokenVerifier(key, secret).verify(token);
+    expect(claims.sub).toBe(role);
+    expect(claims.video.room).toBe('asinu-video-' + roomId);
+    expect(claims.video.canPublishSources).toEqual(['microphone', 'camera']);
+    expect(claims.roomConfig.maxParticipants).toBe(2);
+  }
+});
