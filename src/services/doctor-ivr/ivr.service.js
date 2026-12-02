@@ -57,7 +57,7 @@ const error = (code, message, statusCode = 409) =>
 const enabled = () => process.env.DOCTOR_IVR_ENABLED === 'true';
 const answerAudioPrefix = 'answer:';
 const MAX_SUPPLEMENT_ROUNDS = 3;
-const SUPPLEMENT_GENERATION_TIMEOUT_MS = 90_000;
+const MAX_QUESTION_GENERATION_TIMEOUT_MS = 120_000;
 const patientAudioJobs = new Map();
 function key() {
   const value = keyringEnabled()
@@ -645,13 +645,13 @@ async function doctorOperation(pool, input) {
     let last, previousDraft, accepted;
     const repairs = [];
     const configuredTimeout = Number(process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS);
-    const questionTimeout =
+    const timeout =
+      !data.supplement &&
       Number.isSafeInteger(configuredTimeout) &&
-      configuredTimeout >= 10000 &&
-      configuredTimeout <= 30000
+      configuredTimeout >= 60_000 &&
+      configuredTimeout <= MAX_QUESTION_GENERATION_TIMEOUT_MS
         ? configuredTimeout
-        : 10000;
-    const timeout = data.supplement === true ? SUPPLEMENT_GENERATION_TIMEOUT_MS : questionTimeout;
+        : MAX_QUESTION_GENERATION_TIMEOUT_MS;
     const deadline = requestStartedAt + timeout;
     for (let attempt = 0; attempt <= 3; attempt++) {
       const targets = !last ? [] : guidedSupplement

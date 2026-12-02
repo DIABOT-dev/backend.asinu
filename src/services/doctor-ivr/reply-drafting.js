@@ -89,7 +89,7 @@ async function draftPatientReply(context, sessions, { address, addressProfile, r
       conflicts: context.conflicts,
     },
   });
-  const deadline = Date.now() + 60_000;
+  const deadline = Date.now() + 120_000;
   let retryInstruction;
   for (let attempt = 1; attempt <= 2; attempt++) {
     const timeoutMs = deadline - Date.now();

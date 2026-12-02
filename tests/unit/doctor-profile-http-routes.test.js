@@ -125,6 +125,7 @@ test('exposes the expected Doctor integration endpoints and methods', () => {
         )
       )
   ).toEqual([
+    'POST /voice-access',
     'POST /care/events',
     'POST /profile',
     'POST /patient-files',

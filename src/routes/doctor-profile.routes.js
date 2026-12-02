@@ -4,8 +4,11 @@ const { bindController } = require('../middleware/controller-handler.middleware'
 const { requireDoctorSignature } = require('../middleware/doctor-signature.middleware');
 const { careEvent } = require('../controllers/doctor-care.controller');
 
+const { doctorVoiceAccess } = require('../controllers/doctor-task.controller');
+
 function doctorProfileRoutes(pool) {
   const router = express.Router();
+  router.post('/voice-access', requireDoctorSignature, bindController(doctorVoiceAccess, pool));
   router.post('/care/events', bindController(careEvent, pool));
   router.post('/profile', bindController(controller.getDoctorPatientProfile, pool));
   router.post('/patient-files', bindController(controller.createDoctorPatientFile, pool));

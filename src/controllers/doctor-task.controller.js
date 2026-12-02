@@ -17,6 +17,7 @@ const {
   requestDoctorDirectory,
   requestDoctorDirectorySpecialties,
   requestDoctorReviews,
+  requestDoctorTaskStatus,
   requestDoctorSpecialties,
   requestDoctorClinics,
   listPrivacyReceipts,
@@ -231,11 +232,48 @@ const listDoctorMessages = async (pool, req, res) => {
   return res.json({ ok: true, data });
 };
 
+const { issueVoiceAccess } = require('../services/integrations/doctor-voice-access.service');
+const patientVoiceAccessSchema = z.object({
+  tenant_id: z.string().trim().min(1).max(120),
+  room_id: z.string().uuid(),
+}).strict();
+const doctorVoiceAccessSchema = z.object({
+  operation: z.literal('mint_doctor_consultation_audio'),
+  room_id: z.string().uuid(),
+}).strict();
+
+const isCurrentVoiceRoom = async (tenantId, taskId, userId, roomId) => {
+  const status = await requestDoctorTaskStatus({ input: { tenant_id: tenantId, task_id: taskId, app_user_id: userId } });
+  return status?.call_available === true && status.video_room?.provider === 'livekit' && status.video_room.id === roomId;
+};
+
+const patientVoiceAccess = async (pool, req, res) => {
+  const taskId = String(req.params.taskId || '').trim();
+  const parsed = patientVoiceAccessSchema.safeParse(req.body);
+  if (!parsed.success || !taskId || taskId.length > 160)
+    return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  const { tenant_id, room_id } = parsed.data;
+  const app_user_id = String(req.user.id);
+  assertTenantAllowed(tenant_id);
+  await loadOwnedTask(pool, tenant_id, taskId, app_user_id);
+  if (!(await isCurrentVoiceRoom(tenant_id, taskId, app_user_id, room_id)))
+    return res.status(409).json({ ok: false, code: 'CONSULTATION_CALL_UNAVAILABLE' });
+  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(room_id, 'patient') });
+};
+
+const doctorVoiceAccess = async (_pool, req, res) => {
+  const parsed = doctorVoiceAccessSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  return res.set('Cache-Control', 'no-store').json({ ok: true, data: await issueVoiceAccess(parsed.data.room_id, 'doctor') });
+};
+
 const callRequestFields = {
   tenant_id: z.string().trim().min(1).max(120),
   request_id: z.string().uuid(),
 };
 const callRequestSchema = z.discriminatedUnion('action', [
+  patientVoiceAccessSchema.extend({ action: z.literal('end-room') }),
+  patientVoiceAccessSchema.extend({ action: z.literal('room-status') }),
   z.object({ ...callRequestFields, action: z.literal('request'), mode: z.enum(['voice', 'video']) }).strict(),
   z.object({ ...callRequestFields, action: z.literal('status') }).strict(),
   z.object({ ...callRequestFields, action: z.literal('cancel') }).strict(),
@@ -250,6 +288,10 @@ const requestConsultationCall = async (pool, req, res) => {
   const userId = String(req.user.id);
   assertTenantAllowed(parsed.data.tenant_id);
   await loadOwnedTask(pool, parsed.data.tenant_id, taskId, userId);
+  if (parsed.data.action === 'room-status') {
+    const active = await isCurrentVoiceRoom(parsed.data.tenant_id, taskId, userId, parsed.data.room_id);
+    return res.set('Cache-Control', 'no-store').json({ ok: true, data: { active } });
+  }
   const { data } = await deliverDoctorRequest('call-requests', {
     ...parsed.data, task_id: taskId, app_user_id: userId,
   });
@@ -407,6 +449,8 @@ const createDoctorMessageAction = async (pool, req, res) => {
 };
 
 module.exports = {
+  doctorVoiceAccess,
+  patientVoiceAccess,
   screenDoctorConsultation,
   requestDoctorTask,
   submitDoctorRating,

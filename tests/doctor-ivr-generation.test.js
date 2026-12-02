@@ -25,6 +25,7 @@ const { synthesizeText } = require('../src/services/checkin-call/audio.service')
 const { doctorOperation, seal } = require('../src/services/doctor-ivr/ivr.service');
 const { fixedFinal } = require('../src/services/doctor-ivr/question-set.schema');
 const { applyQuestionTextRepairs } = require('../src/services/doctor-ivr/question-generation');
+const { draftPatientReply } = require('../src/services/doctor-ivr/reply-drafting');
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -519,7 +520,7 @@ const generate = (pool, data = {}) =>
     data,
   });
 
-test('repairs only the coffee/tea question after a 7589ms first response, within the original budget', async () => {
+test('repairs only the coffee/tea question after a slow first response, sharing the two-minute budget', async () => {
   let now = 1000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   try {
@@ -527,7 +528,7 @@ test('repairs only the coffee/tea question after a 7589ms first response, within
     const replacement = 'Bác có uống trà vào buổi chiều không?';
     callTextAi
       .mockImplementationOnce(async () => {
-        now += 7589;
+        now += 95_000;
         return { content: JSON.stringify(draft), provider: 'openai', model: 'test' };
       })
       .mockImplementationOnce(async () => {
@@ -542,7 +543,7 @@ test('repairs only the coffee/tea question after a 7589ms first response, within
     const { content } = await generate(pool);
     expect(callTextAi).toHaveBeenCalledTimes(2);
     const request = callTextAi.mock.calls[1][0];
-    expect(request).toMatchObject({ timeoutMs: 2411, maxTokens: 200, maxRetries: 0 });
+    expect(request).toMatchObject({ timeoutMs: 25_000, maxTokens: 200, maxRetries: 0 });
     expect(JSON.parse(request.prompt)).toMatchObject({
       repair_targets: [{ index: 2, text: draft.questions[2].text }],
       kept_questions: draft.questions.slice(0, 2),
@@ -612,7 +613,7 @@ test('does not start another provider call when less than 500ms remains', async 
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     callTextAi.mockImplementationOnce(async () => {
-      now += 9750;
+      now += 119_750;
       return { content: JSON.stringify(failedDraft()) };
     });
     await expect(generate(poolFixture())).rejects.toMatchObject({ code: 'IVR_GENERATION_TIMEOUT' });
@@ -629,7 +630,7 @@ test('does not return provider output that arrives after the original deadline',
     const draft = failedDraft();
     draft.questions[2].text = 'Bác có uống trà trước giờ ngủ không?';
     callTextAi.mockImplementationOnce(async () => {
-      now += 10001;
+      now += 120_001;
       return { content: JSON.stringify(draft) };
     });
     await expect(generate(poolFixture())).rejects.toMatchObject({ code: 'IVR_GENERATION_TIMEOUT' });
@@ -639,22 +640,25 @@ test('does not return provider output that arrives after the original deadline',
   }
 });
 
-test('accepts a valid draft that arrives within a configured longer deadline', async () => {
+test.each([
+  ['90000', 90_000],
+  ['25000', 120_000],
+])('uses the supported deadline or the new default for setting %s', async (setting, expectedTimeout) => {
   const previousTimeout = process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS;
-  process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS = '25000';
+  process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS = setting;
   let now = 1000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     const draft = failedDraft();
     draft.questions[2].text = 'Bác có uống trà trước giờ ngủ không?';
     callTextAi.mockImplementationOnce(async () => {
-      now += 12000;
+      now += expectedTimeout - 1000;
       return { content: JSON.stringify(draft) };
     });
     const { content } = await generate(poolFixture());
     expect(content.questions).toHaveLength(4);
     expect(callTextAi).toHaveBeenCalledTimes(1);
-    expect(callTextAi.mock.calls[0][0]).toMatchObject({ timeoutMs: 25000 });
+    expect(callTextAi.mock.calls[0][0]).toMatchObject({ timeoutMs: expectedTimeout });
   } finally {
     clock.mockRestore();
     if (previousTimeout === undefined) delete process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS;
@@ -662,12 +666,12 @@ test('accepts a valid draft that arrives within a configured longer deadline', a
   }
 });
 
-test('allows a supplementary draft to finish after the initial-generation deadline', async () => {
+test('allows a supplementary draft to finish during its second minute', async () => {
   let now = 1000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   try {
     callTextAi.mockImplementationOnce(async () => {
-      now += 55_000;
+      now += 105_000;
       return {
         content: JSON.stringify({
           title: 'Giờ dùng thuốc',
@@ -684,7 +688,7 @@ test('allows a supplementary draft to finish after the initial-generation deadli
       supplement: true,
       supplement_request: 'Hỏi thời điểm uống thuốc giảm đau.',
     });
-    expect(callTextAi.mock.calls[0][0]).toMatchObject({ timeoutMs: 90_000 });
+    expect(callTextAi.mock.calls[0][0]).toMatchObject({ timeoutMs: 120_000 });
     expect(content.questions[0].text).toBe('Bác uống thuốc giảm đau vào buổi nào?');
   } finally {
     clock.mockRestore();
@@ -698,6 +702,22 @@ test('reports provider timeouts distinctly and does not repeat the request', asy
     statusCode: 504,
   });
   expect(callTextAi).toHaveBeenCalledTimes(1);
+});
+
+test('can repair malformed reply JSON within the remaining two-minute budget', async () => {
+  let now = 1000;
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
+  try {
+    const reply = 'Bác nên ghi lại thời điểm xuất hiện triệu chứng.';
+    callTextAi.mockImplementationOnce(async () => {
+      now += 75_000;
+      return { content: '{"reply":' };
+    }).mockResolvedValueOnce({ content: JSON.stringify({ reply }) });
+    await expect(draftPatientReply({}, [], { address: 'bác' })).resolves.toBe(reply);
+    expect(callTextAi.mock.calls.map(([input]) => input.timeoutMs)).toEqual([120_000, 45_000]);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 test('does not retry a consent rejection during repair', async () => {
