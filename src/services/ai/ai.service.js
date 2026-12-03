@@ -168,6 +168,7 @@ async function callTextAiOnce({
     },
     provider: 'openai',
     model,
+    finishReason: response.choices?.[0]?.finish_reason || null,
   };
 }
 

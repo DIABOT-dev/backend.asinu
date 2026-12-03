@@ -65,11 +65,8 @@ const previewCheckinAttachment = async (pool, req, res) => {
 };
 
 function checkinAttachmentError(code, req, res) {
-  const messages = { REMOTE_CARE_EMERGENCY_BLOCKED: 'doctor.remote_care_emergency_blocked',
-    CHECKIN_NEEDS_IN_PERSON: 'doctor.screening.result.needs_in_person',
-    CHECKIN_WARNINGS_UNCLEAR: 'doctor.screening.result.incomplete' };
-  return res.status(messages[code] ? 422 : 409).json({ ok: false, code,
-    error: t(messages[code] || 'doctor.checkin.unavailable', getLang(req)) });
+  return res.status(409).json({ ok: false, code,
+    error: t('doctor.checkin.unavailable', getLang(req)) });
 }
 
 const requestDoctorTask = async (pool, req, res) => {

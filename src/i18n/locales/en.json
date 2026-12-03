@@ -1083,6 +1083,7 @@
   "doctor_ivr.invalid_reply_draft": "AI could not generate a valid draft. You can try again or enter a reply.",
   "doctor_ivr.reply_draft_unavailable": "Unable to draft the reply. Please try again.",
   "doctor_ivr.generation_timeout": "AI did not finish drafting in time. You can retry or write your own questions.",
+  "doctor_ivr.question_already_answered": "The AI draft repeated information the patient already provided. Specify what you still need to ask.",
   "doctor_ivr.supplement_duration_limit": "These questions exceed five minutes. Shorten the list or split it into two follow-up rounds.",
   "doctor_ivr.preview_unavailable": "Could not play the Tuấn Anh voice. Please retry.",
   "doctor_ivr.audio_too_short": "The recording is too short. Please record again.",

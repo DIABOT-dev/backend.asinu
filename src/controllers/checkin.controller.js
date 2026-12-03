@@ -400,7 +400,9 @@ async function healthReportHandler(pool, req, res) {
 
   const days = period === 'month' ? 30 : 7;
   try {
-    const report = await checkinService.getHealthReport(pool, req.user.id, days, dateRange);
+    const report = await checkinService.getHealthReport(pool, req.user.id, days, dateRange, {
+      includeOccurrences: req.query.include_occurrences === '1',
+    });
     return res.json({ ok: true, period, month: req.query.month || undefined, ...report });
   } catch (err) {
     return res

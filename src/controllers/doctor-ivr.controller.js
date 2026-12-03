@@ -101,9 +101,10 @@ function createDoctorIvrController(pool) {
       if (input.operation === 'draft_reply')
         input.data = z.object({
           session_id: z.string().uuid(),
+          doctor_opinion: z.string().trim().optional(),
           revision: z.object({
             current_reply: z.string().trim().min(1),
-            feedback: z.string().trim().min(1),
+            feedback: z.string().trim().optional(),
           }).strict().optional(),
         }).strict().parse(input.data);
       if (input.operation === 'reply_video')

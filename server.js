@@ -223,6 +223,7 @@ const GLOBAL_ERROR_MESSAGE_KEYS = {
   DOCTOR_AI_SUMMARY_TIMEOUT: 'error.doctor_ai_summary_timeout',
   IVR_GENERATION_FAILED: 'doctor_ivr.generation_failed',
   IVR_GENERATION_TIMEOUT: 'doctor_ivr.generation_timeout',
+  IVR_QUESTION_ALREADY_ANSWERED: 'doctor_ivr.question_already_answered',
   IVR_SUPPLEMENT_DURATION_LIMIT: 'doctor_ivr.supplement_duration_limit',
   IVR_INVALID_REPLY_DRAFT: 'doctor_ivr.invalid_reply_draft',
   IVR_REPLY_DRAFT_UNAVAILABLE: 'doctor_ivr.reply_draft_unavailable',

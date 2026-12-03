@@ -3,6 +3,7 @@ const { z } = require('zod');
 const { questionIssues, questionMessages } = require('./content-quality');
 const MAX_INITIAL_DURATION_SECONDS = 180;
 const MAX_SUPPLEMENT_DURATION_SECONDS = 300;
+const MAX_OPTION_LABEL_WORDS = 16;
 const QUESTION_TRANSITION_SECONDS = 5;
 // A session cannot fit more questions than this even before any text is read.
 const MAX_SESSION_QUESTIONS = Math.floor(
@@ -31,7 +32,7 @@ const option = z
   .object({
     id: identifier,
     key: z.number().int().min(1).max(6),
-    label: phrase(8),
+    label: phrase(MAX_OPTION_LABEL_WORDS),
     type: z.enum(['option', 'voice']),
     max_record_s: z.number().int().optional(),
     next: identifier.optional(),
@@ -74,7 +75,7 @@ function estimateDuration(content) {
   ].join(' ');
   return Math.ceil(words(spoken) / 2.7 + content.questions.length * QUESTION_TRANSITION_SECONDS);
 }
-function validateQuestionSet(value, { supplement = false } = {}) {
+function validateQuestionSet(value, { supplement = false, suggestions = false } = {}) {
   const content = base.parse(value);
   const fail = (message, reason, questionIndex) => {
     throw Object.assign(new Error(message), {
@@ -84,8 +85,6 @@ function validateQuestionSet(value, { supplement = false } = {}) {
       questionIndex,
     });
   };
-  const count = content.questions.length - 1;
-  if (!supplement && (count < 3 || count > 7)) fail('Phiên đầu cần 3–7 câu nội dung.');
   const ids = new Set(),
     texts = new Set(),
     allOptions = new Set();
@@ -154,10 +153,8 @@ function validateQuestionSet(value, { supplement = false } = {}) {
         q.unit ||
         ordinary.some((o) => o.range) ||
         /bao lâu|bao nhiêu (?:phút|giờ|ngày|tuần|tháng)|số ngày/iu.test(q.text) ||
-        ordinary.some((o) => /\d.*(?:phút|giờ|ngày|tuần|tháng)/iu.test(o.label)) ||
         (measurement &&
-          (/bao nhiêu|khoảng nào|chỉ số|số đo|đo được|mức nào/iu.test(q.text) ||
-            ordinary.some((o) => /\d/u.test(o.label))))
+          /bao nhiêu|khoảng nào|chỉ số|số đo|đo được|mức nào/iu.test(q.text))
       ) {
         if (!q.unit || ordinary.some((o) => !o.range))
           failQuestion(
@@ -182,7 +179,7 @@ function validateQuestionSet(value, { supplement = false } = {}) {
   }
   const duration = estimateDuration(content);
   const durationLimit = maxIvrDurationSeconds(supplement);
-  if (duration > durationLimit)
+  if (!suggestions && duration > durationLimit)
     fail(`Nội dung đọc quá dài cho phiên ${durationLimit / 60} phút.`, 'duration_limit');
   return { ...content, est_duration_s: duration };
 }
@@ -313,7 +310,7 @@ function materializeGeneratedQuestions(
                 .array(
                   z
                     .object({
-                      label: phrase(8),
+                      label: phrase(MAX_OPTION_LABEL_WORDS),
                       unknown: z.boolean().optional(),
                       range: range.optional(),
                       suggested_red_flag: z.boolean().optional(),
@@ -393,5 +390,6 @@ module.exports = {
   normalize,
   materializeGeneratedQuestions,
   maxIvrDurationSeconds,
+  MAX_OPTION_LABEL_WORDS,
   MAX_SESSION_QUESTIONS,
 };

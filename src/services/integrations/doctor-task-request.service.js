@@ -126,23 +126,29 @@ async function requestDoctorTask(pool, userId, input) {
         const { markdown } = await buildHealthTimeline(db, userId, { forConsultation: true });
         newAttachment = sealAttachment(userId, { ...attachment, health_timeline: markdown });
       }
+      // Keep the original signed facts for retries of tasks submitted before review intake.
+      const review = attachment.warning_signs !== undefined;
+      const emergency = attachment.severity === 'emergency';
+      const priority = emergency ? 'urgent'
+        : attachment.severity === 'high' || attachment.warning_signs === 'reported' ? 'high' : 'normal';
       input = {
         ...input,
         summary: t('doctor.checkin.attached', patient.language_preference || 'vi'),
-        priority: attachment.severity === 'high' ? 'high' : 'normal',
+        priority,
         clinical_intake: {
           source: 'checkin',
           checkin_id: attachment.checkin_id,
           phase_id: attachment.phase_id,
           severity: attachment.severity,
           share_health_record: true,
+          ...(review && { warning_signs: attachment.warning_signs }),
         },
         screening_result: {
-          emergency: false,
-          suitable_for_remote_care: true,
-          reason: 'completed_checkin',
+          emergency,
+          suitable_for_remote_care: review ? null : true,
+          reason: review ? 'checkin_review_requested' : 'completed_checkin',
           screened_at: attachment.completed_at,
-          screening_version: 'checkin-v1',
+          screening_version: review ? 'checkin-review-v1' : 'checkin-v1',
         },
       };
     }

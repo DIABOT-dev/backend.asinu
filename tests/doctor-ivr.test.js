@@ -164,15 +164,15 @@ describe('physician-reviewed IVR question contract', () => {
     q.options[1].range = { min: 4, max: null, include_min: false, include_max: false };
     expect(validateQuestionSet(value)).toBeTruthy();
   });
-  test('a supplement accepts one content question while the first session needs at least three', () => {
+  test('the first session and a supplement both accept one selected content question', () => {
     const value = content();
     value.questions.splice(0, 2);
-    expect(() => validateQuestionSet(value)).toThrow();
+    expect(validateQuestionSet(value).questions).toHaveLength(2);
     expect(validateQuestionSet(value, { supplement: true }).questions).toHaveLength(2);
   });
   test('allows a supplementary draft longer than three minutes and enforces the five-minute limit', () => {
     const value = extendedSupplement(16);
-    expect(() => validateQuestionSet(value)).toThrow('Phiên đầu cần 3–7 câu nội dung');
+    expect(() => validateQuestionSet(value)).toThrow('Nội dung đọc quá dài cho phiên 3 phút');
     const valid = validateQuestionSet(value, { supplement: true });
     expect(valid.questions).toHaveLength(17);
     expect(valid.est_duration_s).toBeGreaterThan(180);
@@ -214,6 +214,7 @@ describe('IVR encryption boundary', () => {
 const describeDb = process.env.DOCTOR_IVR_TEST_DATABASE_URL ? describe : describe.skip;
 describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
   let pool, admin, ivr, worker, schema, synthesizeAudio, replyAi, clinicalContext, uploadVideo, removeVideo;
+  let draftController;
   const input = {
     tenant_id: 'clinic-demo',
     task_id: 'ivr-fixture-task',
@@ -364,6 +365,8 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       mime === 'video/mp4' ? 'https://fixture.invalid/private-video?expires_at=123' : null
     );
     ivr = require('../src/services/doctor-ivr/ivr.service');
+    const { createDoctorIvrController } = require('../src/controllers/doctor-ivr.controller');
+    draftController = createDoctorIvrController(pool).doctorOperation;
     jest.resetModules();
     // Reload the worker after spies so every external side effect remains mocked.
     // The service itself stays connected to the same isolated Pool.
@@ -530,6 +533,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await invoke('reply', { session_id: s.id, reply: 'Bác sĩ đã xem thông tin của anh/chị.' });
     s = await ivr.patientGet(pool, 1, s.id);
     expect(s.doctor_reply).toContain('đã xem');
+    expect(s).toMatchObject({ tenant_id: input.tenant_id, follow_up_chat_open: true });
     expect(s.report).toBeNull();
     await expect(ivr.replyAudio(pool, 2, s.id)).rejects.toMatchObject({ statusCode: 404 });
     const recording = await ivr.replyAudio(pool, 1, s.id);
@@ -540,10 +544,45 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     expect(synthesizeAudio).toHaveBeenLastCalledWith(s.doctor_reply, 'vi', expect.any(Object));
     s = await ivr.patientAction(pool, 1, s.id, { action: 'ack' });
     expect(s.status).toBe('closed');
+    const followUpUntil = new Date(Date.now() + 60_000).toISOString();
+    await pool.query(
+      `INSERT INTO doctor_task_lifecycle_events(tenant_id, task_id, status, doctor_ref, payload, occurred_at, created_at)
+       VALUES($1, $2, 'completed', $3, $4, NOW(), NOW())`,
+      [input.tenant_id, input.task_id, input.doctor_id, { follow_up_until: followUpUntil }]
+    );
+    await expect(ivr.patientGet(pool, 1, s.id)).resolves.toMatchObject({
+      status: 'closed', follow_up_chat_open: true, follow_up_until: followUpUntil,
+    });
+    const videoBytes = Buffer.from('1a45dfa3666978747572652d766964656f', 'hex');
+    const video = {
+      session_id: s.id, request_id: randomUUID(), mime_type: 'video/webm',
+      video_base64: videoBytes.toString('base64'),
+    };
+    uploadVideo.mockResolvedValueOnce({
+      public_id: 'fixture/additional-video', secure_url: 'https://fixture.invalid/authenticated/video',
+      bytes: videoBytes.length, format: 'mp4', width: 640, audio: { codec: 'aac' }, duration: 24,
+    });
+    await expect(invoke('reply_video', video)).resolves.toEqual({ id: s.id });
+    await expect(invoke('reply_video', video)).resolves.toEqual({ id: s.id, duplicate: true });
+    await expect(ivr.patientGet(pool, 1, s.id)).resolves.toMatchObject({
+      status: 'closed', doctor_reply: s.doctor_reply, replied_at: s.replied_at,
+      doctor_reply_video: { url: 'https://fixture.invalid/private-video?expires_at=123' },
+    });
+    const videoEvents = await pool.query(
+      'SELECT event_type FROM doctor_ivr_events WHERE session_id=$1 AND event_type IN ($2,$3) ORDER BY created_at',
+      [s.id, 'session.replied', 'reply.video_added']
+    );
+    expect(videoEvents.rows.map(({ event_type }) => event_type)).toEqual(['session.replied', 'reply.video_added']);
     expect((await ivr.patientAction(pool, 1, s.id, { action: 'ack' })).status).toBe('closed');
     const synthesisCount = synthesizeAudio.mock.calls.length;
     await expect(ivr.replyAudio(pool, 1, s.id)).resolves.toEqual(recording);
     expect(synthesizeAudio).toHaveBeenCalledTimes(synthesisCount);
+    await pool.query(
+      `UPDATE doctor_task_lifecycle_events SET payload=$3 WHERE tenant_id=$1 AND task_id=$2`,
+      [input.tenant_id, input.task_id, { follow_up_until: new Date(Date.now() - 1000).toISOString() }]
+    );
+    await expect(ivr.patientGet(pool, 1, s.id)).resolves.toMatchObject({ follow_up_chat_open: false });
+    await expect(invoke('reply_video', video)).rejects.toMatchObject({ code: 'IVR_TASK_CLOSED' });
   });
   test('reads a saved choice through cached VieNeu audio scoped to the patient and question', async () => {
     await newTask('answer-audio');
@@ -827,13 +866,25 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       blood_pressure: [{ systolic: 126, diastolic: 79, occurred_at: '2026-10-20T07:00:00Z' }],
     });
     const draft = 'Khi gặp bác sĩ, anh hãy cho bác sĩ biết thời điểm bắt đầu ghi nhật ký.';
+    const opinion = 'Giải thích mục đích của việc đem theo nhật ký.';
+    const requestDraft = async (data) => {
+      const response = { set: jest.fn().mockReturnThis(), json: jest.fn(), status: jest.fn() };
+      const next = jest.fn();
+      await draftController({ body: { ...input, operation: 'draft_reply', data } }, response, next);
+      expect(next).not.toHaveBeenCalled();
+      expect(response.status).not.toHaveBeenCalled();
+      return response.json.mock.calls[0][0].data;
+    };
     replyAi
       .mockResolvedValueOnce({ content: JSON.stringify({ reply: 'Anh có thể chia sẻ thêm không?' }) })
-      .mockResolvedValueOnce({ content: JSON.stringify({ reply: draft }) });
-    await expect(invoke('draft_reply', { session_id: s.id })).resolves.toEqual({ reply: draft });
-    expect(replyAi.mock.calls.at(-1)[0].system).toContain('Loại bỏ mọi câu hỏi, dấu hỏi');
+      .mockResolvedValueOnce({ content: draft });
+    await expect(requestDraft({ session_id: s.id, doctor_opinion: ` ${opinion} ` })).resolves.toEqual({
+      reply: draft,
+    });
     const prompt = JSON.parse(replyAi.mock.calls.at(-1)[0].prompt);
+    expect(prompt.retry_instruction).toContain('Loại bỏ mọi câu hỏi, dấu hỏi');
     expect(prompt).toMatchObject({
+      doctor_opinion: opinion,
       conversation,
       screening: { answers: clinicalIntake },
       patient_profile: { conditions: ['Tăng huyết áp'] },
@@ -844,7 +895,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     expect(prompt.ivr_rounds[3].answers.at(-1)).toMatchObject({ answer: 'Không' });
     clinicalContext.mockResolvedValueOnce({ conversation, clinical_intake: clinicalIntake });
     replyAi
-      .mockResolvedValueOnce({ content: 'Invalid fixture JSON' })
+      .mockResolvedValueOnce({ content: '{"reply":' })
       .mockResolvedValueOnce({ content: JSON.stringify({ reply: '' }) });
     await expect(invoke('draft_reply', { session_id: s.id })).rejects.toMatchObject({
       code: 'IVR_INVALID_REPLY_DRAFT',
@@ -855,6 +906,18 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(invoke('draft_reply', { session_id: s.id })).rejects.toMatchObject({
       code: 'IVR_REPLY_DRAFT_UNAVAILABLE',
       statusCode: 502,
+    });
+    const defaultRevision = { current_reply: draft };
+    clinicalContext.mockResolvedValueOnce({ conversation, clinical_intake: clinicalIntake });
+    replyAi.mockResolvedValueOnce({ content: draft });
+    await expect(requestDraft({
+      session_id: s.id,
+      doctor_opinion: opinion,
+      revision: defaultRevision,
+    })).resolves.toEqual({ reply: draft });
+    expect(JSON.parse(replyAi.mock.calls.at(-1)[0].prompt)).toMatchObject({
+      doctor_opinion: opinion,
+      revision: defaultRevision,
     });
     const revision = { current_reply: draft, feedback: 'Giải thích rõ từng vấn đề đã trao đổi.' };
     const revisedReply = `${'Bác sĩ đã xem thông tin tư vấn và hồ sơ sức khỏe. '.repeat(145)}${draft}`;

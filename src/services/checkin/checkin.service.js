@@ -44,11 +44,15 @@ const { buildCheckinContext, applyIllusion } = require('../../core/checkin/illus
 const { rebuildPatientHealthTimeline } = require('../health/health-timeline.service');
 const logger = require('../../lib/logger');
 const checkinCallService = require('../checkin-call/checkin-call.service');
-const { createCancelCheckpoint, publicCheckinSession } = require('./checkin-cancellation.service');
+const {
+  createCancelCheckpoint,
+  publicCheckinSession,
+  phaseIdOf,
+  isCompletedCheckinResult,
+} = require('./checkin-cancellation.service');
 const { isRoutineMonitoringCheckin } = require('./checkin-inactivity.policy');
 const { buildPatientContext } = require('./patient-context.service');
 const { withCheckinAiWait } = require('../ai/checkin-wait-policy.service');
-const { phaseIdOf } = require('./checkin-cancellation.service');
 const console = { log: logger.debug, error: logger.error, warn: logger.warn };
 
 function evaluateEarlySignalAfterSymptoms(pool, userId, checkinId, answers, sessionDate, canonicalSymptoms) {
@@ -246,13 +250,22 @@ async function getTodayCheckin(pool, userId, requestLang = null) {
  */
 async function archiveCheckinOccurrence(pool, session) {
   if (!session) return;
+  const state = session.triage_state || {};
+  const assessment = isCompletedCheckinResult(session) && state.completed?.result
+    ? {
+        phase: state.phase,
+        phase_id: phaseIdOf(session),
+        baseline_answers: state.baseline_answers,
+        completed: state.completed,
+      }
+    : null;
   await pool.query(
     `INSERT INTO health_checkin_occurrences
        (checkin_id, user_id, session_date, source, initial_status, current_status,
         flow_state, body_locations, body_location_other, triage_messages,
         triage_summary, triage_severity, family_alerted, emergency_triggered,
-        started_at, completed_at, snapshot_updated_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17)
+        started_at, completed_at, snapshot_updated_at, triage_state)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16,$17,$18::jsonb)
      ON CONFLICT (checkin_id, snapshot_updated_at) DO NOTHING`,
     [
       session.id,
@@ -272,6 +285,7 @@ async function archiveCheckinOccurrence(pool, session) {
       session.occurrence_started_at || session.created_at || new Date(),
       session.triage_completed_at || session.resolved_at || session.updated_at || new Date(),
       session.updated_at || new Date(),
+      assessment ? JSON.stringify(assessment) : null,
     ]
   );
 }
@@ -441,6 +455,7 @@ async function recordFollowUp(pool, userId, checkinId, newStatus) {
 
   const nextAt = calcNextCheckin(flowState, newStatus, followUpCount);
 
+  if (isCompletedCheckinResult(session)) await archiveCheckinOccurrence(pool, session);
   const { rows } = await pool.query(
     `UPDATE health_checkins SET
        current_status   = $1,
@@ -1866,7 +1881,7 @@ async function runMorningCheckin(pool, hour) {
  * @param {number} days - 7 (tuần) hoặc 30 (tháng)
  * @param {{startDate: string, endDateExclusive: string, totalDays: number}|null} dateRange
  */
-async function getHealthReport(pool, userId, days = 7, dateRange = null) {
+async function getHealthReport(pool, userId, days = 7, dateRange = null, { includeOccurrences = false } = {}) {
   const since = new Date();
   since.setDate(since.getDate() - days);
   const startDate = dateRange?.startDate || since.toISOString().slice(0, 10);
@@ -1883,7 +1898,8 @@ async function getHealthReport(pool, userId, days = 7, dateRange = null) {
             triage_summary, triage_severity, triage_messages,
             body_locations, body_location_other, triage_completed_at,
             resolved_at, family_alerted, emergency_triggered, last_response_at,
-            occurrence_started_at AS created_at
+            occurrence_started_at AS created_at,
+            ${includeOccurrences ? 'triage_state' : 'NULL::jsonb AS triage_state'}
      FROM health_checkins
      WHERE user_id = $1 AND session_date >= $2
        ${rangeClause}
@@ -1993,8 +2009,9 @@ async function getHealthReport(pool, userId, days = 7, dateRange = null) {
     ]);
     const msgs = Array.isArray(s.triage_messages) ? s.triage_messages : [];
     for (const m of msgs) {
-      if (m.answer) {
-        const answer = m.answer.toLowerCase().trim();
+      for (const value of Array.isArray(m.answer) ? m.answer : [m.answer]) {
+        if (typeof value !== 'string') continue;
+        const answer = value.toLowerCase().trim();
         if (answer.length > 1 && answer.length < 50 && !NON_SYMPTOM_ANSWERS.has(answer)) {
           symptomMap[answer] = (symptomMap[answer] || 0) + 1;
         }
@@ -2036,9 +2053,50 @@ async function getHealthReport(pool, userId, days = 7, dateRange = null) {
   if (trend === 'improving') highlights.push({ type: 'trend', value: 'improving' });
   if (trend === 'worsening') highlights.push({ type: 'trend', value: 'worsening' });
 
-  // Session summaries cho UI
-  const sessionSummaries = sessions.map((s) => ({
-    id: s.id,
+  let history = sessions;
+  if (includeOccurrences) {
+    const { rows: archived } = await pool.query(
+      `SELECT DISTINCT ON (a.checkin_id, a.started_at, a.completed_at)
+              h.id, a.id AS occurrence_id, a.session_date::text AS session_date,
+              a.initial_status, a.current_status, a.flow_state, a.triage_summary, a.triage_severity,
+              a.triage_messages, a.triage_state, a.body_locations, a.body_location_other,
+              a.emergency_triggered, a.started_at AS created_at, a.completed_at AS triage_completed_at
+       FROM health_checkin_occurrences a
+       JOIN health_checkins h ON h.id = a.checkin_id AND h.user_id = a.user_id
+       WHERE a.user_id = $1 AND a.session_date >= $2
+         ${endDateExclusive ? 'AND a.session_date < $3' : ''}
+         AND (a.triage_summary IS NOT NULL OR a.current_status = 'fine')
+         AND NOT (
+           a.started_at = h.occurrence_started_at AND (
+             (h.triage_completed_at IS NOT NULL AND a.completed_at = h.triage_completed_at
+              AND (h.triage_state->>'phase' IS DISTINCT FROM 'followup'
+                   OR h.triage_state->'completed' IS NOT NULL))
+             OR (h.initial_status = 'fine' AND a.triage_summary IS NULL)
+           )
+         )
+       ORDER BY a.checkin_id, a.started_at, a.completed_at,
+                (a.triage_state IS NOT NULL) DESC, a.id DESC`,
+      rangeParams
+    );
+    const current = sessions.flatMap((session) => {
+      if (isCompletedCheckinResult(session) || session.emergency_triggered) return [session];
+      if (session.current_status !== 'fine') return [];
+      return [{
+        ...session,
+        initial_status: 'fine',
+        created_at: session.last_response_at || session.created_at,
+        triage_summary: null,
+        triage_severity: null,
+        triage_completed_at: null,
+        triage_messages: [],
+      }];
+    });
+    const historyTime = (session) => new Date(session.triage_completed_at || session.created_at).getTime();
+    history = [...current, ...archived].sort((a, b) => historyTime(b) - historyTime(a));
+  }
+
+  const sessionSummaries = history.map((s) => ({
+    id: includeOccurrences ? Number(s.id) : s.id,
     date: s.session_date,
     status: s.initial_status,
     currentStatus: s.current_status,
@@ -2053,6 +2111,15 @@ async function getHealthReport(pool, userId, days = 7, dateRange = null) {
     bodyLocations: s.body_locations || [],
     bodyLocationOther: s.body_location_other,
     messages: Array.isArray(s.triage_messages) ? s.triage_messages : [],
+    ...(includeOccurrences && {
+      occurrenceId: s.occurrence_id || null,
+      phaseId: isCompletedCheckinResult(s) && s.triage_summary &&
+        (s.emergency_triggered || ['low', 'medium', 'high', 'emergency'].includes(s.triage_severity))
+        ? s.occurrence_id
+          ? `archive:${s.occurrence_id}`
+          : phaseIdOf({ ...s, occurrence_started_at: s.created_at })
+        : null,
+    }),
   }));
 
   // Engagement stats (habit report)

@@ -22,6 +22,7 @@ const {
 } = require('./question-set.schema');
 const { assertTenantAllowed } = require('../integrations/doctor-task.service');
 const {
+  isDoctorTaskMessageable,
   loadOwnedTask,
   saveIvrQuestionMessage,
 } = require('../integrations/doctor-messaging.service');
@@ -37,18 +38,25 @@ const {
 } = require('../integrations/doctor-communication-style');
 const {
   generationSystem,
+  answeredFactsInstruction,
+  repeatedQuestionIndexes,
+  repeatedQuestionReviewSystem,
+  readRepeatedQuestionReview,
   questionSetOutputInstruction,
   initialQuestionCountInstruction,
+  initialRequestInstruction,
   supplementQuestionCountInstruction,
   questionGenerationFeedback,
   repairSystem,
   guidedRepairSystem,
   compoundRepairTargets,
   guidedQuestionRepairTargets,
+  keepRemainingQuestionSuggestions,
   applyQuestionTextRepairs,
   applyGuidedQuestionRepairs,
   buildQuestionGenerationContext,
   supplementRequestInstruction,
+  questionSuggestionsInstruction,
   supplementRevisionInstruction,
   supplementRevisionInput,
 } = require('./question-generation');
@@ -195,7 +203,7 @@ async function loadActiveAnswers(db, s, actor) {
   }));
 }
 
-async function serialize(db, s, { doctor = false, actor = String(s.user_id) } = {}) {
+async function serialize(db, s, { doctor = false, actor = String(s.user_id), task } = {}) {
   const content = reveal(s.user_id, 'question-set', s.content_enc);
   const reply = reveal(s.user_id, 'reply', s.reply_enc);
   const answers = await loadActiveAnswers(db, s, actor);
@@ -234,6 +242,7 @@ async function serialize(db, s, { doctor = false, actor = String(s.user_id) } = 
       : null,
     response_timeout_seconds: s.policy?.response_timeout_seconds || 10,
     id: s.id,
+    tenant_id: s.tenant_id,
     task_id: s.task_id,
     question_set_id: s.question_set_id,
     version: s.version,
@@ -252,11 +261,18 @@ async function serialize(db, s, { doctor = false, actor = String(s.user_id) } = 
     content: doctor ? content : patientContent,
     answers,
     report: doctor && report ? { ...reportValue, ai_status: report.ai_status } : null,
-    doctor_reply: typeof reply === 'string' ? reply : null,
+    doctor_reply: replyText(reply),
     ...(reply?.public_id ? {
       doctor_reply_video: { url: replyVideoUrl(reply.public_id) },
     } : {}),
     replied_at: s.replied_at,
+    ...(reply && task && {
+      follow_up_chat_open: isDoctorTaskMessageable({
+        status: task.lifecycle_status,
+        followUpUntil: task.follow_up_until,
+      }, 'follow_up'),
+      follow_up_until: task.lifecycle_status === 'completed' ? task.follow_up_until : null,
+    }),
   };
 }
 async function readIvrPatientProfile(pool, userId) {
@@ -291,11 +307,23 @@ const canStartSupplement = (sessions) =>
   supplementCount(sessions) < MAX_SUPPLEMENT_ROUNDS &&
   !sessions.some((session) => ['replied', 'closed'].includes(session.status));
 
-function assertReplySession(latest, sessionId) {
+function assertReplySession(latest, sessionId, statuses = ['reported', 'expired']) {
   if (!latest || latest.id !== sessionId)
     throw error('IVR_NEWER_SESSION', 'Cần xem câu trả lời của lượt mới nhất.');
-  if (!['reported', 'expired'].includes(latest.status))
+  if (!statuses.includes(latest.status))
     throw error('IVR_REPORT_NOT_READY', 'Chưa có báo cáo để trả lời.');
+}
+
+function replyText(reply) {
+  return typeof reply === 'string' ? reply : (reply?.text ?? null);
+}
+
+function assertVideoReplyTaskOpen(task) {
+  if (task.lifecycle_status === 'completed' && isDoctorTaskMessageable({
+    status: task.lifecycle_status,
+    followUpUntil: task.follow_up_until,
+  }, 'follow_up')) return;
+  assertTaskOpen(task);
 }
 
 function replyVideoUrl(publicId) {
@@ -479,7 +507,8 @@ async function doctorOperation(pool, input) {
       throw error('IVR_PREVIEW_UNAVAILABLE', 'Chưa phát được giọng Tuấn Anh.', 503);
     }
   }
-  assertTaskOpen(s.task);
+  if (op === 'reply_video') assertVideoReplyTaskOpen(s.task);
+  else assertTaskOpen(s.task);
   if (op === 'draft_reply') {
     if (!(await mayProcessAi(pool, s.user)))
       throw error('AI_CONSENT_REQUIRED', 'Người bệnh chưa đồng ý xử lý AI.', 403);
@@ -495,7 +524,12 @@ async function doctorOperation(pool, input) {
     let reply;
     try {
       reply = await withAiUser(pool, s.user, () =>
-        draftPatientReply(context, rounds, { address, addressProfile, revision: data.revision })
+        draftPatientReply(context, rounds, {
+          address,
+          addressProfile,
+          doctorOpinion: data.doctor_opinion,
+          revision: data.revision,
+        })
       );
     } catch (cause) {
       if (cause?.code === 'AI_CONSENT_REQUIRED') throw cause;
@@ -556,6 +590,18 @@ async function doctorOperation(pool, input) {
     return { text: transcript.trim() };
   }
   if (op === 'generate') {
+    const suggestions = data.select_suggestions === true;
+    const initialRequest =
+      typeof data.initial_request === 'string' ? data.initial_request.trim() : '';
+    if (
+      data.initial_request !== undefined &&
+      (data.supplement || !initialRequest || initialRequest.length > 1200)
+    )
+      throw error(
+        'IVR_INVALID_INITIAL_REQUEST',
+        'Nhập yêu cầu soạn câu hỏi đầu, tối đa 1.200 ký tự.',
+        400
+      );
     const request =
       typeof data.supplement_request === 'string' ? data.supplement_request.trim() : '';
     if (
@@ -631,18 +677,38 @@ async function doctorOperation(pool, input) {
       recent,
       previousIntake,
       supplement: !!data.supplement,
+      suggestions,
     });
-    const { known_facts: knownFacts } = generationContext;
-    const guidedSupplement = Boolean(request || revision);
+    const guidedSupplement = Boolean(request || revision || suggestions);
+    const questionCountInstruction = suggestions
+      ? questionSuggestionsInstruction
+      : data.supplement
+        ? supplementQuestionCountInstruction + (guidedSupplement ? supplementRequestInstruction : '')
+        : initialQuestionCountInstruction;
     const generationOptions = { guidedSupplement };
-    const system = generationSystem +
-      (data.supplement ? supplementQuestionCountInstruction : initialQuestionCountInstruction) +
+    const system = generationSystem + answeredFactsInstruction +
+      questionCountInstruction +
       (data.supplement && !guidedSupplement ? '\nMỗi focus xuất hiện một lần.' : '') +
-      (guidedSupplement ? supplementRequestInstruction : '') +
+      (initialRequest ? initialRequestInstruction : '') +
       (revision ? supplementRevisionInstruction : '') +
       questionSetOutputInstruction;
-    const generationTokenBudget = data.supplement ? 3600 : 1200;
-    let last, previousDraft, accepted;
+    const generationTokenBudget = suggestions ? 4800 : data.supplement ? 3600 : 1200;
+    const providerOptions = {
+      provider: process.env.DOCTOR_IVR_QUESTION_PROVIDER || 'openai',
+      model: process.env.DOCTOR_IVR_QUESTION_MODEL || undefined,
+      strictProvider: true,
+      jsonMode: true,
+      maxRetries: 0,
+    };
+    const reviewEvidence = {
+      opening_statement: generationContext.task?.message,
+      shared_checkin: generationContext.shared_checkin,
+      consultation_intake: generationContext.consultation_intake.answers,
+      answered_questions: generationContext.answered_questions,
+      previous_intake: generationContext.previous_intake,
+    };
+    let last, previousDraft, lastAiResult, accepted;
+    let lastRepairIndexes = new Set();
     const repairs = [];
     const configuredTimeout = Number(process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS);
     const timeout =
@@ -657,20 +723,24 @@ async function doctorOperation(pool, input) {
       const targets = !last ? [] : guidedSupplement
         ? guidedQuestionRepairTargets(previousDraft, last, address)
         : compoundRepairTargets(previousDraft, address, generationOptions);
-      // A guided draft can use its remaining time for one last targeted repair.
-      if (attempt === 3 && (!guidedSupplement || !targets.length)) break;
+      // If a repair still fails, validate the remaining suggestions before
+      // discarding a usable set. All remaining questions still undergo review.
+      const remainingDraft = suggestions && targets.every(({ index }) => lastRepairIndexes.has(index))
+        ? keepRemainingQuestionSuggestions(previousDraft, targets)
+        : null;
+      if (attempt === 3 && !suggestions && (!guidedSupplement || !targets.length)) break;
       const remainingMs = deadline - Date.now();
       // Generation and repairs share one deadline.
       if (remainingMs < 500) break;
+      lastRepairIndexes = new Set(remainingDraft ? [] : targets.map(({ index }) => index));
       try {
-        const result = await withAiUser(pool, s.user, () =>
+        const result = remainingDraft ? lastAiResult : await withAiUser(pool, s.user, () =>
           callTextAi({
-            provider: process.env.DOCTOR_IVR_QUESTION_PROVIDER || 'openai',
-            model: process.env.DOCTOR_IVR_QUESTION_MODEL || undefined,
-            strictProvider: true,
+            ...providerOptions,
             system: targets.length ? (guidedSupplement ? guidedRepairSystem : repairSystem) : system,
             prompt: JSON.stringify({
               ...generationContext,
+              ...(initialRequest ? { initial_request: initialRequest } : {}),
               ...(request ? { supplement_request: request } : {}),
               ...(revision ? { supplement_revision: revision } : {}),
               previous_error: last ? questionGenerationFeedback(last) : undefined,
@@ -683,7 +753,6 @@ async function doctorOperation(pool, input) {
                   }
                 : { previous_draft: previousDraft }),
             }),
-            jsonMode: true,
             temperature: 0.2,
             maxTokens: targets.length
               ? guidedSupplement
@@ -691,20 +760,20 @@ async function doctorOperation(pool, input) {
                 : 100 + targets.length * 100
               : generationTokenBudget,
             timeoutMs: remainingMs,
-            maxRetries: 0,
           })
         );
+        lastAiResult = result;
         if (Date.now() >= deadline) break;
-        const generated = JSON.parse(
+        const generated = remainingDraft ?? JSON.parse(
           result.content.replace(/^```(?:json)?\s*/u, '').replace(/\s*```$/u, '')
         );
-        if (guidedSupplement && generated?.follow_up_duration_exceeded === true)
+        if (!suggestions && guidedSupplement && generated?.follow_up_duration_exceeded === true)
           throw error(
             'IVR_SUPPLEMENT_DURATION_LIMIT',
             `Các ý cần hỏi vượt thời lượng ${generationContext.max_duration_seconds / 60} phút. Vui lòng rút gọn nội dung bổ sung.`,
             422
           );
-        if (targets.length) {
+        if (targets.length && !remainingDraft) {
           const repaired = guidedSupplement
             ? applyGuidedQuestionRepairs(previousDraft, targets, generated)
             : applyQuestionTextRepairs(previousDraft, targets, generated);
@@ -722,14 +791,9 @@ async function doctorOperation(pool, input) {
           );
           previousDraft = repaired;
         } else previousDraft = generated;
-        if (
-          !guidedSupplement &&
-          knownFacts.onset_known &&
-          previousDraft.questions?.some((q) => q.focus === 'onset')
-        )
-          throw new Error(
-            'Thời điểm bắt đầu đã có trong lời kể. Không dùng focus onset; thay bằng điều còn thiếu.'
-          );
+        const knownFacts = generationContext.known_facts;
+        if (!guidedSupplement && knownFacts.onset_known && previousDraft.questions?.some((q) => q.focus === 'onset'))
+          throw new Error('Thời điểm bắt đầu đã có trong lời kể. Không dùng focus onset; thay bằng điều còn thiếu.');
         const value = materializeGeneratedQuestions(previousDraft, address, generationOptions);
         value.greeting = usePatientAddress(value.greeting);
         value.closing = usePatientAddress(value.closing);
@@ -747,35 +811,54 @@ async function doctorOperation(pool, input) {
           throw new Error(
             'Hỏi mức đau bằng lời dễ chọn, dùng Đau nhẹ, Đau vừa, Đau nhiều. Không hỏi tự chấm điểm.'
           );
-        const repeatedOnset =
-          !guidedSupplement &&
-          knownFacts.onset_known &&
-          value.questions.find((q) =>
-            /từ (?:khi nào|bao giờ)|bắt đầu.*(?:khi nào|bao giờ)|bao lâu (?:rồi|nay)/iu.test(q.text)
-          );
-        if (repeatedOnset)
-          throw new Error(
-            `Câu đã biết thời điểm bắt đầu: ${repeatedOnset.text}. Thay bằng một thông tin còn thiếu.`
-          );
-        const repeatedMedication =
-          !guidedSupplement &&
-          knownFacts.daily_medication_known &&
-          value.questions.find(
-            (q) =>
-              /có.*(?:dùng|sử dụng).*thuốc.*(?:không|chưa)/iu.test(q.text) &&
-              !/giảm đau|thuốc ho|thuốc ngủ|kháng sinh|mới|thay đổi/iu.test(q.text)
-          );
-        if (repeatedMedication)
-          throw new Error(
-            `Đã có thông tin dùng thuốc hằng ngày: ${repeatedMedication.text}. Không hỏi lại Có/Không.`
-          );
+        if (!guidedSupplement && knownFacts.onset_known && value.questions.some((q) =>
+          /từ (?:khi nào|bao giờ)|bắt đầu.*(?:khi nào|bao giờ)|bao lâu (?:rồi|nay)/iu.test(q.text)))
+          throw new Error('Đã có thời điểm bắt đầu. Thay bằng một thông tin còn thiếu.');
+        if (!guidedSupplement && knownFacts.daily_medication_known && value.questions.some((q) =>
+          /có.*(?:dùng|sử dụng).*thuốc.*(?:không|chưa)/iu.test(q.text) &&
+          !/giảm đau|thuốc ho|thuốc ngủ|kháng sinh|mới|thay đổi/iu.test(q.text)))
+          throw new Error('Đã có thông tin dùng thuốc hằng ngày. Không hỏi lại Có/Không.');
         for (const q of value.questions || [])
           for (const o of q.options || [])
             if (o.red_flag) {
               o.suggested_red_flag = true;
               o.red_flag = false;
             }
-        const content = validateQuestionSet(value, { supplement: !!data.supplement });
+        const content = validateQuestionSet(value, { supplement: !!data.supplement, suggestions });
+        const reviewForRepeatedQuestions = suggestions &&
+            (reviewEvidence.opening_statement || reviewEvidence.shared_checkin ||
+              reviewEvidence.consultation_intake || reviewEvidence.answered_questions.length ||
+              reviewEvidence.previous_intake.some((round) => round.answers.length));
+        let repeated = repeatedQuestionIndexes(
+          content.questions,
+          generationContext,
+          previousDraft.questions,
+          { reviewOnset: Boolean(reviewForRepeatedQuestions) },
+        );
+        if (!repeated.length && reviewForRepeatedQuestions) {
+          const remainingReviewMs = deadline - Date.now();
+          if (remainingReviewMs < 500) break;
+          const questions = content.questions.slice(0, -1).map(({ text, options }) => ({
+            text,
+            answers: options.filter((option) => option.type === 'option').map((option) => option.label),
+          }));
+          const review = await withAiUser(pool, s.user, () => callTextAi({
+            ...providerOptions,
+            system: repeatedQuestionReviewSystem,
+            prompt: JSON.stringify({ ...reviewEvidence, questions }),
+            temperature: 0,
+            maxTokens: 450,
+            timeoutMs: remainingReviewMs,
+          }));
+          if (Date.now() >= deadline) break;
+          repeated = readRepeatedQuestionReview(review.content, questions.length);
+        }
+        if (repeated.length) {
+          throw Object.assign(
+            error('IVR_QUESTION_ALREADY_ANSWERED', 'Câu hỏi lặp dữ kiện người bệnh đã khai. Thay bằng chi tiết còn thiếu.', 422),
+            { repeatedQuestionIndexes: repeated },
+          );
+        }
         accepted = {
           attempt: attempt + 1,
           provider: result.provider,
@@ -802,12 +885,16 @@ async function doctorOperation(pool, input) {
       const current = await scope(pool, input);
       assertTaskOpen(current.task);
       await audit(pool, current, actor, 'question_set.generated', accepted);
-      return { content: accepted.content };
+      return {
+        content: accepted.content,
+        ...(suggestions ? { selection_required: true } : {}),
+      };
     }
     if (isAiTimeout(last) || deadline - Date.now() < 500)
       throw error('IVR_GENERATION_TIMEOUT', 'AI chưa hoàn tất bộ câu hỏi trong thời gian chờ.', 504);
     if (guidedSupplement && last?.reason === 'duration_limit')
       throw error('IVR_SUPPLEMENT_DURATION_LIMIT', 'Nội dung đọc quá dài cho phiên 5 phút.', 422);
+    if (last?.code === 'IVR_QUESTION_ALREADY_ANSWERED') throw last;
     throw error(
       'IVR_GENERATION_FAILED',
       'Chưa tạo được bộ câu hỏi hợp lệ. Hãy thử lại hoặc tự soạn.',
@@ -1019,13 +1106,19 @@ async function doctorOperation(pool, input) {
         const row = await getSession(db, data.session_id, s.user, true);
         if (row.task_id !== s.taskId || row.tenant_id !== s.tenant)
           throw error('IVR_NOT_FOUND', 'Không tìm thấy phiên.', 404);
-        if (row.status === 'replied' || row.status === 'closed') {
-          const sent = reveal(s.user, 'reply', row.reply_enc);
-          if (video ? sent?.request_id === data.request_id : sent === text)
+        const conclusionSent = ['replied', 'closed'].includes(row.status);
+        const sent = conclusionSent ? reveal(s.user, 'reply', row.reply_enc) : null;
+        if (conclusionSent) {
+          if (video ? sent?.request_id === data.request_id : replyText(sent) === text)
             return { id: row.id, duplicate: true };
-          throw error('IVR_REPLY_ALREADY_SENT', 'Kết quả tư vấn đã được gửi.');
-        }
-        assertReplySession(deliveredSessions(await taskIvrSessions(db, s))[0], row.id);
+          if (!video || typeof sent !== 'string')
+            throw error('IVR_REPLY_ALREADY_SENT', 'Kết quả tư vấn đã được gửi.');
+        } else assertTaskOpen(s.task);
+        assertReplySession(
+          deliveredSessions(await taskIvrSessions(db, s))[0],
+          row.id,
+          conclusionSent ? ['replied', 'closed'] : undefined
+        );
         let reply = text;
         if (video) {
           uploaded = await uploadReplyVideo(video);
@@ -1034,7 +1127,9 @@ async function doctorOperation(pool, input) {
               !hasAudio || !Number.isFinite(uploaded.duration) || uploaded.duration <= 0 || uploaded.duration > 185 ||
               !replyVideoUrl(uploaded.public_id))
             throw error('IVR_INVALID_REPLY_VIDEO', 'Cần video có hình và tiếng, tối đa 3 phút.', 400);
-          assertTaskOpen((await scope(db, input)).task);
+          const { task } = await scope(db, input);
+          if (conclusionSent) assertVideoReplyTaskOpen(task);
+          else assertTaskOpen(task);
           await db.query(
             `INSERT INTO doctor_patient_files
               (user_id, name, mime_type, size_bytes, secure_url, public_id, resource_type, delivery_type, source_task_id, uploaded_by)
@@ -1042,6 +1137,13 @@ async function doctorOperation(pool, input) {
             [s.user, uploaded.bytes, uploaded.secure_url, uploaded.public_id, s.taskId, actor]
           );
           reply = { public_id: uploaded.public_id, request_id: data.request_id };
+        }
+        if (conclusionSent) {
+          await db.query('UPDATE doctor_ivr_sessions SET reply_enc=$2,updated_at=NOW() WHERE id=$1', [
+            row.id, seal(s.user, 'reply', { ...reply, text: sent }),
+          ]);
+          await audit(db, row, actor, 'reply.video_added', {}, row.id);
+          return { id: row.id };
         }
         await db.query(
           "UPDATE doctor_ivr_sessions SET status='replied',reply_enc=$2,replied_at=NOW(),updated_at=NOW() WHERE id=$1",
@@ -1083,8 +1185,8 @@ async function patientList(pool, user, tenant, taskId) {
 async function patientGet(pool, user, id) {
   assertEnabled();
   const row = await getSession(pool, id, user);
-  await scope(pool, { tenant_id: row.tenant_id, task_id: row.task_id, app_user_id: user });
-  return serialize(pool, row);
+  const { task } = await scope(pool, { tenant_id: row.tenant_id, task_id: row.task_id, app_user_id: user });
+  return serialize(pool, row, { task });
 }
 async function patientAction(pool, user, id, input, file = null) {
   assertEnabled();
@@ -1149,14 +1251,14 @@ async function patientAction(pool, user, id, input, file = null) {
       }
     }
     if (input.action === 'ack') {
-      if (s.status === 'closed') return serialize(db, s);
+      if (s.status === 'closed') return serialize(db, s, { task: taskScope.task });
       if (s.status !== 'replied') throw error('IVR_REPLY_NOT_READY', 'Bác sĩ chưa trả lời.');
       await db.query(
         "UPDATE doctor_ivr_sessions SET status='closed',patient_ack_at=NOW(),updated_at=NOW() WHERE id=$1",
         [id]
       );
       await audit(db, s, String(user), 'session.closed', {}, id);
-      return serialize(db, await getSession(db, id, user));
+      return serialize(db, await getSession(db, id, user), { task: taskScope.task });
     }
     if (
       !['sent', 'in_progress'].includes(s.status) ||
@@ -1365,8 +1467,8 @@ async function replyAudio(pool, user, id, voice) {
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
   if (!['replied', 'closed'].includes(session.status))
     throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
-  const reply = reveal(user, 'reply', session.reply_enc);
-  if (typeof reply !== 'string' || !reply.trim())
+  const reply = replyText(reveal(user, 'reply', session.reply_enc));
+  if (!reply?.trim())
     throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
   if (!(await mayProcessAi(pool, user))) throw consentError();
   const recording = await withAiUser(pool, user, () => getSpeechAudio(user, reply, 'vi', voice));

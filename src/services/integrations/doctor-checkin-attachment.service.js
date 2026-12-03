@@ -1,7 +1,7 @@
 'use strict';
 
 const { isUnknown, affirmativeParts } = require('../../core/checkin/triage-facts');
-const { phaseIdOf } = require('../checkin/checkin-cancellation.service');
+const { isCompletedCheckinResult, phaseIdOf } = require('../checkin/checkin-cancellation.service');
 const {
   decryptHealthField,
   encryptHealthField,
@@ -18,45 +18,51 @@ function sealAttachment(userId, attachment) {
 }
 
 async function readCompletedCheckin(db, userId, reference, lock = false) {
-  const { rows } = await db.query(
-    `SELECT id, occurrence_started_at, created_at, triage_state, triage_messages,
-            triage_completed_at, triage_summary, triage_severity, emergency_triggered,
-            body_locations, body_location, body_location_other
-       FROM health_checkins WHERE user_id=$1 AND id=$2 AND triage_completed_at IS NOT NULL
-       ${lock ? 'FOR SHARE' : ''}`,
-    [userId, reference.checkin_id]
-  );
+  const archived = /^archive:([1-9]\d{0,18})$/.exec(reference.phase_id);
+  if (archived && BigInt(archived[1]) > 9223372036854775807n) {
+    return { kind: 'CHECKIN_UNAVAILABLE' };
+  }
+  const { rows } = archived
+    ? await db.query(
+        `SELECT triage_state, triage_messages, completed_at AS triage_completed_at,
+                triage_summary, triage_severity, emergency_triggered,
+                body_locations, body_location_other
+           FROM health_checkin_occurrences
+          WHERE user_id=$1 AND checkin_id=$2 AND id=$3 AND completed_at IS NOT NULL
+          ${lock ? 'FOR SHARE' : ''}`,
+        [userId, reference.checkin_id, archived[1]]
+      )
+    : await db.query(
+        `SELECT id, occurrence_started_at, created_at, triage_state, triage_messages,
+                triage_completed_at, triage_summary, triage_severity, emergency_triggered,
+                body_locations, body_location, body_location_other
+           FROM health_checkins WHERE user_id=$1 AND id=$2 AND triage_completed_at IS NOT NULL
+           ${lock ? 'FOR SHARE' : ''}`,
+        [userId, reference.checkin_id]
+      );
   const row = rows[0];
   const state = row?.triage_state || {};
   const result = state.completed?.result || {};
   if (
-    !row ||
-    phaseIdOf(row) !== reference.phase_id ||
-    (state.phase === 'followup' && !state.completed) ||
-    (state.completed?.finalized === false && state.completed.committed !== true)
+    !isCompletedCheckinResult(row) ||
+    (!archived && phaseIdOf(row) !== reference.phase_id)
   ) {
     return { kind: 'CHECKIN_UNAVAILABLE' };
   }
-  if (
-    row.emergency_triggered ||
-    row.triage_severity === 'emergency' ||
-    result.severity === 'emergency'
-  ) {
-    return { kind: 'REMOTE_CARE_EMERGENCY_BLOCKED' };
+  const severity = row.emergency_triggered || result.severity === 'emergency'
+    ? 'emergency'
+    : row.triage_severity;
+  if (!['low', 'medium', 'high', 'emergency'].includes(severity) || !row.triage_summary) {
+    return { kind: 'CHECKIN_UNAVAILABLE' };
   }
   const messages = Array.isArray(row.triage_messages) ? row.triage_messages : [];
   const warnings = messages.filter((item) => /^(?:compact_)?red_flags(?:_q\d+)?$/.test(item.step));
-  if (
-    result.hasRedFlag ||
+  const reported = result.hasRedFlag ||
     (result.hasRedFlag === undefined &&
-      warnings.some((item) => affirmativeParts(item.answer).length))
-  ) {
-    return { kind: 'CHECKIN_NEEDS_IN_PERSON' };
-  }
-  if (warnings.some((item) => isUnknown(item.answer))) return { kind: 'CHECKIN_WARNINGS_UNCLEAR' };
-  if (!['low', 'medium', 'high'].includes(row.triage_severity) || !row.triage_summary) {
-    return { kind: 'CHECKIN_UNAVAILABLE' };
-  }
+      warnings.some((item) => affirmativeParts(item.answer).length));
+  const uncertain = warnings.some((item) =>
+    (Array.isArray(item.answer) ? item.answer : [item.answer]).some(isUnknown)
+  );
   const answers = (items) =>
     (Array.isArray(items) ? items : []).map(({ question, answer }) => ({
       question,
@@ -67,7 +73,8 @@ async function readCompletedCheckin(db, userId, reference, lock = false) {
       checkin_id: reference.checkin_id,
       phase_id: reference.phase_id,
       completed_at: new Date(row.triage_completed_at).toISOString(),
-      severity: row.triage_severity,
+      severity,
+      warning_signs: reported ? 'reported' : uncertain ? 'uncertain' : 'not_reported',
       symptoms: Array.isArray(result.recordedSymptoms) ? result.recordedSymptoms : [],
       body_locations: row.body_locations || (row.body_location ? [row.body_location] : []),
       location_detail: row.body_location_other || null,

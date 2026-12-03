@@ -130,7 +130,7 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
           severity: 'high',
           share_health_record: true,
         },
-        legal_screening: { screening_version: 'checkin-v1' },
+        legal_screening: { screening_version: 'checkin-review-v1', suitable_for_remote_care: null },
       });
       expect(JSON.stringify(events.rows[0].payload)).not.toContain('Fixture conclusion');
       const body = {
@@ -158,23 +158,10 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       expect(result.shared_checkin.health_timeline).toContain('Earlier same-day result');
     });
 
-    test('declines stale, incomplete, emergency or in-person assessments without sending a task', async () => {
+    test('declines stale and incomplete assessments without sending a task', async () => {
       expect(
         await requestTask(pool, userId, { ...input, checkin: { ...checkin, phase_id: 'older' } })
       ).toMatchObject({ kind: 'CHECKIN_UNAVAILABLE' });
-      await client.query(
-        "UPDATE health_checkins SET triage_state=jsonb_set(triage_state,'{completed,result,hasRedFlag}','true') WHERE id=$1",
-        [checkin.checkin_id]
-      );
-      expect(await requestTask(pool, userId, input)).toMatchObject({
-        kind: 'CHECKIN_NEEDS_IN_PERSON',
-      });
-      await client.query("UPDATE health_checkins SET triage_severity='emergency' WHERE id=$1", [
-        checkin.checkin_id,
-      ]);
-      expect(await requestTask(pool, userId, input)).toMatchObject({
-        kind: 'REMOTE_CARE_EMERGENCY_BLOCKED',
-      });
       await client.query('UPDATE health_checkins SET triage_completed_at=NULL WHERE id=$1', [
         checkin.checkin_id,
       ]);
@@ -186,6 +173,74 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
           ])
         ).rowCount
       ).toBe(0);
+    });
+
+    test.each([
+      ['high', 'Khó thở', true, 'reported', 'high'],
+      ['medium', 'Không chắc', false, 'uncertain', 'normal'],
+      ['emergency', 'Khó thở', true, 'reported', 'urgent'],
+    ])('queues a %s check-in for review with the original answer %s', async (
+      severity, answer, hasRedFlag, warningSigns, priority
+    ) => {
+      await client.query(
+        `UPDATE health_checkins SET triage_severity=$2,
+            triage_state=jsonb_set(triage_state,'{completed,result,hasRedFlag}',$3::jsonb),
+            triage_messages=$4::jsonb WHERE id=$1`,
+        [
+          checkin.checkin_id, severity, JSON.stringify(hasRedFlag),
+          JSON.stringify([{ step: 'compact_red_flags', question: 'Dấu hiệu nguy hiểm?', answer }]),
+        ]
+      );
+      expect(await readCheckin(pool, userId, checkin)).toMatchObject({
+        attachment: { severity, warning_signs: warningSigns, answers: [{ answer }] },
+      });
+      expect(await requestTask(pool, userId, schema.parse(input))).toMatchObject({ kind: 'CREATED' });
+      const { rows: [event] } = await client.query(
+        'SELECT payload FROM doctor_task_outbox WHERE event_id=$1',
+        ['doctor.task.requested:' + input.task_id]
+      );
+      expect(event.payload.payload).toMatchObject({
+        priority,
+        clinical_intake: { severity, warning_signs: warningSigns, share_health_record: true },
+        legal_screening: {
+          emergency: severity === 'emergency',
+          suitable_for_remote_care: null,
+          reason: 'checkin_review_requested',
+        },
+      });
+    });
+
+    test('offers distinct same-day results and attaches only the selected owned snapshot', async () => {
+      const { getHealthReport } = require('../src/services/checkin/checkin.service');
+      const { rows: [archived] } = await client.query(
+        `INSERT INTO health_checkin_occurrences
+          (user_id, checkin_id, session_date, initial_status, current_status, flow_state,
+           triage_summary, triage_severity, triage_messages,
+           started_at, completed_at, snapshot_updated_at)
+         VALUES ($1,$2,CURRENT_DATE,'tired','tired','follow_up','Earlier result','medium',$3,
+                 now() - interval '3 hours',now() - interval '2 hours',now() - interval '1 hour')
+         RETURNING id`,
+        [
+          userId, checkin.checkin_id,
+          JSON.stringify([{ question: 'Earlier question', answer: 'Earlier answer' }]),
+        ]
+      );
+      const report = await getHealthReport(pool, userId, 7, null, { includeOccurrences: true });
+      const archivePhase = 'archive:' + archived.id;
+      expect(report.sessions).toMatchObject([
+        { id: checkin.checkin_id, phaseId: phase, summary: 'Fixture conclusion' },
+        { id: checkin.checkin_id, phaseId: archivePhase, summary: 'Earlier result' },
+      ]);
+      const reference = { ...checkin, phase_id: archivePhase };
+      expect(await readCheckin(pool, otherId, reference)).toEqual({ kind: 'CHECKIN_UNAVAILABLE' });
+      expect(await readCheckin(pool, userId, { ...reference, checkin_id: checkin.checkin_id + 1 }))
+        .toEqual({ kind: 'CHECKIN_UNAVAILABLE' });
+      expect(await readCheckin(pool, userId, reference)).toMatchObject({
+        attachment: { phase_id: archivePhase, conclusion: 'Earlier result',
+          answers: [{ question: 'Earlier question', answer: 'Earlier answer' }] },
+      });
+      expect(await requestTask(pool, userId, schema.parse({ ...input, checkin: reference })))
+        .toMatchObject({ kind: 'CREATED' });
     });
   }
 );

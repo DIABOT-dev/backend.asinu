@@ -21,7 +21,7 @@ async function guarded(name, work) {
     busy.delete(name);
   }
 }
-async function notifyPatient(pool, s, type = 'doctor_ivr_session') {
+async function notifyPatient(pool, s, type = 'doctor_ivr_session', eventSuffix = s.reminder_count || 0) {
   let language;
   try {
     ({ language } = await ivr.scope(pool, {
@@ -53,7 +53,7 @@ async function notifyPatient(pool, s, type = 'doctor_ivr_session') {
       sessionId: s.id,
       taskId: s.task_id,
       tenantId: s.tenant_id,
-      event_id: `${type}:${s.id}:${s.reminder_count || 0}`,
+      event_id: `${type}:${s.id}:${eventSuffix}`,
     },
     'high',
     { waitForPush: false }
@@ -388,7 +388,20 @@ async function deadlines(pool) {
       ['doctor_ivr_reply:']
     )
   ).rows;
-  for (const s of reply) await notifyPatient(pool, { ...s, reminder_count: 0 }, 'doctor_ivr_reply');
+  for (const s of reply) await notifyPatient(pool, s, 'doctor_ivr_reply', 0);
+  const videoReplies = (
+    await pool.query(
+      `SELECT s.* FROM doctor_ivr_events e JOIN doctor_ivr_sessions s ON s.id=e.session_id
+        WHERE e.event_type='reply.video_added' AND NOT EXISTS (
+          SELECT 1 FROM notifications n
+           WHERE n.user_id=s.user_id AND n.data->>'event_id'='doctor_ivr_reply:'||s.id::text||':video'
+        ) ORDER BY e.created_at LIMIT 5`
+    )
+  ).rows;
+  for (const s of videoReplies) {
+    const notified = await notifyPatient(pool, s, 'doctor_ivr_reply', 'video');
+    if (notified) broadcastIvrInvitationChange(s.tenant_id, s.task_id, s.id);
+  }
 }
 async function events(pool, urgent = false) {
   const rows = (

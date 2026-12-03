@@ -461,10 +461,13 @@ const requestDoctorDirectory = async ({ input }) => {
         tenant_id: tenantId,
         ...input,
         specialty: normalizeSpecialty(input.specialty),
+        rating_tenant_ids: tenantIds,
       });
       const items = Array.isArray(response.data?.items) ? response.data.items : [];
       return items.map((item) => ({
         ...item,
+        // Older app builds read this field when displaying the public stars.
+        reputation: item.averageRating ?? null,
         // This field is consumed only when submitting a task. It is not
         // rendered as a clinic affiliation in the mobile UI.
         routingTenantId: tenantId,

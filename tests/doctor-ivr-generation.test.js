@@ -23,7 +23,7 @@ const { getWhisperTranscription } = require('../src/services/ai/providers/openai
 const { hasAiConsent } = require('../src/services/ai/ai-consent.service');
 const { synthesizeText } = require('../src/services/checkin-call/audio.service');
 const { doctorOperation, seal } = require('../src/services/doctor-ivr/ivr.service');
-const { fixedFinal } = require('../src/services/doctor-ivr/question-set.schema');
+const { fixedFinal, validateQuestionSet } = require('../src/services/doctor-ivr/question-set.schema');
 const { applyQuestionTextRepairs } = require('../src/services/doctor-ivr/question-generation');
 const { draftPatientReply } = require('../src/services/doctor-ivr/reply-drafting');
 
@@ -274,7 +274,7 @@ test('accepts seven distinct unanswered topics plus the fixed final question', a
   });
   const result = await generate(poolFixture());
   expect(callTextAi).toHaveBeenCalledTimes(1);
-  expect(callTextAi.mock.calls[0][0].system).toContain('Tạo từ 3 đến 7 câu nội dung');
+  expect(callTextAi.mock.calls[0][0].system).toContain('Tạo từ 5 đến 8 câu nội dung');
   expect(result.content.questions).toHaveLength(8);
   expect(result.content.questions.at(-1)).toMatchObject({ id: 'q_final', fixed: true });
 });
@@ -520,6 +520,24 @@ const generate = (pool, data = {}) =>
     data,
   });
 
+test('uses the specialist’s notes to guide the initial question draft', async () => {
+  const draft = failedDraft();
+  draft.questions[2].text = 'Bác có uống trà vào buổi chiều không?';
+  callTextAi.mockResolvedValueOnce({ content: JSON.stringify(draft) });
+  const note = 'Ưu tiên hỏi thói quen uống trà buổi chiều.';
+  const { content } = await generate(poolFixture(), {
+    supplement: false,
+    initial_request: `  ${note}  `,
+  });
+  expect(callTextAi).toHaveBeenCalledTimes(1);
+  const { system, prompt } = callTextAi.mock.calls[0][0];
+  expect(system).toContain('ưu tiên các ý bác sĩ muốn làm rõ');
+  expect(system).toContain('Tạo từ 5 đến 8 câu nội dung');
+  expect(JSON.parse(prompt)).toMatchObject({ initial_request: note });
+  expect(JSON.parse(prompt)).not.toHaveProperty('supplement_request');
+  expect(content.questions[2].text).toBe(draft.questions[2].text);
+});
+
 test('repairs only the coffee/tea question after a slow first response, sharing the two-minute budget', async () => {
   let now = 1000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
@@ -704,20 +722,46 @@ test('reports provider timeouts distinctly and does not repeat the request', asy
   expect(callTextAi).toHaveBeenCalledTimes(1);
 });
 
-test('can repair malformed reply JSON within the remaining two-minute budget', async () => {
+test('retries malformed reply JSON and keeps the full text draft within the remaining budget', async () => {
   let now = 1000;
   const clock = jest.spyOn(Date, 'now').mockImplementation(() => now);
   try {
-    const reply = 'Bác nên ghi lại thời điểm xuất hiện triệu chứng.';
+    const reply = 'Bác sĩ đã đọc thông tin bác gửi.\n\nBác có thể mang nhật ký đến buổi khám.';
     callTextAi.mockImplementationOnce(async () => {
       now += 75_000;
       return { content: '{"reply":' };
-    }).mockResolvedValueOnce({ content: JSON.stringify({ reply }) });
+    }).mockResolvedValueOnce({ content: reply });
     await expect(draftPatientReply({}, [], { address: 'bác' })).resolves.toBe(reply);
     expect(callTextAi.mock.calls.map(([input]) => input.timeoutMs)).toEqual([120_000, 45_000]);
   } finally {
     clock.mockRestore();
   }
+});
+
+test('retries a truncated text draft before showing it to the doctor', async () => {
+  const reply = 'Bác có thể mang nhật ký đến buổi khám.';
+  callTextAi
+    .mockResolvedValueOnce({ content: 'Bác có thể mang', finishReason: 'length' })
+    .mockResolvedValueOnce({ content: reply, finishReason: 'stop' });
+  await expect(draftPatientReply({}, [], { address: 'bác' })).resolves.toBe(reply);
+  expect(callTextAi).toHaveBeenCalledTimes(2);
+});
+
+test('rewrites the unwanted assessment phrase without restricting other uncertainty language', async () => {
+  const current = 'Các biểu hiện này **khá phù hợp** với tình trạng kích ứng.';
+  const revised = 'Bụi có thể liên quan vì chị hắt hơi ngay sau khi dọn phòng.';
+  callTextAi.mockResolvedValueOnce({ content: current }).mockResolvedValueOnce({ content: revised });
+  await expect(draftPatientReply({}, [], {
+    address: 'chị',
+    revision: { current_reply: current },
+  })).resolves.toBe(revised);
+  const [first, retry] = callTextAi.mock.calls.map(([request]) => request);
+  expect(first.system).toBe('Giúp bác sĩ soạn câu trả lời tư vấn sức khoẻ và cách xử lý cho người bệnh dùng những ngôn từ dễ nghe dễ hiểu thân thiện có trích dẫn từ các triệu chứng của bệnh nhân');
+  expect(retry.system).toBe(first.system);
+  expect(JSON.parse(retry.prompt)).toMatchObject({
+    retry_instruction: expect.stringContaining('Sửa câu có cụm'),
+    draft_to_fix: current.replaceAll('**', ''),
+  });
 });
 
 test('does not retry a consent rejection during repair', async () => {
@@ -780,7 +824,7 @@ test('a supplement covers more than seven distinct topics requested by the speci
     max_duration_seconds: 300,
   });
   expect(providerRequest.system).toContain('Không thêm chủ đề khác cho đủ số');
-  expect(providerRequest.system).not.toContain('Tạo từ 3 đến 7 câu nội dung');
+  expect(providerRequest.system).not.toContain('Tạo từ 5 đến 8 câu nội dung');
   expect(content.questions).toHaveLength(9);
   expect(content.questions.at(-2).text).toBe('Bác có bị sốt không?');
   expect(content.questions.at(-1).id).toBe('q_final');
@@ -790,6 +834,150 @@ test('a supplement covers more than seven distinct topics requested by the speci
     'Khác, nói câu trả lời',
   ]);
 });
+
+test.each([
+  { supplement: false, requestField: 'initial_request', durationLimit: 180, count: 2 },
+  { supplement: true, requestField: 'supplement_request', durationLimit: 300, count: 16 },
+])('keeps the complete suggestion list and applies the time limit to the selection (%j)', async ({
+  supplement, requestField, durationLimit, count,
+}) => {
+  const options = [
+    { label: 'Lúc vừa lên giường chuẩn bị đi ngủ' },
+    { label: 'Lúc thức dậy lần đầu trong đêm' },
+    { label: 'Lúc thức dậy gần giờ ăn sáng' },
+    { label: 'Lúc đang sinh hoạt vào ban ngày' },
+  ];
+  const questions = [
+    'khó ngủ', 'lo lắng', 'bồn chồn', 'đau đầu', 'mỏi mắt',
+    'khô miệng', 'nghẹt mũi', 'đau họng', 'ho', 'chóng mặt',
+    'mỏi lưng', 'đau vai', 'căng cổ', 'uể oải', 'buồn ngủ', 'đau mắt',
+  ].slice(0, count).map((symptom) => ({
+    focus: 'symptom_timing',
+    answer_kind: 'single_choice',
+    text: `Trong những hôm gần đây khi giấc ngủ thay đổi, bác thường thấy ${symptom} rõ nhất vào lúc nào?`,
+    options,
+  }));
+  callTextAi
+    .mockResolvedValueOnce({ content: JSON.stringify({ title: 'Hỏi thêm về giấc ngủ', questions }) })
+    .mockResolvedValueOnce({ content: '{"repeated":[]}' });
+  const result = await generate(poolFixture({ supplement }), {
+    supplement,
+    select_suggestions: true,
+    [requestField]: 'Hỏi kỹ về giấc ngủ.',
+  });
+  expect(callTextAi).toHaveBeenCalledTimes(2);
+  expect(callTextAi.mock.calls[0][0].system).toContain('Dùng cách nói tự nhiên như khi trò chuyện');
+  expect(JSON.parse(callTextAi.mock.calls[0][0].prompt)).toMatchObject({
+    required_content_questions: 'Đủ các ý còn thiếu, ít nhất 1',
+    selected_questions_duration_limit_seconds: durationLimit,
+  });
+  expect(result.selection_required).toBe(true);
+  expect(result.content.questions).toHaveLength(count + 1);
+  const content = { ...result.content, est_duration_s: durationLimit };
+  if (count > 15) {
+    expect(content.questions).toHaveLength(17);
+    expect(() => validateQuestionSet(content, { supplement })).toThrow('quá dài');
+  }
+  const selected = [content.questions[0], content.questions.at(-1)];
+  expect(validateQuestionSet({ ...content, questions: selected }, { supplement }).questions)
+    .toEqual(selected);
+});
+
+test('keeps all four valid questions when repairing one question that joins several topics', async () => {
+  const question = (text) => ({ text, focus: 'symptom', answer_kind: 'yes_no' });
+  const split = [
+    'Bác hay thức giấc giữa đêm không?',
+    'Bác có thấy bồn chồn khi lên giường không?',
+    'Bác hay thức dậy sớm hơn dự định không?',
+    'Bác có cảm thấy mệt khi thức dậy không?',
+  ].map(question);
+  callTextAi
+    .mockResolvedValueOnce({ content: JSON.stringify({
+      title: 'Hỏi thêm về giấc ngủ',
+      questions: [question('Bác hay thức giấc hoặc bồn chồn hoặc dậy sớm hoặc mệt khi thức dậy không?')],
+    }) })
+    .mockResolvedValueOnce({ content: JSON.stringify({
+      replacements: [{ index: 0, questions: split }],
+    }) })
+    .mockResolvedValueOnce({ content: '{"repeated":[]}' });
+  const result = await generate(poolFixture(), {
+    supplement: false,
+    select_suggestions: true,
+    initial_request: 'Hỏi thêm về chất lượng giấc ngủ.',
+  });
+  expect(callTextAi).toHaveBeenCalledTimes(3);
+  expect(result.content.questions.slice(0, -1).map(({ text }) => text))
+    .toEqual(split.map(({ text }) => text));
+});
+
+test.each([false, true])(
+  'locks answered facts from the attached check-in and opening statement (supplement=%s)',
+  async (supplement) => {
+    const opening = 'Cổ chân phải của tôi sưng từ sáng nay.';
+    const checkin = {
+      body_locations: ['foot'],
+      location_detail: 'Quanh cổ chân phải',
+      symptoms: ['sưng cổ chân phải'],
+      completed_at: '2026-12-02T07:00:00Z',
+      conclusion: 'Kết luận trợ lý, chưa phải lời khai.',
+      answers: [
+        { question: 'Anh có đau ở cổ chân không?', answer: 'Có' },
+        { question: 'Anh có thấy tê chân không?', answer: 'Không chắc' },
+      ],
+    };
+    loadDoctorClinicalContext.mockResolvedValue({
+      initial_patient_statement: { message: opening },
+      conversation: [],
+      profile: { birth_year: new Date().getUTCFullYear() - 68 },
+      shared_checkin: checkin,
+    });
+    const question = (text) => ({ text, focus: 'symptom', answer_kind: 'yes_no' });
+    const questions = [
+      'Bác có đau ở cổ chân không?',
+      'Bác có thấy cổ chân phải bị sưng không?',
+      'Bác có thấy tê chân không?',
+      'Chỗ đau ở cổ chân có lan lên cẳng chân không?',
+      'Bác có thấy nóng ở chỗ đau khi chạm tay không?',
+      'Cổ chân có đau thêm khi bước xuống cầu thang không?',
+      'Bác có khó mang giày vì cổ chân sưng không?',
+      'Chỗ sưng có to hơn sau khi đứng lâu không?',
+      'Bác có bị sốt từ lúc cổ chân bắt đầu sưng không?',
+      'Bác từng bị đau tương tự ở cổ chân phải chưa?',
+    ].map(question);
+    const response = (value) => ({ content: JSON.stringify(value) });
+    callTextAi
+      .mockResolvedValueOnce(response({ title: 'Hỏi thêm về cổ chân', questions }))
+      .mockResolvedValueOnce(response({
+        replacements: [{ index: 0, questions: [question('Bác có đau hơn khi nhón chân không?')] }],
+      }))
+      .mockResolvedValueOnce(response({ repeated: [1] }))
+      .mockResolvedValueOnce(response({
+        replacements: [{ index: 1, questions: [question('Chỗ sưng có nhỏ bớt sau khi nghỉ không?')] }],
+      }))
+      .mockResolvedValueOnce(response({ repeated: [] }));
+    const result = await generate(poolFixture({ supplement }), {
+      supplement,
+      select_suggestions: true,
+      ...(supplement ? { supplement_request: 'Hỏi lại có đau cổ chân không.' } :
+        { initial_request: 'Hỏi lại có đau cổ chân không.' }),
+    });
+    expect(callTextAi).toHaveBeenCalledTimes(5);
+    const generation = JSON.parse(callTextAi.mock.calls[0][0].prompt);
+    expect(generation.shared_checkin).toMatchObject({ answers: checkin.answers, location_detail: 'Quanh cổ chân phải' });
+    expect(generation.shared_checkin).not.toHaveProperty('conclusion');
+    expect(JSON.parse(callTextAi.mock.calls[1][0].prompt).repair_targets)
+      .toMatchObject([{ index: 0, reason: expect.stringContaining('đã khai') }]);
+    const review = JSON.parse(callTextAi.mock.calls[2][0].prompt);
+    expect(review).toMatchObject({ opening_statement: opening, shared_checkin: { answers: checkin.answers } });
+    expect(JSON.parse(callTextAi.mock.calls[3][0].prompt).repair_targets).toMatchObject([{ index: 1 }]);
+    expect(result.content.questions.map(({ text }) => text)).toEqual([
+      'Bác có đau hơn khi nhón chân không?',
+      'Chỗ sưng có nhỏ bớt sau khi nghỉ không?',
+      ...questions.slice(2).map(({ text }) => text),
+      'Bác có muốn hỏi bác sĩ điều gì không?',
+    ]);
+  }
+);
 
 test('points the repair at the exact supplemental question with too many numeric thresholds', async () => {
   const question = {
@@ -818,6 +1006,78 @@ test('points the repair at the exact supplemental question with too many numeric
   );
   expect(content.questions[0].options).toHaveLength(4);
   expect(content.questions[0].options.at(-1).type).toBe('voice');
+});
+
+test('keeps clear multiword answers and repairs labels that still exceed the word limit', async () => {
+  const question = {
+    text: 'Bác thường uống thuốc đang dùng vào thời điểm nào sau bữa tối?',
+    focus: 'medication_time',
+    answer_kind: 'single_choice',
+    options: [
+      { label: 'Ngay sau khi ăn tối ở nhà, trước khi dọn bàn' },
+      { label: 'Sau khi ăn tối xong, bác dọn bàn và đi làm những việc khác trong nhà rồi mới uống thuốc' },
+    ],
+  };
+  const repaired = {
+    ...question,
+    options: [question.options[0], { label: 'Sau khi dọn bàn và làm xong các việc trong nhà' }],
+  };
+  callTextAi
+    .mockResolvedValueOnce({
+      content: JSON.stringify({ title: 'Thời điểm đã uống thuốc', questions: [question] }),
+    })
+    .mockResolvedValueOnce({
+      content: JSON.stringify({ replacements: [{ index: 0, questions: [repaired] }] }),
+    });
+  const { content } = await generate(poolFixture({ supplement: true }), {
+    supplement: true,
+    supplement_request: 'Hỏi bác sĩ cần biết thời điểm thuốc đã được uống.',
+  });
+  expect(JSON.parse(callTextAi.mock.calls[1][0].prompt).repair_targets)
+    .toMatchObject([{ index: 0, reason: expect.stringContaining('tối đa 16 từ') }]);
+  expect(content.questions[0].options.slice(0, 2).map(({ label }) => label))
+    .toEqual(repaired.options.map(({ label }) => label));
+});
+
+test('returns the other suggestions when a retry cannot repair one duration question', async () => {
+  const question = (text) => ({ text, focus: 'context', answer_kind: 'yes_no' });
+  const questions = [
+    'Bác có thấy ngứa ở vùng chân không?',
+    'Bác có thấy khó mang giày hơn không?',
+    'Bác có thấy đau hơn khi đi bộ không?',
+    'Bác có thấy chân đỡ đau khi nghỉ không?',
+    'Bác có thấy cứng cổ chân khi thức dậy không?',
+    'Bác có thấy cổ chân nóng khi chạm không?',
+    'Bác có thấy chân sưng to hơn về chiều không?',
+    'Bác có thấy khó đứng lâu không?',
+    'Bác bị đau cổ chân sau khi vấp ngã phải không?',
+  ].map(question);
+  questions.push({
+    text: 'Bác thường uống thuốc đó lúc nào trong buổi tối?',
+    focus: 'medication_time',
+    answer_kind: 'single_choice',
+    options: [
+      { label: 'Ngay sau bữa tối' },
+      { label: 'Khoảng 30 phút sau bữa tối' },
+    ],
+  });
+  const invalid = question('Bác đã uống thuốc đó bao lâu?');
+  const response = (value) => ({ content: JSON.stringify(value) });
+  callTextAi
+    .mockResolvedValueOnce(response({ title: 'Hỏi thêm về cổ chân', questions: [...questions, invalid] }))
+    .mockResolvedValueOnce(response({ replacements: [{ index: 10, questions: [invalid] }] }))
+    .mockResolvedValueOnce(response({ repeated: [] }));
+  const result = await generate(poolFixture({ supplement: true }), {
+    supplement: true,
+    select_suggestions: true,
+    supplement_request: 'Hỏi thêm về cổ chân và lúc dùng thuốc.',
+  });
+  expect(JSON.parse(callTextAi.mock.calls[1][0].prompt).repair_targets)
+    .toMatchObject([{ index: 10, reason: expect.stringContaining('answer_kind numeric') }]);
+  expect(JSON.parse(callTextAi.mock.calls[2][0].prompt).questions).toHaveLength(10);
+  expect(result.content.questions.map(({ text }) => text).slice(0, -1))
+    .toEqual(questions.map(({ text }) => text));
+  expect(result.selection_required).toBe(true);
 });
 
 test('repairs the third supplemental attempt even when it uses unfamiliar topic labels', async () => {
@@ -1036,6 +1296,18 @@ test('a revision cannot target a different round or one the patient has started'
     .rejects.toMatchObject({ code: 'IVR_SESSION_CHANGED' });
   await expect(generate(pool, { ...data, replace_session_id: 'active-supplement' }))
     .rejects.toMatchObject({ code: 'IVR_SESSION_ACTIVE' });
+  expect(callTextAi).not.toHaveBeenCalled();
+});
+
+test.each([
+  { initial_request: ' ' },
+  { initial_request: 'a'.repeat(1201) },
+  { initial_request: 5 },
+  { supplement: true, initial_request: 'Hỏi thêm vị trí đau.' },
+])('rejects invalid notes for an initial draft', async (data) => {
+  await expect(generate(poolFixture(), data)).rejects.toMatchObject({
+    code: 'IVR_INVALID_INITIAL_REQUEST',
+  });
   expect(callTextAi).not.toHaveBeenCalled();
 });
 

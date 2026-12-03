@@ -42,6 +42,14 @@ function phaseIdOf(session) {
       : `initial:${started ? new Date(started).toISOString() : session.id}`)
   );
 }
+function isCompletedCheckinResult(session) {
+  const state = session?.triage_state || {};
+  return Boolean(
+    session?.triage_completed_at &&
+      (state.phase !== 'followup' || state.completed) &&
+      (state.completed?.finalized !== false || state.completed.committed === true)
+  );
+}
 function unfinished(session) {
   if (session.resolved_at || session.flow_state === 'resolved') return false;
   const state = session.triage_state || {};
@@ -173,5 +181,6 @@ module.exports = {
   createCancelCheckpoint,
   publicCheckinSession,
   phaseIdOf,
+  isCompletedCheckinResult,
   unfinished,
 };

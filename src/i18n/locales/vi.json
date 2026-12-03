@@ -1083,6 +1083,7 @@
   "doctor_ivr.invalid_reply_draft": "AI chưa tạo được bản nháp hợp lệ. Bạn có thể thử lại hoặc tự nhập câu trả lời.",
   "doctor_ivr.reply_draft_unavailable": "Chưa soạn được câu trả lời. Vui lòng thử lại.",
   "doctor_ivr.generation_timeout": "AI chưa soạn xong trong thời gian chờ. Bạn có thể thử lại hoặc tự soạn.",
+  "doctor_ivr.question_already_answered": "AI vẫn hỏi lại dữ kiện người bệnh đã khai. Hãy nêu rõ chi tiết còn thiếu cần hỏi.",
   "doctor_ivr.supplement_duration_limit": "Các ý cần hỏi vượt thời lượng 5 phút. Hãy rút gọn hoặc chia thành hai lượt bổ sung.",
   "doctor_ivr.preview_unavailable": "Chưa phát được giọng Tuấn Anh. Hãy thử lại.",
   "doctor_ivr.audio_too_short": "Bản ghi quá ngắn. Bạn hãy ghi âm lại.",
