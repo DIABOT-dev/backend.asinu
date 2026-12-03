@@ -24,9 +24,17 @@ test('a prior-event question cannot re-label primary symptoms as the six source 
   expect(validateQuestion(JSON.stringify({ field: 'source', question: 'Trước lúc ngứa, bạn có gặp việc gì khác thường không?', options }), 'source', context())).toBeNull();
 });
 
-test('a focused symptom menu can contain two distinct options, without a fixed count quota', () => {
-  const value = encode('symptoms', 'Bạn đang thấy chỗ da đó khó chịu như thế nào?', ['Ngứa', 'Đỏ da']);
-  expect(validateQuestion(value, 'symptoms', context({ symptom_choices_mode: 'patient_context' })).choices).toHaveLength(2);
+test('a focused symptom menu can keep a single useful reply in the patient’s own words', () => {
+  const value = encode('symptoms', 'Bạn thấy gì ở vùng da đang khó chịu?', ['Tôi thấy da hơi ngứa', 'Khác, nhập hoặc nói câu trả lời']);
+  const question = validateQuestion(value, 'symptoms', context({ symptom_choices_mode: 'patient_context' }));
+  expect(question.choices).toEqual([{ id: 'option_0', label: 'Tôi thấy da hơi ngứa' }]);
+});
+
+test('a question collecting a real measurement requires an empty generated menu', () => {
+  const c = context({ numericInput: true });
+  const question = 'Nhiệt kế báo bao nhiêu độ vậy?';
+  expect(validateQuestion(encode('measurement', question, []), 'measurement', c).choices).toEqual([]);
+  expect(validateQuestion(encode('measurement', question, ['Cảm thấy hơi nóng']), 'measurement', c)).toBeNull();
 });
 
 function reviewFixture() {

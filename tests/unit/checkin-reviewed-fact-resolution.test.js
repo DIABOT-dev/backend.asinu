@@ -26,6 +26,31 @@ function scene() {
 }
 beforeEach(() => callTextAi.mockReset());
 
+test('the free reply can correct a symptom choice and provide the actual concern', async () => {
+  const s = scene();
+  s.ledger.concerns = [];
+  const detail = 'à không, chỉ thấy chóng mặt';
+  await s.reply({ field: 'symptoms', step: 'compact_symptoms', layout: 'eight_groups', targets: [],
+    question: 'Hôm nay bạn thấy thế nào?', choices: [{ id: 'headache', label: 'Đau đầu' }] },
+  `Đau đầu, ${detail}`, {
+    new_concerns: [{ id: 'new_1', label: 'chóng mặt', quote: detail, answer_index: 0, region: null, detail_fields: [] }],
+  });
+  expect(s.ledger.concerns.map(({ label }) => label)).toEqual(['chóng mặt']);
+  expect(s.ledger.unresolvedReports).toEqual([]);
+});
+
+test('a reviewed explicit correction replaces a medicine choice made in the same answer', async () => {
+  const s = scene();
+  const selected = 'Hôm nay đã dùng thuốc theo hướng dẫn';
+  const detail = 'thực ra hôm nay tôi quên uống thuốc';
+  await s.reply({ field: 'clinical_context', step: 'compact_clinical_context', layout: 'eight_groups', targets: [],
+    clinicalParts: ['medication_today'], question: 'Hôm nay bạn dùng thuốc thế nào?',
+    choices: [{ id: 'medication_as_planned', label: selected }] }, `${selected}, ${detail}`, {
+    shared_facts: [{ field: 'medication_today', code: 'medication_issue', value: detail, quote: detail, answer_index: 0 }],
+  });
+  expect(s.ledger.global.medication_today).toMatchObject({ value: detail, status: 'reported', code: 'medication_issue' });
+});
+
 test('the actual Dr7 mixed uncertainty response preserves unknown onset and known course without asking onset again', async () => {
   const fixture = require('../fixtures/checkin-dr7-mixed-uncertainty.json');
   const s = scene();

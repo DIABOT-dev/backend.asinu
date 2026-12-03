@@ -2,7 +2,11 @@ const { decryptHealthRows } = require('../../security/health-field-encryption');
 const crypto = require('crypto');
 const { assertTenantAllowed } = require('./doctor-task.service');
 const { assertProfileRequest } = require('./doctor-profile.service');
-const { rebuildPatientHealthTimeline } = require('../health/health-timeline.service');
+const {
+  rebuildPatientHealthTimeline,
+  stripCheckinAssessments,
+} = require('../health/health-timeline.service');
+const { openSharedCheckin } = require('./doctor-checkin-attachment.service');
 const { clinicalConversation } = require('./doctor-conversation-context');
 const { reconcileMissingData, documentedFacts } = require('./doctor-documented-facts');
 
@@ -134,7 +138,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
       ),
       pool.query(
         `SELECT id, session_date, initial_status, current_status, flow_state,
-                triage_summary, triage_severity, emergency_triggered, resolved_at, updated_at
+                resolved_at, updated_at
            FROM health_checkins WHERE user_id = $1 ORDER BY session_date DESC LIMIT 12`,
         [appUserId]
       ),
@@ -186,7 +190,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
     : null;
   if (initialPatientStatement && conversation[0]?.message !== initialPatientStatement.message)
     conversation.unshift(initialPatientStatement);
-  const attachment = require('./doctor-checkin-attachment.service').openAttachment(appUserId, task.rows[0].checkin_attachment);
+  const attachment = openSharedCheckin(appUserId, task.rows[0].checkin_attachment);
   // The longitudinal timeline is already supplied separately for the copilot.
   if (attachment) delete attachment.health_timeline;
   const context = {
@@ -209,7 +213,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
     conversation,
     latest_patient_message: latestPatientMessage,
     initial_patient_statement: initialPatientStatement,
-    health_timeline_markdown: timelineMarkdown,
+    health_timeline_markdown: stripCheckinAssessments(timelineMarkdown),
     ...(patientSummary ? { ivr_intake: ivrIntake } : {}),
   };
   const quality = buildDataQuality(context);

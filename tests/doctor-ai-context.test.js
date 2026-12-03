@@ -1,4 +1,5 @@
 jest.mock('../src/services/health/health-timeline.service', () => ({
+  ...jest.requireActual('../src/services/health/health-timeline.service'),
   rebuildPatientHealthTimeline: jest.fn().mockResolvedValue('Synthetic health timeline'),
 }));
 jest.mock('../src/security/health-field-encryption', () => ({

@@ -150,7 +150,7 @@ const parseVoice = (content) => {
   }
 };
 
-const privateMedia = (media) => {
+const privateMedia = (media, voice = false) => {
   if (!media || typeof media !== 'object') return null;
   const resourceType = ['image', 'video', 'raw'].includes(media.resource_type)
     ? media.resource_type
@@ -162,11 +162,17 @@ const privateMedia = (media) => {
     secure_url: _secureUrl,
     ...safeMedia
   } = media;
+  const originalMime = String(media.mime_type || '').toLowerCase().split(';')[0];
+  // Browser recorders can produce Opus in a container that native iOS audio
+  // players cannot open. Sign the MP3 rendition of the same private asset.
+  const mimeType = voice && ['audio/webm', 'audio/ogg'].includes(originalMime)
+    ? 'audio/mpeg' : media.mime_type;
   return {
     ...safeMedia,
+    ...(mimeType !== media.mime_type ? { mime_type: mimeType } : {}),
     // Legacy public URLs are deliberately not returned. New records carry a
     // public_id and receive a signed authenticated delivery URL.
-    url: authenticatedAssetUrl(media.public_id, resourceType, media.delivery_type, media.mime_type),
+    url: authenticatedAssetUrl(media.public_id, resourceType, media.delivery_type, mimeType),
   };
 };
 
@@ -202,7 +208,7 @@ const hydrateMessageMedia = (message) => {
   if (voice) {
     return {
       ...message,
-      content: `[ASINU_VOICE]${JSON.stringify(privateMedia(voice))}`,
+      content: `[ASINU_VOICE]${JSON.stringify(privateMedia(voice, true))}`,
     };
   }
   return message;
@@ -762,7 +768,7 @@ const sendPatientVoice = async (pool, { userId, taskId, input, file, durationMs 
     return {
       ...hydrateMessageMedia(existing),
       duplicate: true,
-      ...(voice ? { voice: privateMedia(voice) } : {}),
+      ...(voice ? { voice: privateMedia(voice, true) } : {}),
     };
   }
   const uploaded = await uploadBuffer(file.buffer, {
@@ -796,7 +802,7 @@ const sendPatientVoice = async (pool, { userId, taskId, input, file, durationMs 
     const voice = parseVoice(message.content);
     return {
       ...hydrateMessageMedia(message),
-      ...(voice ? { voice: privateMedia(voice) } : {}),
+      ...(voice ? { voice: privateMedia(voice, true) } : {}),
     };
   } catch (error) {
     if (uploaded.public_id)
@@ -1365,7 +1371,7 @@ const sendDoctorVoice = async (pool, req, input) => {
     const voice = parseVoice(message.content);
     return {
       ...hydrateMessageMedia(message),
-      ...(voice ? { voice: privateMedia(voice) } : {}),
+      ...(voice ? { voice: privateMedia(voice, true) } : {}),
     };
   } catch (error) {
     if (uploaded.public_id)

@@ -1,6 +1,6 @@
 const { decryptHealthRows } = require('../../security/health-field-encryption');
 const crypto = require('crypto');
-const { openAttachment } = require('./doctor-checkin-attachment.service');
+const { loadSharedCheckin } = require('./doctor-checkin-attachment.service');
 const {
   authenticatedAssetUrl,
   isSupportedPatientFile,
@@ -252,7 +252,7 @@ const loadPatientProfile = async (pool, req) => {
     : [];
 
   return {
-    shared_checkin: openAttachment(appUserId, task.rows[0].checkin_attachment),
+    shared_checkin: await loadSharedCheckin(pool, appUserId, task.rows[0].checkin_attachment),
     avatar_url: patientAvatarUrl(patient.avatar_url),
     gender: patient.gender || null,
     age,

@@ -12,6 +12,7 @@ const {
   validateGroundedCitations,
 } = require('./doctor-copilot.schema');
 const { loadDoctorClinicalContext } = require('./doctor-context.service');
+const { sections: checkinFormSections, checkinFormSource, validateCheckinForm } = require('./doctor-checkin-form');
 const { evaluateClinicalRules } = require('./doctor-rule-engine');
 const {
   buildGroundingFacts,
@@ -45,7 +46,7 @@ const {
 } = require('./doctor-dialogue');
 
 const PROMPT_VERSION = 'doctor-copilot-2026-11-16.11';
-const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-11-28.1';
+const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-12-03.1';
 const PATIENT_SUMMARY_TIMEOUT_MS = 120_000;
 const patientSummarySkill = readFileSync(
   join(__dirname, 'doctor-skills', 'patient-summary', 'SKILL.md'),
@@ -615,6 +616,7 @@ const createDoctorAiAssist = async (pool, input) => {
   const isPatientSummary = input.touchpoint === 'patient_summary';
   const summaryDeadline = isPatientSummary ? startedAt + PATIENT_SUMMARY_TIMEOUT_MS : null;
   const context = await loadDoctorClinicalContext(pool, input);
+  const formSource = isPatientSummary ? checkinFormSource(context.shared_checkin) : undefined;
   const ruleFindings = evaluateClinicalRules(input.clinical_support.rules, context);
   const questionPlan = buildQuestionPlan({ context, locale: input.locale });
   const communicationStyle = resolveCommunicationStyle(context, { locale: input.locale });
@@ -640,6 +642,10 @@ const createDoctorAiAssist = async (pool, input) => {
     ...(isPatientSummary ? {
       consultation_intake: { answers: context.clinical_intake ?? null, screening: context.legal_screening ?? null },
       ivr_intake: context.ivr_intake || [],
+    } : {}),
+    ...(formSource ? {
+      checkin_form_source: formSource,
+      checkin_form_sections: checkinFormSections,
     } : {}),
     patient_record: {
       ...(context.shared_checkin ? { consultation_checkin: context.shared_checkin } : {}),
@@ -678,7 +684,10 @@ const createDoctorAiAssist = async (pool, input) => {
       version: chunk.version,
       citation_options: chunk.options,
     })),
-    output_contract: outputContract,
+    output_contract: formSource ? {
+      ...outputContract,
+      checkin_form: [{ index: 'source entry index', section: 'one supplied section code', subject: 'optional exact short quote for the symptom or site' }],
+    } : outputContract,
     answered_questions_do_not_repeat: buildAnsweredQuestionEvidence(context),
   };
   const provider = resolveClinicalProvider();
@@ -705,6 +714,7 @@ const createDoctorAiAssist = async (pool, input) => {
   try {
     let response;
     let output;
+    let checkinForm;
     const awaitingPatient =
       conversationIntent(context) === 'awaiting_patient' &&
       ['suggested_questions', 'consultation_draft'].includes(input.touchpoint);
@@ -782,6 +792,7 @@ const createDoctorAiAssist = async (pool, input) => {
             context,
             ruleFindings,
           });
+          checkinForm = validateCheckinForm(raw.checkin_form, context.shared_checkin, formSource);
           break;
         } catch (error) {
           if (!isRetryableProviderOutputError(error) || attempt >= 2) throw error;
@@ -854,6 +865,7 @@ const createDoctorAiAssist = async (pool, input) => {
     });
     return {
       ...output,
+      ...(checkinForm ? { checkin_form: checkinForm } : {}),
       context_version: context.context_version,
       context_hash: context.context_hash,
       touchpoint: input.touchpoint,

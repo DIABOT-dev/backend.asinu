@@ -86,9 +86,9 @@ function buildQuestionGenerationContext({
     task,
     ...(shared ? { shared_checkin: {
       completed_at: shared.completed_at,
+      status: shared.status,
       body_locations: shared.body_locations,
       location_detail: shared.location_detail,
-      symptoms: shared.symptoms,
       baseline_answers: shared.baseline_answers,
       answers: shared.answers,
     } } : {}),

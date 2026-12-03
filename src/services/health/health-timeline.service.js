@@ -29,6 +29,18 @@ const answerText = (answer) => {
   return String(answer ?? '');
 };
 
+// Older consultation snapshots use the same headings and one-line fields.
+// Keep indented patient answers even when their question uses one of these labels.
+const stripCheckinAssessments = (markdown) =>
+  markdown
+    .split(/(?=^## )/m)
+    .map((section) =>
+      section.startsWith('## Check-in ')
+        ? section.replace(/^- (?:Severity|Summary):[^\r\n]*(?:\r?\n|$)/gm, '')
+        : section
+    )
+    .join('');
+
 const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {}) => {
   const [
     profileResult,
@@ -159,11 +171,12 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     lines.push(
       `- Status: ${escapeMarkdown(statusLabel[row.current_status] || statusLabel[row.initial_status] || row.current_status || 'chưa rõ')}`
     );
-    if (row.triage_severity)
+    if (!forConsultation && row.triage_severity)
       lines.push(
         `- Severity: ${escapeMarkdown(severityLabel[row.triage_severity] || row.triage_severity)}`
       );
-    if (row.triage_summary) lines.push(`- Summary: ${escapeMarkdown(row.triage_summary)}`);
+    if (!forConsultation && row.triage_summary)
+      lines.push(`- Summary: ${escapeMarkdown(row.triage_summary)}`);
     if (row.triage_completed_at)
       lines.push(`- Completed at: ${escapeMarkdown(row.triage_completed_at)}`);
     const messages = Array.isArray(row.triage_messages) ? row.triage_messages : [];
@@ -258,4 +271,4 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
   return markdown;
 };
 
-module.exports = { buildHealthTimeline, rebuildPatientHealthTimeline };
+module.exports = { buildHealthTimeline, rebuildPatientHealthTimeline, stripCheckinAssessments };

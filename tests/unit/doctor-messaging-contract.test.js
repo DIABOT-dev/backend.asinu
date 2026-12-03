@@ -11,6 +11,7 @@ const {
 const { listPatientConversation } = require('../../src/services/integrations/doctor-patient-conversation.service');
 const { requestDoctorTaskStatus } = require('../../src/services/integrations/doctor-task.service');
 const { listDoctorMessages } = require('../../src/controllers/doctor-task.controller');
+const { authenticatedAssetUrl } = require('../../src/services/media/private-media.service');
 
 const validAction = {
   tenant_id: 'clinic-demo',
@@ -104,6 +105,29 @@ jest.mock('../../src/services/integrations/doctor-task.service', () => ({
   assertTenantAllowed: jest.fn(),
   requestDoctorTaskStatus: jest.fn(),
 }));
+
+jest.mock('../../src/services/media/private-media.service', () => ({
+  ...jest.requireActual('../../src/services/media/private-media.service'),
+  authenticatedAssetUrl: jest.fn((_id, _type, delivery, mime) =>
+    delivery === 'authenticated' ? `https://media.fixture.invalid/${mime}` : null
+  ),
+}));
+
+test('patient threads sign a compatible audio rendition for browser voice messages', async () => {
+  const media = { public_id: 'private-voice', mime_type: 'audio/webm;codecs=opus',
+    resource_type: 'video', delivery_type: 'authenticated', duration_ms: 2486 };
+  const pool = { query: jest.fn()
+    .mockResolvedValueOnce({ rows: [{ app_user_id: '42' }] })
+    .mockResolvedValueOnce({ rows: [{ status: 'in_progress' }] })
+    .mockResolvedValueOnce({ rows: [{ id: 'voice', sender_type: 'doctor',
+      content: `[ASINU_VOICE]${JSON.stringify(media)}` }] })
+    .mockResolvedValue({ rows: [] }) };
+  const { messages: [message] } = await listMessages(pool, 'clinic-demo', 'task-1', 42);
+  expect(authenticatedAssetUrl).toHaveBeenCalledWith('private-voice', 'video', 'authenticated', 'audio/mpeg');
+  expect(JSON.parse(message.content.slice('[ASINU_VOICE]'.length))).toEqual({
+    mime_type: 'audio/mpeg', duration_ms: 2486, url: 'https://media.fixture.invalid/audio/mpeg',
+  });
+});
 
 
 test('patient threads expose reminders as system messages and preserve clinician replies', async () => {

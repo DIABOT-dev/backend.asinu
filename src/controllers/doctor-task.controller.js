@@ -61,7 +61,8 @@ const previewCheckinAttachment = async (pool, req, res) => {
   const { readCompletedCheckin } = require('../services/integrations/doctor-checkin-attachment.service');
   const outcome = await readCompletedCheckin(pool, req.user.id, parsed.data);
   if (!outcome.attachment) return checkinAttachmentError(outcome.kind, req, res);
-  return res.json({ ok: true, data: outcome.attachment });
+  // Older app versions still render this array in the review screen.
+  return res.json({ ok: true, data: { ...outcome.attachment, symptoms: [] } });
 };
 
 function checkinAttachmentError(code, req, res) {

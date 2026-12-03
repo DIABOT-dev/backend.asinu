@@ -14,7 +14,7 @@ const ANSWER_KINDS = {
   additional_change: ['additional_change', 'associated_symptom'],
 };
 const RULES = {
-  current_symptom: 'Describe what the person feels or sees NOW at the selected region/spot. Cover distinct ordinary possibilities, not several near-synonyms of one sensation padded to meet a count. Do not ask where, when, how severe, what caused it or what accompanies an already-known complaint.',
+  current_symptom: 'Describe what the person feels, experiences or observes now. Use the current report and any selected areas or spots as context. Keep this question focused on the current concern itself, rather than its location, time, intensity, cause or associated symptoms.',
   daily_effect: 'Report a concrete effect of the current complaints on ordinary activities, sleep or concentration. Do not answer with symptom qualities, duration or causes. Do not default to walking for unrelated complaints.',
   location: 'Answer WHERE the target complaint is felt, with relevant places or distribution. Sensations such as burning/tingling, time intervals and associated symptoms do not answer where. Do not repeat an exact location already recorded.',
   sensation: 'Describe HOW the already-reported complaint feels or looks. Do not substitute other complaints, associated symptoms, locations alone, onset, causes or effects on activities. For example, adding nausea or a new pain is an associated complaint rather than the character of existing bloating.',
@@ -54,7 +54,6 @@ function buildAnswerContract(context) {
 // This guard does not supply a symptom menu or infer a medical conclusion.
 function obviousMismatch(question, choices, field, context) {
   const q = normalized(question);
-  const focus = context.answer_contract?.focus;
   const asksWhere = /ở (?:đâu|chỗ nào|vùng nào)|vùng da nào|vị trí (?:nào|ở đâu)|cụ thể.{0,15}(?:chỗ nào|ở đâu)|\bwhere\b|which (?:area|part|spot)/iu.test(q);
   const asksWhen = /bắt đầu.{0,18}(?:khi nào|lúc nào)|từ (?:khi|lúc|bao giờ)|\bwhen\b.{0,30}(?:start|began)/iu.test(q);
   const pureTime = /^(?:(?:từ|khoảng|đã|since|for|about)\s+)?(?:sáng nay|trưa nay|tối qua|hôm nay|hôm qua|hôm kia|today|yesterday|this morning|last night|(?:chưa đến|dưới|từ|under|less than)?\s*\d[\d\s.,]*(?:đến|to|dưới|under)?\s*\d*\s*(?:phút|giờ|ngày|tuần|tháng|minutes?|hours?|days?|weeks?|months?)(?:\s+(?:rồi|nay|trở lên|ago|or more))?)$/iu;
@@ -69,7 +68,6 @@ function obviousMismatch(question, choices, field, context) {
       return 'answer_is_time_but_question_is_not';
     if (field === 'symptoms' && asksWhen) return 'symptom_question_asks_onset';
     if (['source', 'associated'].includes(field) && known.has(label)) return 'repeats_primary_complaint_as_another_dimension';
-    if (focus === 'location' && !asksWhere) return 'question_does_not_ask_the_requested_location';
   }
   return null;
 }
@@ -90,7 +88,7 @@ function reviewInstruction(context) {
   const vocabulary = [...new Set([...Object.values(FOCUS), ...Object.values(ANSWER_KINDS).flat(), 'unrelated', 'unclear'])];
   const impactSchema = context.impact_choices_mode === 'patient_context'
     ? ',"impact_codes":[{"id":"exact existing option ID","code":"normal|slowed|unable"}]' : '';
-  return `REQUIRED PER-CHOICE REVIEW: First independently infer what QUESTION actually asks, not what its field name claims. Then classify every answer independently. Compare both with CONTEXT.answer_contract; never simply copy the expected focus when the actual wording asks something else.\nReturn ONE JSON object with this EXACT schema: {"valid":true|false,"errors":["short reason"],"question_focus":"one actual intent","ordinary_answers_covered":true|false,"choice_checks":[{"id":"exact existing option ID","answer_kind":"independently classified kind","answers_question":true|false,"context_relevant":true|false,"not_repeated":true|false,"reason":"short reason or null"}]${impactSchema}}. ordinary_answers_covered MUST be a BOOLEAN, never a list or explanation. The three check flags MUST be BOOLEANS. Use question_focus/answer_kind from ${JSON.stringify(vocabulary)}. choice_checks must contain EVERY offered option exactly once, no missing or duplicate IDs.\nFor each option decide whether it directly answers the VISIBLE question, fits the CURRENT target complaint/location, and avoids re-asking known information. allowed_answer_kinds in the contract specifies which classified kinds are acceptable, not what you must claim the answer means. A true valid flag alone is NOT approval. For a sensation question reject a list of associated symptoms; nausea or a new pain does not describe what existing bloating feels like. For a location question reject sensations or dates. For a prior-event question reject symptoms, diagnoses or follow-up questions. For associated changes reject repeated primary complaints. Distinct wording is not enough: reject near-synonyms padding a generic menu when it misses ordinary alternatives. Explain failures briefly; valid must be false if any required check fails. ${context.answer_contract.rule}\n`;
+  return `REQUIRED PER-CHOICE REVIEW. Independently determine the intent of the visible question and the meaning of each choice, then compare them with CONTEXT.answer_contract.\nReturn ONE JSON object with this EXACT schema: {"valid":true|false,"errors":["short reason"],"question_focus":"one actual intent","ordinary_answers_covered":true|false,"choice_checks":[{"id":"exact existing option ID","answer_kind":"independently classified kind","answers_question":true|false,"context_relevant":true|false,"not_repeated":true|false,"reason":"short reason or null"}]${impactSchema}}. Use booleans for all flags and use question_focus/answer_kind from ${JSON.stringify(vocabulary)}. Include every offered ID once in choice_checks.\nA choice is relevant if it is a plausible answer in the current context. It need not be an experience the patient has already confirmed. Set not_repeated to false only if the choice asks the patient to supply a fact that is already clear. Reusing words from a known complaint to ask about a new detail is appropriate. Set valid to false for material failures and explain them briefly. ${context.answer_contract.rule}\n`;
 }
 
 module.exports = { VERSION, buildAnswerContract, obviousMismatch, questionReviewAccepted, reviewInstruction, isPendingDetail, needsReview: field => Boolean(FOCUS[field]) };

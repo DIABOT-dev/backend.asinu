@@ -50,6 +50,39 @@ beforeEach(() => {
   });
 });
 
+test('organizes shared check-in answers by reference without accepting invented facts', async () => {
+  const identity = { checkin_id: 42, phase_id: 'saved-phase', completed_at: '2026-12-02T08:10:00.000Z' };
+  loadDoctorClinicalContext.mockResolvedValue({
+    ...context(),
+    shared_checkin: {
+      ...identity,
+      answers: [
+        { question: 'Cổ chân phải bắt đầu sưng khi nào?', answer: 'Từ 1 đến dưới 3 ngày' },
+        { question: 'Có thấy dấu hiệu nào trong danh sách?', answer: 'Không rõ', section: 'warning_signs' },
+      ],
+    },
+  });
+  callTextAi.mockResolvedValue({
+    provider: 'medgemma', model: 'synthetic',
+    content: JSON.stringify({
+      clinical_summary: 'Người bệnh khai sưng cổ chân phải.',
+      checkin_form: [
+        { index: 0, section: 'timeline', subject: 'Cổ chân phải', answer: 'Một tuần' },
+        { index: 1, section: 'other', subject: 'Không có dấu hiệu nguy hiểm' },
+      ],
+    }),
+  });
+  const result = await createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' });
+  const source = JSON.parse(callTextAi.mock.calls[0][0].prompt).checkin_form_source;
+  expect(source.map(({ index, answer }) => [index, answer])).toEqual([
+    [0, 'Từ 1 đến dưới 3 ngày'], [1, 'Không rõ'],
+  ]);
+  expect(result.checkin_form).toEqual({ ...identity, rows: [
+    { index: 0, section: 'timeline', subject: 'Cổ chân phải' },
+    { index: 1, section: 'warning_signs' },
+  ] });
+});
+
 test('the generated questions retain the real question/answer pair and current concern through the whole pipeline', async () => {
   const result = await createDoctorAiAssist({}, input);
   const request = callTextAi.mock.calls[0][0];

@@ -72,7 +72,7 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
           userId,
           JSON.stringify(state),
           JSON.stringify([
-            { step: 'symptoms', question: 'Fixture question?', answer: ['Fixture symptom'] },
+            { step: 'symptoms', question: 'Fixture question?', answer: ['Fixture symptom, detail; note', 'Other symptom'] },
           ]),
         ]
       );
@@ -150,12 +150,76 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       expect(result.shared_checkin).toMatchObject({
         checkin_id: checkin.checkin_id,
         phase_id: phase,
-        conclusion: 'Fixture conclusion',
-        answers: [{ question: 'Fixture question?', answer: 'Fixture symptom' }],
+        status: 'tired',
+        answers: [{
+          question: 'Fixture question?',
+          answer: 'Fixture symptom, detail; note; Other symptom',
+          selected_options: ['Fixture symptom, detail; note', 'Other symptom'],
+        }],
         health_timeline: expect.stringContaining('Fixture condition'),
       });
       expect(result.medical_conditions).toEqual(['Fixture condition']);
-      expect(result.shared_checkin.health_timeline).toContain('Earlier same-day result');
+      expect(result.shared_checkin).not.toHaveProperty('conclusion');
+      expect(result.shared_checkin).not.toHaveProperty('severity');
+      expect(result.shared_checkin.health_timeline).not.toMatch(/Fixture conclusion|Earlier same-day result|^- (Summary|Severity):/m);
+
+      const { openAttachment, sealAttachment } = require('../src/services/integrations/doctor-checkin-attachment.service');
+      const stored = openAttachment(userId, events.rows[0].checkin_attachment);
+      expect(stored).not.toHaveProperty('conclusion');
+      const oldSnapshot = {
+        ...stored,
+        conclusion: 'Legacy conclusion',
+        recommendation: 'Legacy recommendation',
+        health_timeline: [
+          '## Check-in 2026-12-02', '- Summary: Legacy assessment', '- Severity: high',
+          '- Answers:', '  - Summary: Patient’s own words',
+        ].join('\n'),
+      };
+      await client.query('UPDATE doctor_task_outbox SET checkin_attachment=$2 WHERE event_id=$1', [
+        'doctor.task.requested:' + input.task_id, sealAttachment(userId, oldSnapshot),
+      ]);
+      const legacy = await profile(pool, {
+        body,
+        headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
+      });
+      expect(legacy.shared_checkin.answers).toEqual(result.shared_checkin.answers);
+      expect(legacy.shared_checkin.health_timeline).toContain('Summary: Patient’s own words');
+      expect(JSON.stringify(legacy.shared_checkin)).not.toMatch(/Legacy|Severity:/);
+
+      const { loadDoctorClinicalContext } = require('../src/services/integrations/doctor-context.service');
+      const context = await loadDoctorClinicalContext(pool, body);
+      expect(context.shared_checkin.answers).toEqual(result.shared_checkin.answers);
+      expect(context.health_timeline_markdown).not.toMatch(/^- (Summary|Severity):/m);
+      expect(JSON.stringify(context)).not.toMatch(/Legacy conclusion|triage_summary|triage_severity/);
+    });
+
+    test('recovers the original topic for an older matching snapshot', async () => {
+      const { loadSharedCheckin, sealAttachment } = require('../src/services/integrations/doctor-checkin-attachment.service');
+      const { attachment } = await readCheckin(pool, userId, checkin);
+      const original = attachment.answers[0];
+      const legacy = { ...attachment, answers: [{ question: original.question, answer: original.answer }] };
+      const restored = await loadSharedCheckin(pool, userId, sealAttachment(userId, legacy));
+      expect(restored.answers[0]).toMatchObject({
+        section: 'symptoms', selected_options: original.selected_options,
+      });
+      const different = { ...legacy, answers: [{ question: original.question, answer: 'Older wording' }] };
+      const unmatched = await loadSharedCheckin(pool, userId, sealAttachment(userId, different));
+      expect(unmatched.answers).toEqual(different.answers);
+
+      await client.query(
+        `INSERT INTO health_checkin_occurrences
+          (user_id, checkin_id, session_date, initial_status, current_status, flow_state,
+           triage_state, triage_messages, triage_summary, triage_severity, started_at,
+           completed_at, snapshot_updated_at)
+         SELECT user_id, id, session_date, initial_status, current_status, flow_state,
+                triage_state, triage_messages, triage_summary, triage_severity, created_at,
+                triage_completed_at, updated_at FROM health_checkins WHERE id=$1`,
+        [checkin.checkin_id]
+      );
+      await client.query("UPDATE health_checkins SET triage_state='{}', triage_completed_at=NULL WHERE id=$1", [checkin.checkin_id]);
+      const archived = await loadSharedCheckin(pool, userId, sealAttachment(userId, legacy));
+      expect(archived.phase_id).toBe(legacy.phase_id);
+      expect(archived.answers).toEqual(restored.answers);
     });
 
     test('declines stale and incomplete assessments without sending a task', async () => {
@@ -236,7 +300,7 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       expect(await readCheckin(pool, userId, { ...reference, checkin_id: checkin.checkin_id + 1 }))
         .toEqual({ kind: 'CHECKIN_UNAVAILABLE' });
       expect(await readCheckin(pool, userId, reference)).toMatchObject({
-        attachment: { phase_id: archivePhase, conclusion: 'Earlier result',
+        attachment: { phase_id: archivePhase, status: 'tired',
           answers: [{ question: 'Earlier question', answer: 'Earlier answer' }] },
       });
       expect(await requestTask(pool, userId, schema.parse({ ...input, checkin: reference })))
