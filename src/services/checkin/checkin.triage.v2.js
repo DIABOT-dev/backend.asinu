@@ -24,6 +24,9 @@ const { t } = require('../../i18n');
 const { normalizeLang } = require('../../core/checkin/triage-i18n');
 const { resolveAdaptiveQuestion, adaptiveFacts, isAdaptiveStep } = require('./adaptive-question.service');
 const { getCompactNextStep, prepareCompactInterview, resolveCompactQuestion } = require('./compact-interview.service');
+const { cardiorespiratoryIntake, detectWithSeparateIntake, priorityWarningChoices } = require('./cardiorespiratory-screen');
+const { regionalIntakeAnswer } = require('./regional-symptom-questions');
+const { reportCheckinQuestionStage } = require('../ai/checkin-wait-policy.service');
 const { getHonorifics } = require('../../lib/honorifics');
 const {
   getDetailedNextStep,
@@ -36,6 +39,7 @@ const {
   conditionsOf,
   affirmativeParts,
   isUnknown,
+  textOf,
 } = require('../../core/checkin/triage-facts');
 
 // ─── Emergency type mapping ─────────────────────────────────────────────────
@@ -47,6 +51,7 @@ const EMERGENCY_TYPE_MAP = {
   MI: 'mi',
   MENINGITIS: 'meningitis',
   PE: 'pe',
+  SEVERE_BREATHING: 'severe_breathing',
   CAUDA_EQUINA: 'cauda_equina',
   INTERNAL_HEMORRHAGE: 'hemorrhage',
   ANAPHYLAXIS: 'anaphylaxis',
@@ -90,6 +95,31 @@ async function formatEmergencyResult(emergency, profile, lang = 'vi') {
     followUpHours: emergency.followUpHours,
     autoEmergency: true,
   };
+}
+
+function formatUrgentWarningResult(symptoms, profile, lang, safetyClassifier = false) {
+  const resolvedLang = normalizeLang(lang);
+  return {
+    isDone: true,
+    summary: t('checkin.triage.emergency.detected_summary', resolvedLang, { symptom: symptoms }),
+    recommendation: t('checkin.triage.emergency.detected_recommendation', resolvedLang),
+    closeMessage: t('checkin.triage.emergency.close_family', resolvedLang, getHonorifics({ ...profile, lang: resolvedLang })),
+    severity: 'emergency',
+    needsDoctor: true,
+    needsFamilyAlert: true,
+    hasRedFlag: true,
+    followUpHours: 1,
+    autoEmergency: true,
+    ...(safetyClassifier ? { _safetyClassifier: { triggered: true, severity: 'emergency' } } : {}),
+  };
+}
+
+function hasSafetyEvidence(safety, reports) {
+  const quote = textOf(safety.evidenceQuote);
+  return quote.length > 0 &&
+    ['current', 'recent'].includes(safety.evidenceTiming) &&
+    reports.some(report => textOf(report).includes(quote) &&
+      affirmativeParts(report).some(part => part.includes(quote)));
 }
 
 // ─── Main entry point ───────────────────────────────────────────────────────
@@ -223,18 +253,36 @@ async function getNextTriageQuestion(input) {
       : normalizedProfile;
 
   // 1. Extract all symptom texts from previous answers for emergency scanning.
+  const firstQuestion = engineResult.compactAdaptive?.compact.questions[0];
+  const firstReport = regionalIntakeAnswer(firstQuestion, answersWithSteps[0]?.answer,
+    engineResult.compactAdaptive?.compact.lang || lang);
   const allSymptomTexts = answersWithSteps
-    .map((a) => {
-      if (Array.isArray(a.answer)) return a.answer.join(' ');
-      return a.answer;
+    .map((a, index) => {
+      const answer = index === 0 ? firstReport : a.answer;
+      return Array.isArray(answer) ? answer.join(' ') : answer;
     })
     .filter(Boolean);
 
+  const assessment = engineResult.state.compactAssessment;
+  const intake = assessment?.interviewLayout === 'eight_groups' && assessment.answers[0];
+  const selections = intake?.group === 'symptoms'
+    ? cardiorespiratoryIntake(firstReport, firstQuestion?.choices || []) : [];
+  const priorityWarnings = priorityWarningChoices(selections, lang);
+
   // 2. Emergency check — pure keyword matching, instant, zero-cost.
-  const emergency = detectEmergency(allSymptomTexts, assessmentProfile);
+  if (engineResult.state.priorityWarningConfirmed) {
+    return formatUrgentWarningResult(engineResult.state.redFlagsFound.join(', '), normalizedProfile, lang);
+  }
+  const emergency = selections.length > 1
+    ? detectWithSeparateIntake(selections, allSymptomTexts.slice(1), assessmentProfile)
+    : detectEmergency(allSymptomTexts, assessmentProfile);
   if (emergency.isEmergency) {
     return formatEmergencyResult(emergency, assessmentProfile, lang);
   }
+
+  const priorityReplies = (assessment?.warnings || []).filter((reply) =>
+    priorityWarnings.some(({ label }) => reply.keys.includes(label)));
+  const awaitingPriorityScreen = priorityWarnings.length > 0 && assessment.answers.length === 1;
 
   const prepareCompact = () => prepareCompactInterview({ ...engineInput, previousAnswers: answersWithSteps, adaptiveState });
   // The keyword check above can return immediately. The reviewed extraction
@@ -251,47 +299,33 @@ async function getNextTriageQuestion(input) {
   const compactDetails = compactInterview ? engineResult.state.compactAssessment.answers
     .filter((answer) => ['character', 'associated'].includes(answer.group) && !isUnknown(answer.answer) && affirmativeParts(answer.answer).length)
     .map((answer) => answer.answer) : [];
-  const symptomText = [engineResult.state.currentSymptoms.join(', '), ...compactDetails, ...extraAnswers
+  const screenResponse = priorityReplies.find((reply) => reply.status === 'reported' && !reply.codes.length);
+  const symptomText = [engineResult.state.currentSymptoms.join(', '), ...compactDetails,
+    ...engineResult.state.redFlagsFound,
+    ...(engineResult.state.unresolvedWarningReports || []), ...extraAnswers
     .filter(a => !isUnknown(a.answer) && affirmativeParts(a.answer).length)
     .map(a => a.answer)].filter(Boolean).join('; ');
-  if (symptomText) {
-    if (symptomText && symptomText.length >= 2) {
-      try {
-        const safety = compactInterview && input.useSystemQuestions
-          ? await classifySymptomSeverity(symptomText, assessmentProfile, { bounded: true })
-          : await classifySymptomSeverity(symptomText, assessmentProfile);
-        if (safety.severity === 'emergency') {
-          // Bypass triage, conclude ngay với severity='emergency' (giữ nguyên,
-          // không downgrade về 'high' như trước — emergency là level cao nhất
-          // báo người thân + gợi ý gọi 115 ngay).
-          const resolvedLang = normalizeLang(lang);
-          return {
-            isDone: true,
-            summary: t('checkin.triage.emergency.detected_summary', resolvedLang, {
-              symptom: symptomText,
-            }),
-            recommendation: t('checkin.triage.emergency.detected_recommendation', resolvedLang),
-            closeMessage: t(
-              'checkin.triage.emergency.close_family',
-              resolvedLang,
-              getHonorifics({ ...normalizedProfile, lang: resolvedLang })
-            ),
-            severity: 'emergency',
-            needsDoctor: true,
-            needsFamilyAlert: true,
-            hasRedFlag: true,
-            followUpHours: 1,
-            autoEmergency: true,
-            _safetyClassifier: {
-              triggered: true,
-              severity: safety.severity,
-            },
-          };
-        }
-        safetyHint = safety;
-      } catch (err) {
-        console.error('[Triage V2] safety classifier error:', err.message);
+  if (symptomText.length >= 2 && !awaitingPriorityScreen) {
+    try {
+      // Include the answer to the dedicated screen, without sending its full
+      // menu as if the patient had reported those symptoms.
+      const safetyText = [
+        symptomText,
+        selections.length > 1 ? t('checkin.triage.question.cardiorespiratory_separate_reports', lang) : '',
+        screenResponse ? t('checkin.triage.question.cardiorespiratory_screen_denied', lang) : '',
+      ].filter(Boolean).join('; ');
+      const safety = compactInterview && input.useSystemQuestions
+        ? await classifySymptomSeverity(safetyText, assessmentProfile, { bounded: true })
+        : await classifySymptomSeverity(safetyText, assessmentProfile);
+      const emergencySuggested = safety.severity === 'emergency';
+      if (emergencySuggested && (!compactInterview || hasSafetyEvidence(safety, allSymptomTexts))) {
+        return formatUrgentWarningResult(symptomText, normalizedProfile, lang, true);
       }
+      // A model-only escalation without a verified quote cannot end this
+      // interview. Keep it as a high-priority professional referral.
+      safetyHint = emergencySuggested ? { severity: 'urgent', needsDoctor: true } : safety;
+    } catch (err) {
+      console.error('[Triage V2] safety classifier error:', err.message);
     }
   }
 
@@ -346,8 +380,8 @@ async function getNextTriageQuestion(input) {
     // Keep deterministic, non-emergency risk findings in the final result.
     if (emergency.severity === 'high') {
       applySeverityFloor('high', emergency.needsDoctor, emergency.needsFamilyAlert, 1);
-    } else if (emergency.severity === 'medium') {
-      applySeverityFloor('medium', emergency.needsDoctor, emergency.needsFamilyAlert, 3);
+    } else if (emergency.severity === 'medium' || priorityWarnings.length) {
+      applySeverityFloor('medium', Boolean(priorityWarnings.length) || emergency.needsDoctor, emergency.needsFamilyAlert, 3);
     }
 
     if (compactInterview && state.functionalImpact === 'unable') {
@@ -375,6 +409,7 @@ async function getNextTriageQuestion(input) {
       primarySymptom: state.primarySymptom || engineResult.primarySymptom,
     };
 
+    reportCheckinQuestionStage('generating_conclusion');
     const aiConclusion = await generateConclusion(
       conclusionInput,
       assessmentProfile,

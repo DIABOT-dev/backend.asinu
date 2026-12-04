@@ -89,6 +89,30 @@ test('previously learned packs combine for a new multi-area selection', async ()
   expect(generate).toHaveBeenCalledTimes(2);
 });
 
+test('reviewed single-area packs meet the regional minimum and keep linked follow-ups in new combinations', async () => {
+  const pool = libraryPool();
+  const extras = { head: ['Chóng mặt', 'Mờ mắt', 'Ù tai', 'Nặng đầu', 'Tê da đầu'],
+    mental: ['Buồn bã', 'Căng thẳng', 'Lo lắng', 'Khó tập trung', 'Mất hứng thú'] };
+  const generate = jest.fn(async ({ regions }) => {
+    const result = pack(regions);
+    for (const region of regions) result.first.choices.push(
+      ...extras[region].map((label, i) => ({ id: `${region}_extra_${i}`, label, region }))
+    );
+    return result;
+  });
+  const lookup = regions => getOrLearn(pool, { ...request(regions), minOptionsPerRegion: 4 }, generate);
+  await lookup(['head']);
+  await lookup(['mental']);
+  const merged = await lookup(['mental', 'head']);
+  expect(merged.first.symptomGroups.map(group => group.key)).toEqual(['mental', 'head']);
+  expect(merged.first.choices.map(choice => choice.region))
+    .toEqual([...Array(5).fill('mental'), ...Array(5).fill('head')]);
+  expect(merged.preparedFollowups.map(({ key, symptom }) => [key, symptom]))
+    .toEqual([['character:mental_1', 'Khó ngủ'], ['character:head_1', 'Đau đầu']]);
+  expect(generate).toHaveBeenCalledTimes(2);
+  expect(pool.rows).toHaveLength(2);
+});
+
 test('simultaneous misses share one generation and the other caller survives cancellation', async () => {
   const pool = libraryPool();
   let release;
@@ -119,4 +143,24 @@ test('an unapproved initial set is never written to the library', async () => {
   await getOrLearn(pool, request(['head']), generate);
   expect(pool.rows).toEqual([]);
   expect(generate).toHaveBeenCalledTimes(2);
+});
+
+test('cold visits can open immediately while one shared generation warms the library', async () => {
+  const pool = libraryPool();
+  let release;
+  const generate = jest.fn(({ regions }) => new Promise(resolve => {
+    release = () => resolve(pack(regions));
+  }));
+  const first = { ...request(['mental', 'head'], 'Private patient note'), learnInBackground: true };
+  const retry = { ...request(['head', 'mental']), learnInBackground: true };
+  await expect(getOrLearn(pool, first, generate)).resolves.toBeNull();
+  await expect(getOrLearn(pool, retry, generate)).resolves.toBeNull();
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(generate.mock.calls[0][0]).not.toHaveProperty('note');
+  expect(pool.rows).toHaveLength(0);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  const loaded = await getOrLearn(pool, first, generate);
+  expect(loaded.first.symptomGroups.map(group => group.key)).toEqual(['mental', 'head']);
+  expect(generate).toHaveBeenCalledTimes(1);
 });

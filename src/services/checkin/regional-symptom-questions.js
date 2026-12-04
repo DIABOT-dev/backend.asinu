@@ -2,6 +2,23 @@
 
 const { BODY_LOCATIONS, LOCATION_LABELS, getSymptomOptionsForLocation } = require('./body-location');
 const { t } = require('../../i18n');
+const { textOf } = require('../../core/checkin/triage-facts');
+
+const MIN_INTAKE_CHOICES = 4;
+
+function regionLabel(region, lang) {
+  return LOCATION_LABELS[lang === 'en' ? 'en' : 'vi'][region]?.label;
+}
+
+function regionalIntakeAnswer(question, answer, lang) {
+  if (!question?.symptomGroups?.length || typeof answer !== 'string') return answer;
+  const unknown = t('checkin.adaptive.unknown', lang);
+  const marks = new Set(question.symptomGroups.map(group => `${regionLabel(group.key, lang)}: ${unknown}`));
+  const lines = textOf(answer).split(/\r?\n/u);
+  const reports = lines.filter(line => !marks.has(line.trim()));
+  if (reports.length === lines.length) return answer;
+  return reports.join('\n').trim() || unknown;
+}
 
 function symptomRegions(base) {
   if (base.field !== 'symptoms' || base.compactAdaptive.compact.layout !== 'eight_groups' ||
@@ -15,7 +32,7 @@ function regionQuestion(region, lang, addressing) {
     : region === 'whole_body' ? 'symptoms_selected' : 'symptoms_with_location';
   return t(`checkin.triage.question.${key}`, lang, {
     ...addressing,
-    locations: LOCATION_LABELS[lang === 'en' ? 'en' : 'vi'][region]?.label.toLocaleLowerCase(),
+    locations: regionLabel(region, lang)?.toLocaleLowerCase(),
   });
 }
 
@@ -25,7 +42,7 @@ function fallbackRegions(regions, lang, addressing) {
   for (const region of regions) {
     const relevant = getSymptomOptionsForLocation(region, lang)
       .filter(({ key, label }) => key !== 'insomnia' && !seen.has(label));
-    for (const { key, label } of relevant.slice(0, 4)) {
+    for (const { key, label } of relevant.slice(0, MIN_INTAKE_CHOICES)) {
       seen.add(label);
       choices.push({ id: `${region}_${key}`, label, region });
     }
@@ -79,4 +96,4 @@ function fallbackDetail(label, lang) {
   };
 }
 
-module.exports = { symptomRegions, regionQuestion, fallbackRegions, validateRegions, fallbackDetail };
+module.exports = { MIN_INTAKE_CHOICES, symptomRegions, regionLabel, regionalIntakeAnswer, regionQuestion, fallbackRegions, validateRegions, fallbackDetail };

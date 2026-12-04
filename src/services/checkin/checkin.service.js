@@ -53,7 +53,9 @@ const {
 const { isRoutineMonitoringCheckin } = require('./checkin-inactivity.policy');
 const { buildPatientContext } = require('./patient-context.service');
 const { withCheckinAiWait } = require('../ai/checkin-wait-policy.service');
+const { resetCheckinForDay } = require('./checkin-reset.service');
 const console = { log: logger.debug, error: logger.error, warn: logger.warn };
+const earlySignalJobs = new Map();
 
 function evaluateEarlySignalAfterSymptoms(pool, userId, checkinId, answers, sessionDate, canonicalSymptoms) {
   // Loaded at runtime because the notification service imports this module.
@@ -66,7 +68,7 @@ function evaluateEarlySignalAfterSymptoms(pool, userId, checkinId, answers, sess
   const write = canonicalSymptoms === undefined
     ? saveSymptomLogs(pool, userId, checkinId, answers, sessionDate)
     : saveSymptomLogs(pool, userId, checkinId, answers, sessionDate, canonicalSymptoms);
-  write
+  const pending = write
     .then(() =>
       earlySignalService.evaluateAfterNewHealthData(
         pool,
@@ -82,6 +84,16 @@ function evaluateEarlySignalAfterSymptoms(pool, userId, checkinId, answers, sess
         error: error.message || String(error),
       })
     );
+  if (process.env.NODE_ENV === 'development' || process.env.NODE_ENV === 'test') {
+    const key = `${userId}:${checkinId}`;
+    const jobs = earlySignalJobs.get(key) || new Set();
+    jobs.add(pending);
+    earlySignalJobs.set(key, jobs);
+    void pending.finally(() => {
+      jobs.delete(pending);
+      if (!jobs.size) earlySignalJobs.delete(key);
+    });
+  }
 }
 
 // ─── Priority map ────────────────────────────────────────────────
@@ -2303,14 +2315,13 @@ async function simulateTimePassing(pool, userId) {
  * DEV ONLY — Reset today's checkin session for testing
  * @param {Object} pool - Database pool
  * @param {number} userId - User ID
- * @returns {Promise<void>}
+ * @returns {Promise<{reset: boolean}>}
  */
-async function resetTodayCheckin(pool, userId) {
-  const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Ho_Chi_Minh' });
-  await pool.query(`DELETE FROM health_checkins WHERE user_id = $1 AND session_date = $2`, [
-    userId,
-    today,
-  ]);
+async function resetTodayCheckin(pool, userId, expected) {
+  return resetCheckinForDay(pool, userId, checkinDateVN(), expected, (checkinId) => {
+    const key = `${userId}:${checkinId}`;
+    return earlySignalJobs.has(key) || [...triageRequests.keys()].some((id) => id.startsWith(`${key}:`));
+  });
 }
 
 module.exports = {

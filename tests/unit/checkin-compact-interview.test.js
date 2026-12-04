@@ -130,8 +130,7 @@ test('a selected red flag ends the interview for safety, without waiting for sou
   const red = await getNextTriageQuestion(input({ adaptiveState: first._adaptiveState, previousAnswers: answers }));
   answers.push({ step: red.step, question: red.question, answer: red.options[0] });
   const result = await getNextTriageQuestion(input({ adaptiveState: red._adaptiveState, previousAnswers: answers }));
-  expect(result).toMatchObject({ isDone: true, needsDoctor: true });
-  expect(['high', 'emergency']).toContain(result.severity);
+  expect(result).toMatchObject({ isDone: true, needsDoctor: true, severity: 'emergency' });
   expect(callTextAi).toHaveBeenCalledTimes(4);
 });
 test('functional dependence cannot receive a low-risk result', async () => {
@@ -174,8 +173,9 @@ test('swelling-specific warnings include inability to bear weight and stay posit
   expect(warning).toBeDefined();
   answers.push({ step: red.step, question: red.question, answer: warning });
   const result = await getNextTriageQuestion(input({ adaptiveState: red._adaptiveState, previousAnswers: answers }));
-  expect(result).toMatchObject({ isDone: true, needsDoctor: true });
-  expect(['high', 'emergency']).toContain(result.severity);
+  expect(result).toMatchObject({ isDone: false });
+  const state = getCompactNextStep(input({ adaptiveState: result._adaptiveState, previousAnswers: answers })).state;
+  expect(state.redFlagsFound).toContain(warning);
 });
 test.each([
   [{ age: 23, gender: 'Nam' }, 'bạn', 'mình'],

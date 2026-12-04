@@ -10,8 +10,9 @@ const {
 } = require('../ai/checkin-wait-policy.service');
 
 // Advance this version when the meaning of a stored question contract changes.
-const VERSION = 1;
+const VERSION = 2;
 const jobsByPool = new WeakMap();
+const screeningJobsByPool = new WeakMap();
 const EMBEDDING_URL = 'http://127.0.0.1:3312/rank';
 
 function usable(pack) {
@@ -40,7 +41,7 @@ function materialize(row, regions, lang, addressing) {
   return pack;
 }
 
-function combine(rows, regions, lang, addressing) {
+function combine(rows, regions, lang, addressing, regionOptionLimit) {
   const first = {
     field: 'symptoms', origin: 'ai', question: t('checkin.triage.question.symptoms_selected', lang, addressing),
     choices: [], symptomGroups: [],
@@ -52,7 +53,9 @@ function combine(rows, regions, lang, addressing) {
     if (!row) return null;
     const pack = materialize(row, [region], lang, addressing);
     if (!pack) return null;
-    const choices = pack.first.choices.filter(choice => !usedLabels.has(choice.label.trim().normalize('NFC').toLocaleLowerCase()));
+    const choices = pack.first.choices
+      .filter(choice => !usedLabels.has(choice.label.trim().normalize('NFC').toLocaleLowerCase()))
+      .slice(0, regionOptionLimit);
     if (!choices.length) return null;
     first.symptomGroups.push({ key: region, label: pack.first.question });
     for (const [index, choice] of choices.entries()) {
@@ -69,6 +72,7 @@ function combine(rows, regions, lang, addressing) {
 async function orderPacks(packs, note) {
   if (packs.length < 2 || typeof note !== 'string' || !note.trim()) return packs;
   try {
+    await assertAiConsent();
     const response = await fetch(EMBEDDING_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -110,33 +114,108 @@ async function waitForJob(job) {
   }
 }
 
-async function getOrLearn(pool, { regions: requestedRegions, lang, addressing, note }, generate) {
+function startJob(jobs, key, learn) {
+  const job = { listeners: new Set() };
+  jobs.set(key, job);
+  // A subscriber can leave while the shared public-template job finishes.
+  job.promise = withCheckinAiWait(learn, async () => {}, stage => {
+    job.stage = stage;
+    for (const report of job.listeners) report(stage);
+  }).finally(() => jobs.delete(key));
+  return job;
+}
+
+async function getOrLearnScreening(pool, templates, validate, generate) {
+  const learned = {};
+  const learn = missing => withPublicAiTemplate(() => generate(missing.map(({ id }) => id)));
+  // The template contains only controlled topics, choices and forms of address.
+  // Check the caller's consent before starting or subscribing to AI work.
+  if (!pool?.query) {
+    await assertAiConsent();
+    return learn(templates);
+  }
+  try {
+    const { rows } = await pool.query(
+      'SELECT template_key, questions FROM checkin_screening_sets WHERE template_key = ANY($1::text[])',
+      [templates.map(({ key }) => key)]
+    );
+    const byKey = new Map(rows.map(row => [row.template_key, row.questions]));
+    for (const { id, key } of templates) {
+      const question = validate(id, byKey.get(key)?.[id]);
+      if (question) learned[id] = question;
+    }
+  } catch (error) {
+    logger.warn('checkin.screening_set_read_failed', { code: error.code });
+  }
+
+  const missing = templates.filter(({ id }) => !learned[id]);
+  if (!missing.length) return learned;
+  await assertAiConsent();
+  let jobs = screeningJobsByPool.get(pool);
+  if (!jobs) screeningJobsByPool.set(pool, jobs = new Map());
+  const key = JSON.stringify(missing.map(({ key }) => key));
+  const job = jobs.get(key) || startJob(jobs, key, async () => {
+    const questions = await learn(missing);
+    const entries = missing.flatMap(({ id, key }) => {
+      const question = validate(id, questions?.[id]);
+      return question ? [[key, { [id]: question }]] : [];
+    });
+    if (!entries.length) return null;
+    try {
+      await pool.query(
+        `INSERT INTO checkin_screening_sets (template_key, questions)
+         SELECT key, value FROM jsonb_each($1::jsonb)
+         ON CONFLICT (template_key) DO UPDATE SET questions = EXCLUDED.questions`,
+        [JSON.stringify(Object.fromEntries(entries))]
+      );
+    } catch (error) {
+      logger.warn('checkin.screening_set_write_failed', { code: error.code });
+    }
+    return questions;
+  });
+  try {
+    return { ...learned, ...await waitForJob(job) };
+  } catch (error) {
+    if (checkinAiWaitSignal()?.aborted || error.code === 'TRIAGE_CHANGED') throw error;
+    logger.warn('checkin.screening_set_learning_failed', { code: error.code });
+    return learned;
+  }
+}
+
+async function getOrLearn(pool, {
+  regions: requestedRegions, lang, addressing, note, learnInBackground = false, minOptionsPerRegion,
+}, generate) {
   const regions = [...new Set(requestedRegions)].filter(region => BODY_LOCATIONS.includes(region));
   const areaKeys = BODY_LOCATIONS.filter(region => regions.includes(region));
   if (!pool?.query || !areaKeys.length) return undefined;
   const params = [VERSION, lang, addressing.honorific, addressing.selfRef, areaKeys];
+  const accepts = pack => usable(pack) && (!minOptionsPerRegion ||
+    (pack.first.origin === 'ai' && areaKeys.every(region =>
+      pack.first.choices.filter(choice => choice.region === region).length >= minOptionsPerRegion)));
   let rows;
   try {
     ({ rows } = await pool.query(
       `SELECT area_keys, pack FROM checkin_question_sets
        WHERE version = $1 AND language = $2 AND honorific = $3 AND self_ref = $4
-         AND area_keys @> $5::text[]
+         AND area_keys ${minOptionsPerRegion ? '=' : '@>'} $5::text[]
        ORDER BY cardinality(area_keys), area_keys
        LIMIT 8`, params
     ));
   } catch (error) {
     logger.warn('checkin.question_set_library_read_failed', { code: error.code });
-    return undefined;
+    return learnInBackground ? null : undefined;
   }
-  const validRows = rows.filter(row => usable(row.pack));
+  const validRows = rows.filter(row => accepts(row.pack));
   const exact = validRows.find(row => row.area_keys.length === areaKeys.length);
   if (exact) {
     const pack = materialize(exact, regions, lang, addressing);
     if (pack) return pack;
   }
-  const similar = validRows.filter(row => row.area_keys.length > areaKeys.length)
-    .map(row => materialize(row, regions, lang, addressing)).filter(Boolean);
-  if (similar.length) return (await orderPacks(similar, note))[0];
+  if (!minOptionsPerRegion) {
+    const similar = validRows.filter(row => row.area_keys.length > areaKeys.length)
+      .map(row => materialize(row, regions, lang, addressing)).filter(Boolean);
+    if (similar.length) return (await orderPacks(similar, note))[0];
+  }
 
   if (regions.length > 1) {
     try {
@@ -144,38 +223,41 @@ async function getOrLearn(pool, { regions: requestedRegions, lang, addressing, n
         `SELECT area_keys, pack FROM checkin_question_sets
          WHERE version = $1 AND language = $2 AND honorific = $3 AND self_ref = $4
            AND area_keys && $5::text[]
+           ${minOptionsPerRegion ? 'AND cardinality(area_keys) = 1' : ''}
          ORDER BY cardinality(area_keys), area_keys
          LIMIT 16`, params
       );
-      const merged = combine(partial.rows.filter(row => usable(row.pack)), regions, lang, addressing);
-      if (merged) return merged;
+      const candidates = partial.rows.filter(row => usable(row.pack) && (!minOptionsPerRegion ||
+        (row.area_keys.length === 1 && row.pack.first.origin === 'ai')));
+      const merged = combine(candidates, regions, lang, addressing,
+        minOptionsPerRegion ? minOptionsPerRegion + 1 : undefined);
+      if (accepts(merged)) return merged;
     } catch (error) {
       logger.warn('checkin.question_set_library_read_failed', { code: error.code });
-      return undefined;
+      if (!minOptionsPerRegion) return learnInBackground ? null : undefined;
     }
   }
 
   await assertAiConsent();
   let jobs = jobsByPool.get(pool);
   if (!jobs) jobsByPool.set(pool, jobs = new Map());
-  const key = JSON.stringify(params);
+  const key = JSON.stringify([...params, minOptionsPerRegion]);
   let job = jobs.get(key);
   if (!job) {
-    job = { listeners: new Set() };
-    jobs.set(key, job);
-    const current = job;
-    // This job is shared across check-ins and contains a public template
-    // scope. A cancelled subscriber can leave while the shared job finishes.
-    current.promise = withCheckinAiWait(async () => {
+    // Cold visits are latency-sensitive and must not queue unlimited provider jobs.
+    if (learnInBackground && jobs.size >= 2) return null;
+    job = startJob(jobs, key, async () => {
       const pack = await withPublicAiTemplate(() => generate({
         regions: areaKeys, lang,
         addressing: { honorific: addressing.honorific, selfRef: addressing.selfRef },
       }));
-      if (usable(pack)) {
+      if (accepts(pack)) {
         try {
           await pool.query(
             `INSERT INTO checkin_question_sets (version, language, honorific, self_ref, area_keys, pack)
-             VALUES ($1, $2, $3, $4, $5, $6::jsonb) ON CONFLICT DO NOTHING`,
+             VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+             ON CONFLICT (version, language, honorific, self_ref, area_keys)
+             DO UPDATE SET pack = EXCLUDED.pack`,
             [...params, JSON.stringify(pack)]
           );
         } catch (error) {
@@ -183,13 +265,16 @@ async function getOrLearn(pool, { regions: requestedRegions, lang, addressing, n
         }
       }
       return pack;
-    }, async () => {}, stage => {
-      current.stage = stage;
-      for (const report of current.listeners) report(stage);
-    }).finally(() => jobs.delete(key));
+    });
+    // A background job may have no waiting request to observe its rejection.
+    if (learnInBackground) void job.promise.catch(error => {
+      logger.warn('checkin.question_set_library_learning_failed', { code: error?.code });
+    });
   }
+  if (learnInBackground) return null;
   const pack = await waitForJob(job);
-  return usable(pack) ? materialize({ area_keys: areaKeys, pack }, regions, lang, addressing) : pack;
+  return accepts(pack) ? materialize({ area_keys: areaKeys, pack }, regions, lang, addressing)
+    : minOptionsPerRegion ? null : pack;
 }
 
-module.exports = { getOrLearn };
+module.exports = { getOrLearn, getOrLearnScreening };

@@ -82,27 +82,33 @@ const protectAdaptiveState = (userId, state) =>
 
 // A string can contain multiple selected labels, including labels with commas.
 // Match complete offered labels rather than treating every comma as free text.
-function isOfferedAnswer(answer, options) {
-  if (Array.isArray(answer)) return answer.every((item) => isOfferedAnswer(item, options));
-  const value = normalized(answer);
-  const labels = [...new Set((options || []).map(normalized))].filter(Boolean);
+function matchOfferedAnswer(answer, options) {
+  const labels = new Map((options || []).map((label) => [normalized(label), label]));
+  labels.delete('');
   const memo = new Map();
   const match = (remaining) => {
-    if (!remaining) return true;
+    if (!remaining) return [];
+    if (labels.has(remaining)) return [labels.get(remaining)];
     if (memo.has(remaining)) return memo.get(remaining);
-    memo.set(remaining, false);
-    for (const label of labels) {
-      if (
-        remaining === label ||
-        (remaining.startsWith(label + ', ') && match(remaining.slice(label.length + 2)))
-      ) {
-        memo.set(remaining, true);
-        return true;
+    for (const [label, original] of labels) {
+      if (!remaining.startsWith(label + ', ')) continue;
+      const rest = match(remaining.slice(label.length + 2));
+      if (rest) {
+        const matched = [original, ...rest];
+        memo.set(remaining, matched);
+        return matched;
       }
     }
-    return false;
+    memo.set(remaining, null);
+    return null;
   };
-  return match(value);
+  if (!Array.isArray(answer)) return match(normalized(answer));
+  const matches = answer.map((item) => match(normalized(item)));
+  return matches.every(Boolean) ? matches.flat() : null;
+}
+
+function isOfferedAnswer(answer, options) {
+  return matchOfferedAnswer(answer, options) !== null;
 }
 
 function validatePlan(
@@ -549,6 +555,7 @@ function adaptiveFacts(state, answers) {
 module.exports = {
   isAdaptiveStep,
   isOfferedAnswer,
+  matchOfferedAnswer,
   validatePlan,
   readAdaptiveState,
   protectAdaptiveState,

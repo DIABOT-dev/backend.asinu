@@ -185,9 +185,11 @@ function mobileRoutes(pool) {
   router.get('/checkin/pending-alerts', requireAuth, bindController(pendingAlertsHandler, pool));
   router.post('/checkin/confirm-alert', requireAuth, bindController(confirmAlertHandler, pool));
   router.get('/checkin/report', requireAuth, bindController(healthReportHandler, pool));
+  if (['development', 'test'].includes(process.env.NODE_ENV)) {
+    router.post('/checkin/reset-today', requireAuth, bindController(resetTodayHandler, pool));
+  }
   // DEV-ONLY — blocked in production
   if (process.env.NODE_ENV !== 'production') {
-    router.post('/checkin/reset-today', requireAuth, bindController(resetTodayHandler, pool));
     router.post(
       '/checkin/simulate-time',
       requireAuth,

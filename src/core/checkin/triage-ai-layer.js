@@ -234,6 +234,11 @@ const EMERGENCY_CONCLUSIONS = {
     recommendation: 'checkin.triage.emergency.pe.recommendation',
     closeMessage: 'checkin.triage.emergency.close_family',
   },
+  severe_breathing: {
+    summary: 'checkin.triage.emergency.severe_breathing.summary',
+    recommendation: 'checkin.triage.emergency.call_115',
+    closeMessage: 'checkin.triage.emergency.close_call',
+  },
   cauda_equina: {
     summary: 'checkin.triage.emergency.cauda_equina.summary',
     recommendation: 'checkin.triage.emergency.cauda_equina.recommendation',
@@ -416,7 +421,7 @@ const _severityCache = new Map();
  * Classify mức độ nguy hiểm của triệu chứng.
  * @param {string} symptom - chuỗi triệu chứng user khai
  * @param {object} profile - { age, medical_conditions[] }
- * @returns {Promise<{severity: 'emergency'|'urgent'|'moderate'|'mild'|'unknown', reason?: string, needsFamilyAlert: boolean, needsDoctor: boolean}>}
+ * @returns {Promise<{severity: 'emergency'|'urgent'|'moderate'|'mild'|'unknown', reason?: string, evidenceQuote?: string, evidenceTiming?: string, needsFamilyAlert: boolean, needsDoctor: boolean}>}
  */
 async function classifySymptomSeverity(symptom, profile = {}, { bounded = false } = {}) {
   if (!symptom) return { severity: 'mild', needsFamilyAlert: false, needsDoctor: false };
@@ -444,12 +449,15 @@ Trả về JSON:
 {
   "severity": "emergency|urgent|moderate|mild",
   "reason": "lý do ngắn 1 câu",
+  "evidence_quote": "trích nguyên văn dấu hiệu cụ thể người bệnh đã xác nhận, hoặc chuỗi rỗng",
+  "evidence_timing": "current|recent|historical|unclear",
   "needsFamilyAlert": true|false,
   "needsDoctor": true|false
 }
 
 QUY TẮC AN TOÀN:
-- Khi nghi ngờ → chọn mức cao hơn
+- Chỉ dùng emergency khi có dấu hiệu khẩn cấp được khai rõ. Trích đúng lời khai và chỉ ra dấu hiệu đang xảy ra (current) hoặc mới xảy ra và vẫn cần xử trí khẩn cấp dù đã hết (recent).
+- Tiền sử xa, lời phủ định, câu hỏi giả định và dấu hiệu chưa chắc chắn cần được phân biệt với biểu hiện đã xác nhận. Nếu lo ngại nhưng bằng chứng còn mơ hồ, phân loại urgent để tiếp tục sàng lọc.
 - emergency → needsFamilyAlert=true, needsDoctor=true
 - urgent → needsDoctor=true, needsFamilyAlert tuỳ tuổi/bệnh nền (>= 60 hoặc có bệnh nền nặng → true)
 - Người >=60 hoặc có tiểu đường/tim mạch/cao HA → ngưỡng thấp hơn (dễ thành emergency/urgent hơn)
@@ -497,6 +505,8 @@ CHỈ JSON.`;
     const result = {
       severity: parsed.severity,
       reason: String(parsed.reason || ''),
+      evidenceQuote: typeof parsed.evidence_quote === 'string' ? parsed.evidence_quote.trim() : '',
+      evidenceTiming: parsed.evidence_timing,
       needsFamilyAlert: !!parsed.needsFamilyAlert,
       needsDoctor: !!parsed.needsDoctor,
     };

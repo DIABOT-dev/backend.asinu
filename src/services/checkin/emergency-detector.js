@@ -28,12 +28,14 @@ function matchesAny(text, patterns) {
     'không có ',
     'khong co ',
   ];
-  return patterns.some((p) => {
-    const idx = text.indexOf(p);
-    if (idx === -1) return false;
-    // Check if preceded by negation
-    const before = text.substring(Math.max(0, idx - 12), idx);
-    return !negations.some((neg) => before.endsWith(neg));
+  return patterns.some(pattern => {
+    for (let idx = text.indexOf(pattern); idx !== -1; idx = text.indexOf(pattern, idx + pattern.length)) {
+      const before = text.slice(Math.max(0, idx - 60), idx).split(/[.!?;,\n]/u).at(-1);
+      if (negations.some(negation => before.endsWith(negation))) continue;
+      if (/(?:không chắc|không rõ|not sure|unsure)(?:\s+(?!(?:đang|vẫn|currently)\b)[\p{L}]+){0,5}\s+$/iu.test(before)) continue;
+      return true;
+    }
+    return false;
   });
 }
 
@@ -332,6 +334,15 @@ const DYSPNEA_KW = [
   'không thở được',
 ];
 
+// https://www.nhs.uk/symptoms/shortness-of-breath/
+const SEVERE_BREATHING_KW = [
+  'khó thở dữ dội', 'kho tho du doi', 'thở rất khó', 'tho rat kho',
+  'thở không nổi', 'tho khong noi',
+  'không nói hết câu vì khó thở', 'khong noi het cau vi kho tho',
+  'không thở được', 'khong tho duoc', 'ngạt thở', 'ngat tho',
+  'severe difficulty breathing', 'gasping for air', 'unable to breathe', 'cannot breathe',
+];
+
 const ANGIOEDEMA_KW = [
   'sưng mặt',
   'sung mat',
@@ -537,6 +548,21 @@ function result(isEmergency, type, severity, needsDoctor, needsFamilyAlert, foll
 
 const SAFE = result(false, null, 'low', false, false, 72);
 
+function currentEmergencyReport(symptoms) {
+  return symptoms.flatMap(report => String(report ?? '').normalize('NFC').toLowerCase().split(
+    /[.!?;\n]+|\s+(?:nhưng|but)\s+|(?:,\s*|\s+(?:và|còn)\s+)(?=(?:hiện tại|hiện giờ|bây giờ|hôm nay|currently|today)\b)/u
+  )).filter(part => {
+    const remoteYear = /(?:năm|\bin)\s+(\d{4})\b/u.exec(part)?.[1];
+    const remote = /từ nhỏ|năm ngoái|nhiều năm trước|từ nhiều năm trước|last year|years ago|since childhood/u.test(part) ||
+      (remoteYear && Number(remoteYear) < CURRENT_YEAR - 1);
+    const ongoing = /(?:^|\s)(?:đang|vẫn|ngay bây giờ|hiện giờ|hiện tại|today|currently|still)(?:\s|$)/u.test(part);
+    // Preserve explicitly ongoing symptoms and recent resolved events. Only
+    // clearly remote history is excluded from the immediate keyword check.
+    const comparison = /(?:như (?:lần|hồi)|like (?:the last time|when))/u.test(part);
+    return !remote || ongoing || comparison;
+  }).join(' ; ');
+}
+
 // ---- main detector --------------------------------------------------------
 
 /**
@@ -558,7 +584,7 @@ function detectEmergency(symptoms, profile = {}) {
   profile = profile || {};
   if (!symptoms || symptoms.length === 0) return SAFE;
 
-  const text = symptoms.join(' ').toLowerCase();
+  const text = currentEmergencyReport(symptoms);
   const age = profile.birth_year ? CURRENT_YEAR - profile.birth_year : null;
   const conditions = (profile.medical_conditions || []).join(' ').toLowerCase();
 
@@ -586,8 +612,13 @@ function detectEmergency(symptoms, profile = {}) {
     conditions.includes('đường huyết') ||
     conditions.includes('duong huyet');
 
-  // 1. STROKE — any single keyword is enough
-  if (matchesAny(text, STROKE_KW)) {
+  // Difficulty describing a sensation is different from difficulty speaking.
+  const neurologicalReport = text.replace(
+    /khó nói\s+(?:rõ\s+)?(?:cảm giác|triệu chứng|mình đang thấy gì|tôi đang thấy gì|đau ở đâu)/giu,
+    'khó mô tả'
+  );
+  // 1. STROKE — any single reported warning is enough
+  if (matchesAny(neurologicalReport, STROKE_KW)) {
     const _highRisk = (age !== null && age > 50) || hasHTN || hasHeart;
     return result(
       true,
@@ -612,6 +643,9 @@ function detectEmergency(symptoms, profile = {}) {
   // 4. PE (pulmonary embolism) — sudden dyspnea + companion
   if (matchesAny(text, SUDDEN_DYSPNEA_KW) && matchesAny(text, PE_COMPANION_KW)) {
     return result(true, 'PE', 'critical', true, true, 0);
+  }
+  if (matchesAny(text, SEVERE_BREATHING_KW)) {
+    return result(true, 'SEVERE_BREATHING', 'critical', true, true, 0);
   }
 
   // 5. CAUDA EQUINA — back pain + neurological deficit

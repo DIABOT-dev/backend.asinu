@@ -7,12 +7,28 @@ jest.mock('../../src/core/checkin/triage-ai-layer', () => ({
   generateConclusion: jest.fn().mockResolvedValue({ summary: 'Recorded', recommendation: 'Monitor' }),
 }));
 const { callTextAi } = require('../../src/services/ai/ai.service');
-const { generateConclusion } = require('../../src/core/checkin/triage-ai-layer');
+const { withCheckinAiWait } = require('../../src/services/ai/checkin-wait-policy.service');
+const { classifySymptomSeverity, generateConclusion } = require('../../src/core/checkin/triage-ai-layer');
 const { getNextTriageQuestion } = require('../../src/services/checkin/checkin.triage.v2');
 const { getCompactNextStep } = require('../../src/services/checkin/compact-interview.service');
 const { validateExtraction } = require('../../src/services/checkin/compact-coverage.service');
 const { reportedMeasurements } = require('../../src/core/checkin/triage-reported-measurements');
+const { BODY_LOCATIONS } = require('../../src/services/checkin/body-location');
+const { fallbackRegions } = require('../../src/services/checkin/regional-symptom-questions');
 const { providerResponse, options } = require('../fixtures/compact-interview');
+
+const headReplies = [
+  { id: 'headache', label: 'Đau đầu', region: 'head' },
+  { id: 'dizziness', label: 'Chóng mặt', region: 'head' },
+  { id: 'blurred_vision', label: 'Mờ mắt', region: 'head' },
+  { id: 'tinnitus', label: 'Ù tai', region: 'head' },
+];
+const mentalReplies = [
+  { id: 'sleep', label: 'Khó ngủ', region: 'mental' },
+  { id: 'sadness', label: 'Buồn bã', region: 'mental' },
+  { id: 'stress', label: 'Căng thẳng', region: 'mental' },
+  { id: 'focusing', label: 'Khó tập trung', region: 'mental' },
+];
 
 let extractExtra;
 let details;
@@ -109,6 +125,291 @@ test('mental wellbeing offers useful fallback replies and accepts an exact choic
   expect(callTextAi.mock.calls.some(([request]) => request.system.startsWith('Extract explicitly'))).toBe(false);
 });
 
+test('choosing the chest area alone opens symptom intake before considering emergency severity', async () => {
+  callTextAi.mockRejectedValueOnce(new Error('Question generation unavailable'));
+  const f = flow({ bodyLocations: ['chest'], healthContext: {}, useSystemQuestions: true });
+  const first = await f.advance();
+  expect(first.step).toBe('compact_symptoms');
+  expect(first.options.length).toBeGreaterThan(2);
+  expect(first.isDone).not.toBe(true);
+  expect(classifySymptomSeverity).not.toHaveBeenCalled();
+  expect(generateConclusion).not.toHaveBeenCalled();
+});
+
+test.each([true, false])('replaces an irrelevant pending warning and only shares a reviewed set (%s)', async approved => {
+  const intake = {
+    step: 'compact_symptoms', field: 'symptoms', question: 'Hiện giờ bạn có biểu hiện gì?',
+    symptomGroups: [{ key: 'limbs', label: 'Tay chân' }, { key: 'skin', label: 'Da' }],
+    choices: [
+      { id: 'limbs_pain', label: 'Đau nhức', region: 'limbs' },
+      { id: 'limbs_swelling', label: 'Sưng hoặc phù', region: 'limbs' },
+      { id: 'skin_redness', label: 'Đỏ hơn bình thường', region: 'skin' },
+      { id: 'skin_burning', label: 'Nóng rát', region: 'skin' },
+    ],
+  };
+  const formerWarnings = ['Khó thở dữ dội', 'Đau ngực kèm vã mồ hôi', 'Ngất hoặc lơ mơ'];
+  const messages = [{ step: intake.step, question: intake.question, answer: intake.choices.map(c => c.label).join(', ') }];
+  const state = {
+    version: 1, sources: [], questions: [],
+    compact: { version: 2, layout: 'eight_groups', lang: 'vi', questions: [intake, {
+      step: 'compact_red_flags', field: 'red_flags', question: 'Bạn có dấu hiệu nào ngay lúc này không?',
+      choices: formerWarnings.map((label, index) => ({ id: `warning_${index}`, label })),
+      warningKeys: formerWarnings,
+    }] },
+  };
+  const compiled = {
+    limb_swelling: 'Ở chỗ tay hoặc chân bị sưng, bạn có gặp dấu hiệu nào dưới đây không?',
+    skin_red_or_burning: 'Vùng da đỏ hoặc nóng rát của bạn có dấu hiệu nào dưới đây không?',
+  };
+  const generate = jest.fn(() => ({ content: JSON.stringify(compiled) }));
+  const review = jest.fn(() => ({ content: JSON.stringify({ approved_screen_ids: approved ? Object.keys(compiled) : [] }) }));
+  const baseAi = callTextAi.getMockImplementation();
+  callTextAi.mockImplementation(request => {
+    if (request.system.startsWith('Generate a reusable Asinu')) return generate(request);
+    if (request.system.startsWith('Review this reusable Asinu')) return review(request);
+    return baseAi(request);
+  });
+  const library = new Map();
+  const pool = { query: jest.fn(async (sql, [value]) => {
+    if (sql.startsWith('INSERT INTO checkin_screening_sets')) {
+      for (const [key, questions] of Object.entries(JSON.parse(value))) library.set(key, questions);
+      return { rows: [] };
+    }
+    return { rows: value.filter(key => library.has(key)).map(key =>
+      ({ template_key: key, questions: library.get(key) })) };
+  }) };
+  const run = (adaptiveState, previousAnswers, bodyLocations = ['limbs', 'skin']) => getNextTriageQuestion({
+    assessmentVersion: 3, interviewLayout: 'eight_groups', adaptiveEnabled: true, useSystemQuestions: true,
+    phase: 'initial', status: 'tired', lang: 'vi', profile: {}, healthContext: {},
+    bodyLocations, bodyLocationOther: 'Da cẳng chân bên phải', pool,
+    adaptiveState, previousAnswers,
+  });
+
+  const first = await run(state, messages);
+  expect(first.question).toMatch(/tay hoặc chân bị sưng/iu);
+  expect(first.options).toContain('Một bên tay hoặc chân vừa sưng vừa đau');
+  expect(first.options.some(label => formerWarnings.includes(label))).toBe(false);
+  expect(first.questionSource).toBe(approved ? 'ai' : 'system');
+  expect(first._adaptiveState.compact.questions[0]).toEqual(intake);
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(generate.mock.calls[0][0].prompt).not.toContain('Da cẳng chân bên phải');
+  expect(library.size).toBe(approved ? 2 : 0);
+
+  const next = await run(JSON.parse(JSON.stringify(first._adaptiveState)),
+    [...messages, { step: first.step, question: first.question, answer: 'Không có' }]);
+  expect(next.question).toMatch(/vùng da đỏ hoặc nóng rát/iu);
+  expect(next.options).toContain('Cùng một vùng da sưng, đau và nóng khi chạm vào');
+  expect(generate).toHaveBeenCalledTimes(1);
+  expect(review).toHaveBeenCalledTimes(1);
+
+  const secondVisit = await run(state, messages);
+  expect(secondVisit.question).toBe(first.question);
+  expect(generate).toHaveBeenCalledTimes(approved ? 1 : 2);
+
+  if (approved) {
+    const confirmed = await run(first._adaptiveState, [...messages, {
+      step: first.step, question: first.question, answer: 'Tay hoặc chân sưng đau kèm khó thở cùng lúc',
+    }]);
+    expect(confirmed.isDone).toBe(true);
+    expect(confirmed.severity).toBe('emergency');
+
+    const skinIntake = { ...intake, choices: intake.choices.filter(c => c.region === 'skin') };
+    delete skinIntake.symptomGroups;
+    const skinState = { ...state, compact: { ...state.compact, questions: [skinIntake] } };
+    const skinMessage = { ...messages[0], answer: skinIntake.choices.map(c => c.label).join(', ') };
+    const skinOnly = await run(skinState, [skinMessage], ['skin']);
+    expect(skinOnly.question).toBe(next.question);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(review).toHaveBeenCalledTimes(1);
+  }
+});
+
+test.each([
+  ['vi', 'Đau hoặc tức ngực', 'Không có'],
+  ['vi', 'Khó thở', 'Không có'],
+  ['en', 'Shortness of breath', 'None'],
+])('the %s intake answer %s reaches a safety question before AI classification', async (lang, symptom, none) => {
+  const f = flow({ lang, bodyLocations: ['chest'], healthContext: {}, useSystemQuestions: true });
+  callTextAi.mockResolvedValueOnce({ content: JSON.stringify({
+    field: 'symptoms', question: lang === 'en' ? 'What are you experiencing?' : 'Ở vùng ngực, chú đang khó chịu thế nào?',
+    options: [
+      { id: 'reported_symptom', label: symptom },
+      { id: 'palpitations', label: lang === 'en' ? 'Palpitations' : 'Hồi hộp' },
+      { id: 'wheeze', label: lang === 'en' ? 'Wheezing' : 'Thở khò khè' },
+      { id: 'cough', label: lang === 'en' ? 'Cough' : 'Ho' },
+    ],
+  }) }).mockResolvedValueOnce({ content: JSON.stringify({ valid: true, followups: [] }) });
+  classifySymptomSeverity.mockResolvedValue({ severity: 'emergency' });
+  try {
+    const first = await f.advance();
+    expect(first.options).toContain(symptom);
+    const warnings = await f.advance(symptom);
+    expect(warnings.step).toBe('compact_red_flags');
+    expect(warnings.questionSource).toBe('system');
+    expect(warnings.safetyNotice).toBeUndefined();
+    const priority = symptom === 'Đau hoặc tức ngực' ? 'cardiorespiratory_chest_pressure' : 'cardiorespiratory_hard_to_breathe';
+    expect(f.label(priority)).toBeTruthy();
+    expect(classifySymptomSeverity).not.toHaveBeenCalled();
+    expect(generateConclusion).not.toHaveBeenCalled();
+  } finally {
+    classifySymptomSeverity.mockResolvedValue({ severity: 'mild' });
+  }
+  await expect(f.advance(none)).resolves.toMatchObject({ isDone: false });
+  expect(classifySymptomSeverity).toHaveBeenCalledWith(
+    expect.stringMatching(lang === 'vi' ? /trả lời không có/u : /reported none/u),
+    expect.any(Object), { bounded: true }
+  );
+});
+
+test('a positive priority warning stops the interview without waiting for model output', async () => {
+  callTextAi.mockRejectedValueOnce(new Error('Question generation unavailable'));
+  const f = flow({ bodyLocations: ['chest'], healthContext: {}, useSystemQuestions: true });
+  await f.advance();
+  const warnings = await f.advance('Khó thở');
+  const difficulty = f.label('cardiorespiratory_hard_to_breathe');
+  expect(warnings.options).toContain(difficulty);
+  await expect(f.advance(difficulty)).resolves.toMatchObject({
+    isDone: true, severity: 'emergency', needsFamilyAlert: true, recommendation: expect.stringContaining('115'),
+  });
+  expect(classifySymptomSeverity).not.toHaveBeenCalled();
+  expect(generateConclusion).not.toHaveBeenCalled();
+});
+
+test.each([
+  [{}, false],
+  [{ evidenceQuote: 'Tôi không nuốt nổi nước bọt', evidenceTiming: 'historical' }, false],
+  [{ evidenceQuote: 'Tôi không nuốt nổi nước bọt', evidenceTiming: 'current' }, true],
+])('an AI emergency label requires a grounded current or recent report (%j)', async (evidence, supported) => {
+  const f = flow({ bodyLocations: ['whole_body'], healthContext: {}, useSystemQuestions: true });
+  const answer = 'Tôi không nuốt nổi nước bọt';
+  expect(await f.advance()).toMatchObject({ step: 'compact_symptoms' });
+  classifySymptomSeverity.mockResolvedValueOnce({ severity: 'emergency', ...evidence });
+  const next = await f.advance(answer);
+  expect(next.isDone).toBe(supported);
+  if (supported) expect(next.severity).toBe('emergency');
+  else expect(next.step).toMatch(/^compact_red_flags/u);
+});
+
+test('an uncertain reply receives one focused clarification before the interview moves on', async () => {
+  callTextAi.mockRejectedValueOnce(new Error('Question generation unavailable'));
+  const f = flow({ bodyLocations: ['chest'], healthContext: {}, useSystemQuestions: true });
+  await f.advance();
+  const first = await f.advance('Khó thở');
+  const clarify = await f.advance('Không rõ');
+  expect(clarify.isDone).toBe(false);
+  expect(clarify.step).toMatch(/^compact_red_flags_q/u);
+  expect(clarify.question).not.toBe(first.question);
+  expect(clarify.options).toEqual(first.options);
+
+  const next = await f.advance('Không rõ');
+  expect(next.isDone).toBe(false);
+  expect(next.options).not.toEqual(clarify.options);
+  expect(f.state.compact.coverage.warningAnswers).toContainEqual(expect.objectContaining({
+    status: 'unknown', clarified: true,
+  }));
+});
+
+test('separate chest, headache and breathing choices are screened before co-occurrence is confirmed', async () => {
+  const options = ['Đau hoặc tức ngực', 'Đau đầu', 'Khó thở'];
+  const firstQuestion = {
+    step: 'compact_symptoms', field: 'symptoms', question: 'Bạn đang khó chịu như thế nào?',
+    choices: options.map((label, i) => ({ id: `symptom_${i}`, label, region: i === 1 ? 'head' : 'chest' })),
+    origin: 'system', preparedIntake: true, layout: 'eight_groups',
+  };
+  const input = {
+    assessmentVersion: 3, interviewLayout: 'eight_groups', useSystemQuestions: true,
+    phase: 'initial', status: 'tired', profile: {}, healthContext: {}, lang: 'vi',
+    bodyLocations: ['head', 'chest'],
+    adaptiveState: { version: 1, sources: [], questions: [], compact: {
+      version: 2, layout: 'eight_groups', questions: [firstQuestion],
+    } },
+    previousAnswers: [{ step: firstQuestion.step, question: firstQuestion.question, answer: options.join(', ') }],
+  };
+  let next = await getNextTriageQuestion(input);
+  expect(next).toMatchObject({ isDone: false, step: 'compact_red_flags', questionSource: 'system' });
+  expect(classifySymptomSeverity).not.toHaveBeenCalled();
+  const coexist = next._adaptiveState.compact.questions.at(-1).choices
+    .find((choice) => choice.id === 'cardiorespiratory_pain_with_breathing');
+  expect(coexist.label).toContain('cùng lúc');
+  const danger = await getNextTriageQuestion({
+    ...input, adaptiveState: next._adaptiveState,
+    previousAnswers: [...input.previousAnswers, { step: next.step, question: next.question, answer: coexist.label }],
+  });
+  expect(danger).toMatchObject({ isDone: true, severity: 'emergency' });
+
+  const seenWarnings = [];
+  const history = [...input.previousAnswers];
+  const groups = [];
+  for (let batch = 0; batch < 10 && next.step.startsWith('compact_red_flags'); batch++) {
+    const offered = next._adaptiveState.compact.questions.at(-1);
+    expect(offered.choices.length).toBeLessThanOrEqual(6);
+    expect(new Set(offered.choices.map(choice => choice.warningGroup)).size).toBe(1);
+    groups.push(offered.warningGroup);
+    seenWarnings.push(...offered.choices.map((choice) => choice.label));
+    history.push({ step: next.step, question: next.question, answer: 'Không có' });
+    next = await getNextTriageQuestion({ ...input, adaptiveState: next._adaptiveState, previousAnswers: history });
+  }
+  expect(next).toMatchObject({ isDone: false, step: 'compact_impact' });
+  expect(groups.slice(0, 2)).toEqual(['breathing', 'chest']);
+  expect(seenWarnings.filter((label) => /đau .*khó thở/iu.test(label))).toEqual([coexist.label]);
+  expect(new Set(seenWarnings).size).toBe(seenWarnings.length);
+  history.push({ step: next.step, question: next.question, answer: next.options[0] });
+  await expect(getNextTriageQuestion({ ...input, adaptiveState: next._adaptiveState, previousAnswers: history }))
+    .resolves.toMatchObject({ isDone: false, step: 'compact_timeline' });
+
+  const explicit = await getNextTriageQuestion({
+    ...input,
+    previousAnswers: [{ ...input.previousAnswers[0], answer: 'Tôi đang tức ngực kèm khó thở' }],
+  });
+  expect(explicit).toMatchObject({ severity: 'emergency', isDone: true });
+});
+
+test('a short typed chest complaint opens the safety screen when AI is unavailable', async () => {
+  callTextAi.mockRejectedValue(new Error('Provider offline'));
+  const f = flow({ bodyLocations: ['chest'], healthContext: {}, useSystemQuestions: true });
+  const symptom = 'Đau và tức ngực';
+  expect((await f.advance()).options).not.toContain(symptom);
+  const calls = callTextAi.mock.calls.length;
+  await expect(f.advance(symptom)).resolves.toMatchObject({
+    isDone: false, step: 'compact_red_flags', questionSource: 'system',
+  });
+  expect(callTextAi).toHaveBeenCalledTimes(calls);
+  expect(classifySymptomSeverity).not.toHaveBeenCalled();
+});
+
+test.each([['mental and head', ['mental', 'head']], ['all areas', BODY_LOCATIONS]])(
+  'an empty library waits for the reviewed %s intake with four choices for every area', async (_name, areas) => {
+    const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
+    const f = flow({ bodyLocations: areas, healthContext: {}, useSystemQuestions: true, pool });
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const menu = fallbackRegions(areas, 'vi', { honorific: 'chú', Honorific: 'Chú', selfRef: 'cháu' });
+    callTextAi.mockImplementation(async params => {
+      if (params.system.startsWith('Review')) return { content: '{"valid":true,"followups":[]}' };
+      await pending;
+      return { content: JSON.stringify({
+        field: 'symptoms', question: 'Hôm nay chú thấy khó chịu như thế nào?', options: menu.choices,
+        region_questions: Object.fromEntries(menu.symptomGroups.map(({ key, label }) => [key, label])),
+      }) };
+    });
+    let finished = false;
+    const firstPromise = f.advance().then(result => { finished = true; return result; });
+    await new Promise(resolve => setImmediate(resolve));
+    try {
+      expect(finished).toBe(false);
+      expect(callTextAi).toHaveBeenCalledTimes(1);
+    } finally {
+      release();
+    }
+    const first = await firstPromise;
+    expect(first.questionSource).toBe('ai');
+    expect(first.optionsGrouped.map(({ key, items }) => [key, items.length]))
+      .toEqual([...areas.map(area => [area, 4]), ['other', 2]]);
+    expect(callTextAi).toHaveBeenCalledTimes(2);
+  }
+);
+
 test('an older empty mental fallback restores its choices without changing the already-offered question', async () => {
   const f = flow({ bodyLocations: ['mental'], healthContext: {} });
   callTextAi.mockRejectedValue(new Error('Synthetic reviewer unavailable'));
@@ -132,16 +433,15 @@ test('a polling client loads all selected area questions with one generation and
     expect(context.symptom_regions).toEqual(['mental', 'head']);
     return { content: JSON.stringify({ field: 'symptoms', question: 'Hôm nay chú thấy khó chịu như thế nào?',
       region_questions: { mental: 'Giấc ngủ của chú dạo này thế nào?', head: 'Chú thấy khó chịu thế nào ở đầu?' },
-      options: [{ id: 'poor_sleep', label: 'Nằm lâu mới ngủ được', region: 'mental' },
-        { id: 'headache', label: 'Đau đầu', region: 'head' }],
+      options: [{ ...mentalReplies[0], label: 'Nằm lâu mới ngủ được' }, ...mentalReplies.slice(1), ...headReplies],
     }) };
   });
   const f = flow({ bodyLocations: ['mental', 'head'], healthContext: {}, useSystemQuestions: true });
   const first = await f.advance();
   expect(first.questionSource).toBe('ai');
   expect(first.optionsGrouped).toEqual([
-    { key: 'mental', label: 'Giấc ngủ của chú dạo này thế nào?', icon: '', items: ['Nằm lâu mới ngủ được'] },
-    { key: 'head', label: 'Chú thấy khó chịu thế nào ở đầu?', icon: '', items: ['Đau đầu'] },
+    { key: 'mental', label: 'Giấc ngủ của chú dạo này thế nào?', icon: '', regionLabel: 'Tinh thần', items: ['Nằm lâu mới ngủ được', 'Buồn bã', 'Căng thẳng', 'Khó tập trung'] },
+    { key: 'head', label: 'Chú thấy khó chịu thế nào ở đầu?', icon: '', regionLabel: 'Đầu', items: headReplies.map(c => c.label) },
     { key: 'other', label: '', icon: '', items: ['Không rõ', 'Khác, nhập hoặc nói câu trả lời'] },
   ]);
   expect(first.requiredOptionGroups).toEqual([]);
@@ -167,16 +467,76 @@ test('a failed regional batch returns the same groups with backend suggestions',
   expect(callTextAi).toHaveBeenCalledTimes(1);
 });
 
+test('uncertainty about the head keeps the exact chest choices and their safety screen', async () => {
+  callTextAi.mockRejectedValueOnce(new Error('Synthetic provider outage'));
+  const f = flow({ bodyLocations: ['head', 'chest'], healthContext: {}, useSystemQuestions: true });
+  const first = await f.advance();
+  expect(first.optionsGrouped.find(group => group.key === 'head').regionLabel).toBe('Đầu');
+  expect(first.optionsGrouped.find(group => group.key === 'chest').items)
+    .toEqual(expect.arrayContaining(['Đau ngực', 'Khó thở']));
+
+  const safety = await f.advance('Đau ngực, Khó thở\nĐầu: Không rõ');
+  expect(safety).toMatchObject({ step: 'compact_red_flags', isDone: false, questionSource: 'system' });
+  expect(f.state.compact.coverage.concerns.map(({ label, region }) => [label, region]))
+    .toEqual([['Khó thở', 'chest'], ['Đau ngực', 'chest']]);
+  expect(callTextAi).toHaveBeenCalledTimes(1);
+  expect(classifySymptomSeverity).not.toHaveBeenCalled();
+});
+
+test('a sparse pack cannot skip generation and escape choices cannot make up the minimum', async () => {
+  const regionQuestions = { head: 'Ở đầu chú thấy thế nào?', chest: 'Ở ngực chú thấy thế nào?' };
+  const chest = [
+    { id: 'chest_pain', label: 'Đau hoặc tức ngực', region: 'chest' },
+    { id: 'shortness_of_breath', label: 'Khó thở', region: 'chest' },
+    { id: 'cough', label: 'Ho', region: 'chest' },
+    { id: 'palpitations', label: 'Hồi hộp', region: 'chest' },
+  ];
+  const row = {
+    area_keys: ['head', 'chest'],
+    pack: {
+      first: { field: 'symptoms', question: 'Hôm nay chú đang thấy thế nào?', origin: 'ai',
+        choices: [...headReplies.slice(0, 2), ...chest.slice(0, 2)],
+        symptomGroups: Object.entries(regionQuestions).map(([key, label]) => ({ key, label })) },
+      preparedFollowups: [],
+    },
+  };
+  const pool = { query: jest.fn(async sql => ({ rows: sql.startsWith('SELECT') ? [row] : [] })) };
+  const payload = options => ({ content: JSON.stringify({
+    field: 'symptoms', question: 'Hôm nay chú thấy khó chịu gì?', region_questions: regionQuestions, options,
+  }) });
+  callTextAi.mockResolvedValueOnce(payload([...headReplies, ...chest.slice(0, 2),
+    { id: 'unknown', label: 'Không rõ', region: 'chest' }, { id: 'other', label: 'Khác', region: 'chest' }]))
+    .mockResolvedValueOnce(payload([...headReplies, ...chest]))
+    .mockResolvedValueOnce({ content: '{"valid":true,"followups":[]}' });
+
+  const f = flow({ pool, bodyLocations: ['head', 'chest'], healthContext: {}, useSystemQuestions: true });
+  const first = await f.advance();
+
+  expect(first.questionSource).toBe('ai');
+  expect(first.optionsGrouped.map(({ key, items }) => [key, items])).toEqual([
+    ['head', headReplies.map(c => c.label)],
+    ['chest', chest.map(c => c.label)],
+    ['other', ['Không rõ', 'Khác, nhập hoặc nói câu trả lời']],
+  ]);
+  expect(pool.query.mock.calls[0][0]).toContain('area_keys = $5');
+  expect(pool.query.mock.calls[1][0]).toMatch(/cardinality\(area_keys\) = 1/u);
+  expect(pool.query.mock.calls[2][0]).toMatch(/^INSERT/u);
+  expect(row.pack.first.choices).toHaveLength(4);
+  expect(callTextAi).toHaveBeenCalledTimes(3);
+  expect(JSON.parse(callTextAi.mock.calls[1][0].prompt).CORRECTION).toContain('4 distinct');
+
+  await f.advance('Mờ mắt, Hồi hộp');
+  expect(f.state.compact.coverage.concerns.map(({ label, region }) => [label, region]))
+    .toEqual([['Mờ mắt', 'head'], ['Hồi hộp', 'chest']]);
+});
+
 test('the batch prepares more than four symptom branches within one shared five-minute budget', async () => {
-  const firstOptions = [
-    ['headache', 'Đau đầu', 'head'], ['dizziness', 'Chóng mặt', 'head'], ['ringing', 'Ù tai', 'head'],
-    ['sleep', 'Khó ngủ', 'mental'], ['sadness', 'Buồn bã', 'mental'], ['stress', 'Căng thẳng', 'mental'],
-  ].map(([id, label, region]) => ({ id, label, region }));
+  const firstOptions = [...headReplies, ...mentalReplies];
   const choices = (items) => items.map(([id, label]) => ({ id, label }));
   const details = [
-    ['Đau âm ỉ', 'Đau nhói'], ['Mọi vật quay tròn', 'Đi đứng không vững'], ['Nghe tiếng vo vo', 'Nghe tiếng rít cao'],
+    ['Đau âm ỉ', 'Đau nhói'], ['Mọi vật quay tròn', 'Đi đứng không vững'], ['Mờ khi nhìn xa', 'Mờ khi nhìn gần'], ['Nghe tiếng vo vo', 'Nghe tiếng rít cao'],
     ['Nằm lâu mới ngủ được', 'Hay thức giấc giữa đêm'], ['Dễ muốn khóc', 'Cảm thấy trống rỗng'],
-    ['Đầu óc khó thư giãn', 'Cảm thấy bồn chồn'],
+    ['Đầu óc khó thư giãn', 'Cảm thấy bồn chồn'], ['Dễ bị phân tâm', 'Khó theo dõi cuộc trò chuyện'],
   ];
   const followups = [
     { field: 'impact', question: 'Sinh hoạt trong ngày của chú thay đổi thế nào?', options: choices(options.impact) },
@@ -201,7 +561,7 @@ test('the batch prepares more than four symptom branches within one shared five-
     const f = flow({ bodyLocations: ['head', 'mental'], healthContext: {}, useSystemQuestions: true });
     await f.advance();
     expect(timeout).toHaveBeenCalledWith(300_000);
-    expect(f.state.compact.preparedFollowups).toHaveLength(9);
+    expect(f.state.compact.preparedFollowups).toHaveLength(11);
     expect(f.offered().preparedDetailIds).toEqual(firstOptions.map(choice => choice.id));
     const [generation, review] = callTextAi.mock.calls.map(([request]) => request);
     expect(generation.timeoutMs).toBe(300_000);
@@ -223,10 +583,10 @@ test('the live interview entry point learns a reusable set without putting priva
   }) };
   callTextAi.mockResolvedValueOnce({ content: JSON.stringify({
     field: 'symptoms', question: 'Ở vùng đầu, chú đang khó chịu thế nào?',
-    options: [{ id: 'headache', label: 'Đau đầu' }, { id: 'dizziness', label: 'Chóng mặt' }],
+    options: headReplies,
   }) }).mockResolvedValueOnce({ content: JSON.stringify({ valid: true, followups: [] }) });
   const f = flow({
-    pool, bodyLocations: ['head'], bodyLocationOther: 'private-spot-marker', healthContext: {
+    pool, bodyLocations: ['head'], healthContext: {
       patientContext: { markdown: 'private-memory-marker' },
       medical_conditions: ['private-condition-marker'],
     }, useSystemQuestions: true,
@@ -238,8 +598,11 @@ test('the live interview entry point learns a reusable set without putting priva
   expect(prompt.addressing).toEqual({ honorific: 'chú', selfRef: 'cháu' });
   expect(prompt).not.toHaveProperty('age');
   expect(JSON.stringify(callTextAi.mock.calls.map(([request]) => request.prompt))).not.toContain('private-');
-  const other = flow({ pool, bodyLocations: ['head'], bodyLocationOther: 'a different note', useSystemQuestions: true });
-  expect(await other.advance()).toMatchObject({ question: first.question, options: first.options });
+  const other = flow({ pool, bodyLocations: ['head'], useSystemQuestions: true });
+  expect(await other.advance()).toMatchObject({
+    questionSource: 'ai', question: row.pack.first.question, options: expect.arrayContaining(['Đau đầu', 'Chóng mặt']),
+  });
+  expect((await getNextTriageQuestion({ ...f.input, adaptiveState: f.state, previousAnswers: [] })).question).toBe(first.question);
   expect(callTextAi).toHaveBeenCalledTimes(2);
 });
 
@@ -272,6 +635,7 @@ test.each([
       { id: 'low_mood', label: 'Buồn, chán hoặc mất hứng thú' },
       { id: 'stress', label: 'Căng thẳng hoặc lo lắng' },
       { id: 'vomiting', label: 'Có nôn' },
+      { id: 'sleep', label: 'Khó ngủ' },
     ],
   }) });
   const f = flow({ bodyLocations: ['mental'], healthContext: {}, useSystemQuestions: true });
@@ -299,7 +663,7 @@ test('one reviewed batch supplies the later questions across serialized requests
   ];
   callTextAi.mockResolvedValueOnce(content({
     field: 'symptoms', question: 'Ở vùng đầu, chú thấy khó chịu thế nào?',
-    options: choices([['headache', 'Đau đầu'], ['dizziness', 'Chóng mặt']]), followups,
+    options: headReplies, followups,
   })).mockResolvedValueOnce(content({
     valid: true,
     followups: [
@@ -327,10 +691,7 @@ test.each([false, true])('prepared answers depend on the symptoms actually selec
   callTextAi.mockResolvedValueOnce(asReply({
     field: 'symptoms', question: 'Chú đang thấy khó chịu thế nào?',
     region_questions: { head: 'Ở vùng đầu, chú thấy có biểu hiện nào?', mental: 'Giấc ngủ và tinh thần của chú thế nào?' },
-    options: [
-      { id: 'headache', label: 'Đau đầu', region: 'head' },
-      { id: 'sleep', label: 'Khó ngủ', region: 'mental' },
-    ],
+    options: [...headReplies, ...mentalReplies],
     followups: [
       { field: 'impact', question: 'Việc sinh hoạt của chú có thay đổi gì?',
         options: [
@@ -382,7 +743,13 @@ test.each([false, true])('prepared answers depend on the symptoms actually selec
 
 test('eight primary groups complete a clear chronic-condition check-in without losing source screening', async () => {
   const f = flow();
-  const assessment = await f.finish();
+  const stages = [];
+  generateConclusion.mockImplementationOnce(async () => {
+    expect(stages.at(-1)).toBe('generating_conclusion');
+    return { summary: 'Recorded', recommendation: 'Monitor' };
+  });
+  const assessment = await withCheckinAiWait(() => f.finish(), async () => {}, stage => stages.push(stage));
+  expect(stages.filter(stage => stage === 'generating_conclusion')).toHaveLength(1);
   expect(f.previousAnswers.map(a => a.step)).toEqual(['compact_symptoms', 'compact_red_flags', 'compact_impact', 'compact_timeline', 'compact_character', 'compact_clinical_context', 'compact_source', 'compact_associated']);
   expect(assessment).toMatchObject({ complete: true, causeIsUnconfirmed: true });
   expect(assessment.missing).toEqual([]);
@@ -487,7 +854,7 @@ test('multiple complaints share core groups while different timelines remain att
   const warning = f.seen.find(q => q.step === 'compact_red_flags');
   expect(warning.options.length).toBeGreaterThan(6);
   const warningQuestions = f.state.compact.questions.filter(q => q.field === 'red_flags');
-  expect(warningQuestions.every(q => q.choices.length <= 12)).toBe(true);
+  expect(warningQuestions.every(q => q.choices.length <= 6)).toBe(true);
   expect(new Set(warningQuestions.flatMap(q => q.warningKeys)).size).toBe(assessment.warnings.flatMap(w => w.keys).length);
   expect(f.seen.find(q => q.step === 'compact_timeline').freeTextOption).toContain('mỗi triệu chứng khác nhau');
 });
@@ -591,7 +958,8 @@ test('crossed missing timeline facts label the relevant symptom in each section 
   const concerns = f.state.compact.coverage.concerns;
   concerns[0].facts.onset = { value: 'từ sáng nay', status: 'reported', evidence: { answerIndex: 0, quote: 'Sưng khớp' } };
   concerns[1].facts.progression = { value: 'đỡ dần', status: 'reported', code: 'better', evidence: { answerIndex: 0, quote: 'Tê tay chân' } };
-  await f.advance('Không có'); await f.advance(f.label('normal'));
+  while (f.next.step.startsWith('compact_red_flags')) await f.advance('Không có');
+  await f.advance(f.label('normal'));
   expect(f.next.optionsGrouped[0].label).toContain('Tê tay chân');
   expect(f.next.optionsGrouped[1].label).toContain('Sưng khớp');
   await f.advance([f.label('under_week'), f.label('same')].join(', '));

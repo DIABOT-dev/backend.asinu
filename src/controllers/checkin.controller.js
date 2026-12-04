@@ -364,10 +364,20 @@ async function simulateTimePassHandler(pool, req, res) {
 
 // DEV ONLY — reset today's checkin session for testing
 async function resetTodayHandler(pool, req, res) {
+  const { checkin_id: checkinId, phase_id: phaseId } = req.body || {};
+  if ((checkinId != null && !/^[1-9]\d*$/.test(String(checkinId))) ||
+    (phaseId != null && (checkinId == null || typeof phaseId !== 'string' || !phaseId.trim() || phaseId.length > 160))) {
+    return res.status(400).json({ ok: false, code: 'INVALID_INPUT', error: t('error.invalid_payload', getLang(req)) });
+  }
   try {
-    await checkinService.resetTodayCheckin(pool, req.user.id);
-    return res.json({ ok: true, message: t('success.today_session_reset', getLang(req)) });
+    const result = await checkinService.resetTodayCheckin(pool, req.user.id, {
+      checkinId: checkinId == null ? checkinId : String(checkinId), phaseId,
+    });
+    return res.json({ ok: true, ...result, message: t('success.today_session_reset', getLang(req)) });
   } catch (err) {
+    if (err.code === 'TRIAGE_CHANGED') {
+      return res.status(409).json({ ok: false, code: err.code, error: t('checkin.cancel.changed', getLang(req)) });
+    }
     return res
       .status(500)
       .json({ ok: false, error: t('error.server', getLang(req)), code: 'INTERNAL_ERROR' });

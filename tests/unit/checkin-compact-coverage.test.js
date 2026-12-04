@@ -307,8 +307,9 @@ test('offline warning batches also use distinct continuation headings and retain
 test('a recorded clarification goal keeps the original warning batch number', async () => {
   const c = conversation();
   await c.complete();
-  // Isolate presentation of a stored unresolved batch from triage risk logic.
-  c.state.compact.coverage.warningAnswers[0].status = 'unresolved';
+  // Recompute coverage when resuming an older state that marked free text reported.
+  const firstWarning = c.previousAnswers.findIndex((a) => a.step === 'compact_red_flags');
+  c.previousAnswers[firstWarning].answer = 'Tôi chỉ thấy khó ngủ vì làm ca đêm.';
   const warnings = c.state.compact.questions.filter((q) => q.field === 'red_flags');
   const view = getCompactNextStep({
     ...c.input,
@@ -345,15 +346,41 @@ test('an already offered duplicate heading remains the canonical wire question w
   ).not.toThrow();
 });
 
-test('a selected warning ends immediately without waiting for remaining batches or source questions', async () => {
+test('a non-emergency warning keeps its risk while the consultation interview is completed', async () => {
   const c = conversation();
   await c.advance();
   await c.advance('Đau đầu, sưng gối phải');
   expect(c.next.step).toBe('compact_red_flags');
-  const result = await c.advance(c.state.compact.questions.at(-1).choices[0].label);
-  expect(result.isDone).toBe(true);
-  expect(result.needsDoctor).toBe(true);
-  expect(c.state.compact.questions.some((q) => q.field === 'source')).toBe(false);
+  const warning = c.state.compact.questions.at(-1).choices[0].label;
+  const next = await c.advance(warning);
+  expect(next).toMatchObject({ isDone: false });
+  expect(next._continuity).toBeUndefined();
+  expect(generateConclusion).not.toHaveBeenCalled();
+  const result = await c.complete();
+  expect(result).toMatchObject({ isDone: true, severity: 'high', needsDoctor: true });
+  expect(c.state.compact.questions.some((q) => q.field === 'source')).toBe(true);
+  expect(generateConclusion.mock.calls.at(-1)[0]).toMatchObject({
+    redFlagsFound: expect.arrayContaining([warning]),
+    compactAssessment: { complete: true },
+  });
+});
+
+test.each([
+  'Tôi chỉ thấy khó ngủ vì làm ca đêm.',
+  (warning) => `${warning}, tôi bấm nhầm, hiện giờ không có dấu hiệu đó.`,
+])('a free or corrected warning reply does not turn into a confirmed warning', async (answer) => {
+  const c = conversation();
+  await c.advance();
+  await c.advance('Đau đầu, sưng gối phải');
+  const offered = c.state.compact.questions.at(-1);
+  const value = typeof answer === 'function' ? answer(offered.choices.find(choice => /không thể tì chân/u.test(choice.label))?.label || offered.choices.at(-1).label) : answer;
+  const base = getCompactNextStep({
+    ...c.input, adaptiveState: c.state,
+    previousAnswers: [...c.previousAnswers, { step: offered.step, question: offered.question, answer: value }],
+  });
+  expect(base.state.redFlagsFound).toEqual([]);
+  expect(base.state.unresolvedWarningReports).toEqual([value]);
+  expect(base.action).toBe('ask');
 });
 
 test('resume reuses encrypted facts, targets, options and the offered question without another extraction or generation', async () => {

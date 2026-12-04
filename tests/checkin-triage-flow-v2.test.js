@@ -468,6 +468,17 @@ describe('check-in triage V2 flow', () => {
     });
   });
 
+  test('distinguishes clearly remote history and earlier denials from current emergency signs', () => {
+    expect(detectEmergency(['Tôi có tiền sử động kinh từ nhỏ, nhiều năm nay không bị co giật.']).isEmergency).toBe(false);
+    expect(detectEmergency(['Năm ngoái từng khó thở, đã hết.', 'Hôm nay đau ngực nhẹ.']).isEmergency).toBe(false);
+    expect(detectEmergency(['Tôi không chắc mình có khó thở. Hiện đang đau ngực nhẹ.']).isEmergency).toBe(false);
+    expect(detectEmergency(['Tôi khó nói rõ cảm giác ở bụng. Chỉ thấy tức nhẹ sau ăn.']).isEmergency).toBe(false);
+    expect(detectEmergency(['Trước đây tôi không đau ngực. Hôm nay đang đau ngực và khó thở cùng lúc.']))
+      .toMatchObject({ isEmergency: true, type: 'MI' });
+    expect(detectEmergency(['Tôi đang khó thở dữ dội.']))
+      .toMatchObject({ isEmergency: true, type: 'SEVERE_BREATHING' });
+  });
+
   test('does not treat negated legacy red-flag text as an affirmative sign', () => {
     const state = buildState([
       {
