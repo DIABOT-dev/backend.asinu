@@ -25,8 +25,9 @@ test.each(['vi', 'en'])(
     const original = structuredClone(result);
     const refreshed = adaptSavedConclusion(result);
     expect(refreshed.narrative).toBe(result.narrative);
+    expect(refreshed.aiNotice).toBe(result.aiNotice);
     expect(refreshed.speechText).toBe(
-      [...paragraphs, result.disclaimer, result.closeMessage, result.aiNotice].join(' ')
+      [...paragraphs, result.disclaimer, result.closeMessage].join(' ')
     );
     expect(refreshed.speechText.length).toBeGreaterThan(1600);
     expect(refreshed.speechText).toContain(paragraphs[99]);
@@ -45,7 +46,7 @@ test('structured audio reads explanations, every practical action and every warn
     aiNotice: 'AI notice.',
   };
   expect(conclusionSpeech(result)).toBe(
-    'Personal message. Complete explanation. First action. Final action. First warning. Final warning. Disclaimer. Follow up. AI notice.'
+    'Personal message. Complete explanation. First action. Final action. First warning. Final warning. Disclaimer. Follow up.'
   );
 });
 
@@ -60,11 +61,11 @@ test('markdown markers are removed while headings, decimals and final content re
   ).toBe('Kết quả Đường huyết 6.4 mmol/L. Việc đầu. Việc cuối. Xem hướng dẫn Hẹn gặp lại.');
 });
 
-test('a repeated fixed AI notice is not appended twice', () => {
+test('an AI notice copied into a saved narrative is not spoken', () => {
   const result = {
     conclusionFormat: 'narrative',
     narrative: 'Kết quả đầy đủ. Asinu là AI.',
     aiNotice: 'Asinu là AI.',
   };
-  expect(conclusionSpeech(result).match(/Asinu là AI\./g)).toHaveLength(1);
+  expect(conclusionSpeech(result)).toBe('Kết quả đầy đủ.');
 });

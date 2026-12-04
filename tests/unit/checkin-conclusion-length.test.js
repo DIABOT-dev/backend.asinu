@@ -61,7 +61,7 @@ test.each(['vi', 'en'])(
       lang === 'en' ? 'Please arrange an assessment' : 'Chú nên đi khám'
     );
     expect(result.speechText).toContain(result.disclaimer);
-    expect(result.speechText).toContain(result.aiNotice);
+    expect(result.speechText).not.toContain(result.aiNotice);
     expect(callTextAi).toHaveBeenCalledTimes(1);
     expect(callTextAi.mock.calls[0][0]).toMatchObject({
       provider: 'medgemma',

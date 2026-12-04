@@ -68,7 +68,6 @@ test('E7: a bare conditional warning becomes a complete spoken action without re
       ...result.seeDoctorWhen,
       result.disclaimer,
       result.closeMessage,
-      result.aiNotice,
     ].join(' ')
   );
   expect(input).toEqual(originalDecision);
@@ -175,7 +174,6 @@ test.each(['vi', 'en'])(
         ...result.seeDoctorWhen,
         result.disclaimer,
         result.closeMessage,
-        result.aiNotice,
       ].join(' ')
     );
     for (const instruction of result.todo) expect(result.speechText).toContain(instruction);

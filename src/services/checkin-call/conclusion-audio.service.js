@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const audio = require('./audio.service');
 const { encodeMp3, concatenateMp3 } = require('../voice/mp3.service');
 const { normalizeCheckinSpeech } = require('./speech-text');
+const { omitAiNoticeFromSpeech } = require('../../core/checkin/triage-conclusion-speech');
 
 const recordings = new Map();
 const pending = new Map();
@@ -69,7 +70,7 @@ function conclusionText(input, language = 'vi') {
   const sentences = [];
   for (const { segment } of new Intl.Segmenter(audio.normalizeLanguage(language), {
     granularity: 'sentence',
-  }).segment(normalizeCheckinSpeech(text, language))) {
+  }).segment(normalizeCheckinSpeech(omitAiNoticeFromSpeech(text), language))) {
     const sentence = segment.trim();
     const identity = sentence
       .replace(
@@ -172,7 +173,9 @@ async function getSpeechAudio(userId, input, requestedLanguage = 'vi', voice) {
     throw Object.assign(new Error('Recipient is required'), { statusCode: 401 });
   }
   const language = audio.normalizeLanguage(requestedLanguage);
-  const text = normalizeCheckinSpeech(input, language).normalize('NFC').replace(/\s+/g, ' ').trim();
+  const transcript = typeof input === 'string' ? input.normalize('NFC').replace(/\s+/g, ' ').trim() : '';
+  const spoken = transcript.length > MAX_CONCLUSION_TEXT_LENGTH ? transcript : omitAiNoticeFromSpeech(transcript);
+  const text = normalizeCheckinSpeech(spoken, language);
   const version = audio.audioVersion(language, voice);
   const key = createHash('sha256')
     .update(JSON.stringify([String(userId), language, version, text]))

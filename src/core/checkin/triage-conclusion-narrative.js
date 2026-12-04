@@ -271,16 +271,6 @@ function completeNarrative(text, facts, lang) {
     .join('\n\n');
 }
 
-function narrativeSpeech(text, closeMessage, notice, disclaimer = '') {
-  return conclusionSpeech({
-    conclusionFormat: 'narrative',
-    narrative: text,
-    disclaimer,
-    closeMessage,
-    aiNotice: notice,
-  });
-}
-
 async function generateNarrativeConclusion(state, profile, lang = 'vi', context = {}) {
   const facts = buildConclusionFacts(state, profile, context, lang);
   const fallback = fallbackBlocks(state, facts, lang);
@@ -414,19 +404,19 @@ async function generateNarrativeConclusion(state, profile, lang = 'vi', context 
         (error.message === 'invalid_narrative' ? 'invalid_narrative' : 'provider_unavailable'),
     });
   }
-  return {
+  const result = {
     ...legacy,
     conclusionFormat: 'narrative',
     narrative,
     summary: narrative,
     recommendation: [...fallback.nen_lam, ...fallback.di_kham_khi].join('\n'),
-    speechText: narrativeSpeech(narrative, legacy.closeMessage, legacy.aiNotice, legacy.disclaimer),
     conclusionPromptVersion: facts.chi_tiet_tung_vung?.length
       ? 'v5-narrative-2000-4000-details'
       : 'v5-narrative-2000-4000',
     conclusionRenderVersion: 3,
     conclusionSource: source,
   };
+  return { ...result, speechText: conclusionSpeech(result) };
 }
 
 module.exports = {
@@ -434,5 +424,4 @@ module.exports = {
   adaptSavedConclusion,
   sanitizeNarrative,
   completeNarrative,
-  narrativeSpeech,
 };

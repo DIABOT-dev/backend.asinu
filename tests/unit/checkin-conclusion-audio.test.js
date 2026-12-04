@@ -37,6 +37,19 @@ test('identical statements in summary/advice are read once without rewriting uni
   ).toBe('Kết luận: Bạn nên đi khám hôm nay. Nếu triệu chứng nặng lên, hãy đi cấp cứu ngay.');
 });
 
+test.each(['vi', 'en'])('check-in and doctor reply audio omit the fixed %s AI notice', async (language) => {
+  const catalog = require('../../src/i18n/locales/' + language + '.json');
+  const notice = catalog['checkin.conclusion.ai_notice'];
+  const advice = language === 'vi' ? 'Đây là nội dung kết luận.' : 'Here is the consultation result.';
+  const followUp = language === 'vi' ? 'Hãy xem lời hẹn tái khám.' : 'Please see the follow-up instructions.';
+  const legacyTitle = language === 'vi' ? 'Asinu là AI và có thể sai.' : 'Asinu is AI and can make mistakes.';
+  const text = [advice, notice, followUp, legacyTitle].join(' ');
+  const expected = [advice, followUp].join(' ');
+  await service.getConclusionAudio(7, text, language);
+  await service.getSpeechAudio(8, text, language);
+  expect(audio.synthesizeText.mock.calls.map(([part]) => part)).toEqual([expected, expected]);
+});
+
 test('decimals, distinct instructions and natural repeated words are preserved verbatim', () => {
   const text =
     'Đường huyết 6.4 mmol/L. Hít thở đều đều. Đi khám hôm nay. Nếu đau tăng, đi khám ngay.';

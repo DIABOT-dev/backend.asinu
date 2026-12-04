@@ -212,7 +212,7 @@ test.each(['vi', 'en'])(
         .replace(/\s+/g, ' ')
         .trim()
     );
-    expect(result.speechText.endsWith(result.aiNotice)).toBe(true);
+    expect(result.speechText).not.toContain(result.aiNotice);
     expect(result.summary).toBeTruthy();
     expect(result.recommendation).toBeTruthy();
     expect(result.disclaimer).toBe(t('checkin.conclusion.disclaimer', lang));
@@ -256,7 +256,7 @@ test('narrative provider failure still produces readable paragraphs, a notice an
   expect(result.narrative).toContain('\n\n');
   expect(result.narrative).toContain('- ');
   expect(result.narrative).not.toContain(result.closeMessage);
-  expect(result.speechText.endsWith(result.aiNotice)).toBe(true);
+  expect(result.speechText).not.toContain(result.aiNotice);
 });
 
 test('a conditional warning list keeps its assessment action without turning self-monitoring into an immediate referral', async () => {
@@ -399,14 +399,13 @@ test('returns four AI blocks, fixed disclaimer, one server follow-up and legacy 
       ...result.seeDoctorWhen,
       result.disclaimer,
       result.closeMessage,
-      result.aiNotice,
     ].join(' ')
   );
   expect(result.speechText).toContain(result.explanation);
   expect(result.aiNotice).toBe(
     require('../../src/i18n/locales/vi.json')['checkin.conclusion.ai_notice']
   );
-  expect(result.speechText.endsWith(result.aiNotice)).toBe(true);
+  expect(result.speechText).not.toContain(result.aiNotice);
   expect(logger.warn).not.toHaveBeenCalled();
   expect(callTextAi).toHaveBeenCalledWith(
     expect.objectContaining({
