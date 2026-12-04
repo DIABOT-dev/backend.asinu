@@ -47,6 +47,18 @@ async function configFor(db) {
   return (await db.query('SELECT * FROM gift_config WHERE id = 1')).rows[0] || null;
 }
 
+async function openDrawPeriod(db, config, lock = false) {
+  if (!config.lucky_draw_enabled || config.ticket_weight <= 0) return null;
+  const { rows } = await db.query(
+    `SELECT id, code, prize_name, starts_at FROM gift_draw_periods WHERE active AND locked_at IS NULL
+     AND starts_at <= NOW() AND closes_at > NOW()
+     AND date_trunc('month', starts_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = date_trunc('month', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')
+     AND date_trunc('month', draw_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = date_trunc('month', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')
+     ORDER BY starts_at DESC LIMIT 1${lock ? ' FOR SHARE' : ''}`
+  );
+  return rows[0] || null;
+}
+
 /** Idempotent under retries, concurrent family members, devices and workers. */
 async function assign(pool, userId, session) {
   if (!session?.id || Number(session.user_id) !== Number(userId)) return null;
@@ -76,17 +88,7 @@ async function assign(pool, userId, session) {
     // An exhausted/empty catalog must never silently repeat a recent fortune.
     if (!eligible.rows.length) return null;
     const loc = selectLoc(eligible.rows);
-    const period = config.lucky_draw_enabled
-      ? (
-          await db.query(
-            `SELECT * FROM gift_draw_periods WHERE active AND locked_at IS NULL
-       AND starts_at <= NOW() AND closes_at > NOW()
-       AND date_trunc('month', starts_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = date_trunc('month', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')
-       AND date_trunc('month', draw_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = date_trunc('month', NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')
-       ORDER BY starts_at DESC LIMIT 1 FOR SHARE`
-          )
-        ).rows[0]
-      : null;
+    const period = await openDrawPeriod(db, config, true);
     const randomValue = randomInt(SCALE);
     // Coupon capability is intentionally off for V2. Enabling it requires the
     // store-backed issuer; no fake discount or wallet credit can be awarded.
@@ -235,9 +237,22 @@ async function today(pool, userId, lang) {
     cursor = shift(cursor, -1);
   }
   const monday = shift(calendar, -((new Date(calendar + 'T00:00:00Z').getUTCDay() + 6) % 7));
+  const assignmentConfig = row?.config_snapshot;
+  const period =
+    row &&
+    !row.opened_at &&
+    assignmentConfig?.lucky_draw_enabled &&
+    assignmentConfig.ticket_weight > 0
+      ? await openDrawPeriod(pool, config)
+      : null;
+  const activeDraw =
+    period && row.created_at >= period.starts_at
+      ? { periodId: String(period.id), prize: period.prize_name }
+      : null;
   return {
     enabled: true,
     gift: await publicGift(pool, row, lang),
+    activeDraw,
     offerOnAppOpen: Boolean(row && !row.opened_at && session?.occurrence_source === 'checkin_call'),
     checkinStatus: session?.current_status || null,
     familyAlerted: session?.family_alerted === true,

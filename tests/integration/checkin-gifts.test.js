@@ -399,11 +399,20 @@ describeDb('server-owned check-in gifts on isolated PostgreSQL tables', () => {
       ]
     );
     await pool.query('UPDATE gift_config SET lucky_draw_enabled=TRUE WHERE id=1');
+    expect((await gifts.today(pool, a.user, 'vi')).activeDraw).toBeNull();
     const b = await fixture(),
       g = await gifts.assign(pool, b.user, b.session);
     expect(g.extra).toBe('ticket');
+    const active = await request(app).get('/gift/today').set(auth(b.user)).expect(200);
+    expect(active.body.activeDraw).toEqual({
+      periodId: expect.any(String),
+      prize: 'Fixture chair',
+    });
+    expect(active.body.gift.ticket).toBeNull();
     const opened = await gifts.open(pool, b.user, g.id, 1, 'vi');
     expect(opened.ticket.number).toMatch(/^A\d+$/);
+    expect(active.body.activeDraw.periodId).toBe(opened.ticket.periodId);
+    expect((await gifts.today(pool, b.user, 'vi')).activeDraw).toBeNull();
     const rules = await request(app)
       .get(`/gift/draw/${opened.ticket.periodId}/rules`)
       .set(auth(b.user))
