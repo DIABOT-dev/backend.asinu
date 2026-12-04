@@ -194,11 +194,20 @@ const doctorMessageQuerySchema = doctorMessageIdentitySchema.extend({
   viewer_active: z.boolean().optional(),
 });
 
-const doctorPresenceSchema = doctorMessageIdentitySchema.extend({
-  viewer_ref: z.string().trim().min(1).max(160),
+const presenceFields = {
   session_id: z.string().uuid(),
   revision: z.number().int().positive(),
   active: z.boolean(),
+};
+
+const doctorPresenceSchema = doctorMessageIdentitySchema.extend({
+  ...presenceFields,
+  viewer_ref: z.string().trim().min(1).max(160),
+});
+
+const doctorPortalPresenceSchema = doctorMessageIdentitySchema.pick({ tenant_id: true }).extend({
+  ...presenceFields,
+  doctor_ref: z.string().uuid(),
 });
 
 const doctorMessageSendSchema = doctorMessageIdentitySchema
@@ -520,6 +529,7 @@ module.exports = {
   messageActionSchema,
   doctorMessageQuerySchema,
   doctorPresenceSchema,
+  doctorPortalPresenceSchema,
   doctorMessageSendSchema,
   doctorMessageActionSchema,
   doctorVoiceSendSchema,

@@ -133,6 +133,20 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
         legal_screening: { screening_version: 'checkin-review-v1', suitable_for_remote_care: null },
       });
       expect(JSON.stringify(events.rows[0].payload)).not.toContain('Fixture conclusion');
+      const { listMessages } = require('../src/services/integrations/doctor-messaging.service');
+      const patientThread = await listMessages(pool, input.tenant_id, input.task_id, userId);
+      expect(patientThread.initial_request).toEqual({
+        description: events.rows[0].payload.payload.summary,
+        answers: [{
+          step: 'checkin_0',
+          question: 'Fixture question?',
+          answer: 'Fixture symptom, detail; note; Other symptom',
+          selected_options: ['Fixture symptom, detail; note', 'Other symptom'],
+        }],
+      });
+      await expect(listMessages(pool, input.tenant_id, input.task_id, otherId)).rejects.toMatchObject({
+        code: 'DOCTOR_TASK_NOT_FOUND',
+      });
       const body = {
         task_id: input.task_id,
         app_user_id: String(userId),

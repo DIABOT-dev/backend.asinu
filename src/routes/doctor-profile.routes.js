@@ -24,6 +24,11 @@ function doctorProfileRoutes(pool) {
     bindController(controller.setDoctorChatPresence, pool)
   );
   router.post(
+    '/portal/presence',
+    requireDoctorSignature,
+    bindController(controller.setDoctorPortalPresence, pool)
+  );
+  router.post(
     '/messages/send',
     requireDoctorSignature,
     bindController(controller.sendDoctorMessage, pool)

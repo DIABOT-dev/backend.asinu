@@ -157,8 +157,8 @@ test('the live message view returns the owned thread without waiting for Doctor 
   requestDoctorTaskStatus.mockClear();
   const pool = {
     query: jest.fn()
-      .mockResolvedValueOnce({ rows: [{ app_user_id: '42', summary: 'Consultation' }] })
-      .mockResolvedValueOnce({ rows: [{ status: 'in_progress' }] })
+      .mockResolvedValueOnce({ rows: [{ app_user_id: '42', summary: 'Consultation', delivery_status: 'sent' }] })
+      .mockResolvedValueOnce({ rows: [{ event_id: 'event-1', status: 'in_progress' }] })
       .mockResolvedValueOnce({ rows: [{ id: 'reply', sender_type: 'doctor', content: 'New reply' }] })
       .mockResolvedValue({ rows: [] }),
   };
@@ -170,7 +170,11 @@ test('the live message view returns the owned thread without waiting for Doctor 
   const res = { json: jest.fn() };
   await listDoctorMessages(pool, req, res);
   expect(res.json).toHaveBeenCalledWith({
-    ok: true, data: expect.objectContaining({ messages: [expect.objectContaining({ id: 'reply' })] }),
+    ok: true,
+    data: expect.objectContaining({
+      messages: [expect.objectContaining({ id: 'reply' })],
+      task_revision: JSON.stringify(['sent', 'event-1']),
+    }),
   });
   expect(requestDoctorTaskStatus).not.toHaveBeenCalled();
   await expect(listDoctorMessages(pool, { ...req, user: { id: 43 } }, res)).rejects.toMatchObject({

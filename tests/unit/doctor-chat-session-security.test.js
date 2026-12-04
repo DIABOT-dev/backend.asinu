@@ -18,6 +18,7 @@ const {
   readDoctorPresence,
   recordDoctorPresence,
   updateDoctorPresence,
+  updateDoctorPortalPresence,
 } = require('../../src/services/integrations/doctor-chat-realtime');
 
 let server;
@@ -27,9 +28,9 @@ let version;
 let pool;
 const token = () =>
   jwt.sign({ id: 7, auth_version: 0 }, process.env.JWT_SECRET, { expiresIn: '1h' });
-const connect = () =>
+const connect = (taskId = 'task-7') =>
   new WebSocket(
-    `ws://127.0.0.1:${port}/api/doctor/chat/ws?tenant_id=security-chat&task_id=task-7`,
+    `ws://127.0.0.1:${port}/api/doctor/chat/ws?tenant_id=security-chat&task_id=${taskId}`,
     ['asinu-chat', token()]
   );
 
@@ -164,6 +165,39 @@ test('the authorized task socket receives the expert presence pulse for its cons
   });
   socket.close();
   await once(socket, 'close');
+});
+
+test('a portal connection reports the assigned expert online without opening the patient chat', async () => {
+  const originalQuery = pool.query.getMockImplementation();
+  const doctorRef = 'portal-doctor';
+  pool.query.mockImplementation(async (sql, params) => {
+    if (!sql.includes('DISTINCT ON (task_id)')) return originalQuery(sql, params);
+    expect(params[0]).toBe('security-chat');
+    expect(params[1]).toEqual(expect.arrayContaining(['task-7', 'other-task']));
+    return { rows: params[2] === doctorRef ? [{ task_id: 'task-7' }] : [] };
+  });
+  const assigned = connect();
+  const other = connect('other-task');
+  await Promise.all([once(assigned, 'message'), once(other, 'message')]);
+  const unrelated = [];
+  other.on('message', (data) => unrelated.push(data));
+  const update = (sessionId, revision, active) =>
+    updateDoctorPortalPresence(pool, 'security-chat', doctorRef, { sessionId, revision, active });
+  let next = once(assigned, 'message');
+  update('dashboard', 1, true);
+  expect(JSON.parse((await next)[0].toString()).data).toMatchObject({ doctor_ref: doctorRef, status: 'online' });
+  expect(readDoctorPresence('security-chat', 'task-7', doctorRef).status).toBe('online');
+  expect(readDoctorPresence('other-clinic', 'task-7', doctorRef).status).toBe('offline');
+  next = once(assigned, 'message');
+  update('dashboard', 2, false);
+  expect(JSON.parse((await next)[0].toString()).data).toEqual({ doctor_ref: doctorRef, status: 'offline', expires_at: null });
+  update('dashboard', 1, true);
+  expect(readDoctorPresence('security-chat', 'task-7', doctorRef).status).toBe('offline');
+  expect(unrelated).toEqual([]);
+  const closed = Promise.all([once(assigned, 'close'), once(other, 'close')]);
+  assigned.close();
+  other.close();
+  await closed;
 });
 
 test('database failures cannot expose health messages over an established socket', async () => {

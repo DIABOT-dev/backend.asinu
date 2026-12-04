@@ -18,14 +18,17 @@ const { isAudioBuffer } = require('../../middleware/upload.middleware');
 const {
   broadcastChatEvent,
   chatPresence,
+  readDoctorPresence,
   recordDoctorPresence,
   updateDoctorPresence,
+  updateDoctorPortalPresence,
 } = require('./doctor-chat-realtime');
 const { t } = require('../../i18n');
 const logger = require('../../lib/logger');
 const crypto = require('crypto');
 const { resolveDoctorAttachmentContent } = require('./doctor-attachment.service');
 const { readConsultationInitialRequest } = require('./doctor-screening.service');
+const { openAttachment } = require('./doctor-checkin-attachment.service');
 
 const integrationError = (statusCode, code, message) => {
   const error = new Error(message);
@@ -129,8 +132,11 @@ const isDoctorTaskMessageable = ({ status, followUpUntil }, messageType, now = n
 };
 
 const ivrQuestionSender = 'doctor-ivr-worker';
+const ivrCompletionSender = 'doctor-ivr-completion';
 const isSystemSender = (senderRef) =>
-  senderRef === 'doctor-sla-worker' || senderRef === ivrQuestionSender;
+  senderRef === 'doctor-sla-worker' ||
+  senderRef === ivrQuestionSender ||
+  senderRef === ivrCompletionSender;
 
 const parseAttachment = (content) => {
   if (typeof content !== 'string' || !content.startsWith('[ASINU_ATTACHMENT]')) return null;
@@ -272,10 +278,12 @@ const selectMessage = async (pool, tenantId, taskId, messageId, viewerType, view
   return projectMessage(result.rows[0]);
 };
 
-const loadOwnedTask = async (pool, tenantId, taskId, userId) => {
+const loadOwnedTask = async (pool, tenantId, taskId, userId, includeSharedCheckin = false) => {
   const result = await pool.query(
     `SELECT payload->'payload'->>'app_user_id' AS app_user_id,
-            payload->'payload'->>'summary' AS summary
+            payload->'payload'->>'summary' AS summary,
+            ${includeSharedCheckin ? 'checkin_attachment,' : ''}
+            status AS delivery_status
        FROM doctor_task_outbox
       WHERE tenant_id = $1
         AND payload->>'event_type' = 'doctor.task.requested'
@@ -292,7 +300,7 @@ const loadOwnedTask = async (pool, tenantId, taskId, userId) => {
     );
   }
   const lifecycle = await pool.query(
-    `SELECT status, doctor_ref, payload->>'follow_up_until' AS follow_up_until
+    `SELECT event_id, status, doctor_ref, payload->>'follow_up_until' AS follow_up_until
        FROM doctor_task_lifecycle_events
       WHERE tenant_id = $1 AND task_id = $2
       ORDER BY occurred_at DESC, created_at DESC
@@ -301,10 +309,34 @@ const loadOwnedTask = async (pool, tenantId, taskId, userId) => {
   );
   return {
     ...result.rows[0],
+    lifecycle_event_id: lifecycle.rows[0]?.event_id || null,
     lifecycle_status: lifecycle.rows[0]?.status || null,
     doctor_ref: lifecycle.rows[0]?.doctor_ref || null,
     follow_up_until: lifecycle.rows[0]?.follow_up_until || null,
   };
+};
+
+const readSharedInitialRequest = (userId, task) => {
+  if (!task.checkin_attachment) return null;
+  try {
+    const snapshot = openAttachment(userId, task.checkin_attachment);
+    if (!Array.isArray(snapshot?.answers)) return null;
+    const answers = snapshot.answers.flatMap((entry, index) => {
+      const question = entry?.question;
+      const value = entry?.answer;
+      const answer = typeof value === 'number' ? String(value) : value;
+      if (typeof question !== 'string' || !question.trim() ||
+          typeof answer !== 'string' || !answer.trim()) return [];
+      const selected = Array.isArray(entry.selected_options)
+        ? entry.selected_options.filter((label) => typeof label === 'string' && label.trim())
+        : [];
+      return [{ step: `checkin_${index}`, question, answer, ...(selected.length && { selected_options: selected }) }];
+    });
+    return answers.length ? { description: task.summary || '', answers } : null;
+  } catch {
+    logger.warn('doctor_chat_shared_checkin_unavailable');
+    return null;
+  }
 };
 
 const listMessages = async (
@@ -317,7 +349,7 @@ const listMessages = async (
   viewerActive = false
 ) => {
   assertTenantAllowed(tenantId);
-  const task = await loadOwnedTask(pool, tenantId, taskId, userId);
+  const task = await loadOwnedTask(pool, tenantId, taskId, userId, viewerType === 'patient');
   if (
     viewerType === 'doctor' &&
     viewerActive &&
@@ -337,7 +369,7 @@ const listMessages = async (
   );
   let messages = result.rows.map((row) => {
     const message = projectMessage(row);
-    return viewerType === 'patient' &&
+    return (viewerType === 'patient' || message.sender_ref === ivrCompletionSender) &&
       message.sender_type === 'doctor' &&
       isSystemSender(message.sender_ref)
       ? { ...message, sender_type: 'system' }
@@ -371,8 +403,13 @@ const listMessages = async (
     .sort((a, b) => new Date(b.pinned_at) - new Date(a.pinned_at));
   return {
     task_id: taskId,
+    ...(viewerType === 'patient' && {
+      task_revision: JSON.stringify([task.delivery_status, task.lifecycle_event_id]),
+      ...(task.doctor_ref && { doctor_presence: readDoctorPresence(tenantId, taskId, task.doctor_ref) }),
+    }),
     summary: task.summary || null,
-    initial_request: readConsultationInitialRequest(task.summary),
+    initial_request: readConsultationInitialRequest(task.summary) ||
+      (viewerType === 'patient' ? readSharedInitialRequest(userId, task) : null),
     messages,
     pinned_message: pinned[0] || null,
     typing: await listTyping(pool, tenantId, taskId, viewerType, viewerRef),
@@ -467,6 +504,20 @@ const saveIvrQuestionMessage = async (
     clientMessageId: sessionId,
   });
   return { id: message.id, edited: false };
+};
+
+const saveIvrCompletionMessage = async (client, { tenantId, taskId, userId, eventId, round, language }) => {
+  const message = await insertMessage(client, {
+    tenantId,
+    taskId,
+    userId,
+    senderType: 'doctor',
+    senderRef: ivrCompletionSender,
+    messageType: 'follow_up',
+    content: t('notification.doctor_ivr_round_answered', language, { round }),
+    clientMessageId: eventId,
+  });
+  return message.id;
 };
 
 const sendPatientMessage = async (pool, { userId, taskId, input }) => {
@@ -1204,6 +1255,17 @@ const setDoctorChatPresence = async (pool, req, input) => {
   return { accepted: true };
 };
 
+const setDoctorPortalPresence = (pool, req, input) => {
+  verifyDoctorSignature(req);
+  assertTenantAllowed(input.tenant_id);
+  updateDoctorPortalPresence(pool, input.tenant_id, input.doctor_ref, {
+    sessionId: input.session_id,
+    revision: input.revision,
+    active: input.active,
+  });
+  return { accepted: true };
+};
+
 const sendDoctorMessage = async (pool, req, input) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(input);
@@ -1402,6 +1464,7 @@ module.exports = {
   loadOwnedTask,
   listMessages,
   saveIvrQuestionMessage,
+  saveIvrCompletionMessage,
   listPatientTasks,
   sendPatientMessage,
   sendPatientAttachment,
@@ -1409,6 +1472,7 @@ module.exports = {
   messageAction,
   queryDoctorMessages,
   setDoctorChatPresence,
+  setDoctorPortalPresence,
   sendDoctorMessage,
   sendDoctorVoice,
   doctorMessageAction,

@@ -1,6 +1,7 @@
 const {
   doctorMessageQuerySchema,
   doctorPresenceSchema,
+  doctorPortalPresenceSchema,
   doctorMessageSendSchema,
   doctorMessageActionSchema,
   doctorVoiceSendSchema,
@@ -9,6 +10,7 @@ const {
 const {
   queryDoctorMessages,
   setDoctorChatPresence,
+  setDoctorPortalPresence,
   sendDoctorMessage,
   doctorMessageAction,
   sendDoctorVoice,
@@ -35,6 +37,11 @@ const setDoctorChatPresenceRequest = validatedDoctorRequest(
   doctorPresenceSchema,
   'error.invalid_doctor_action',
   setDoctorChatPresence
+);
+const setDoctorPortalPresenceRequest = validatedDoctorRequest(
+  doctorPortalPresenceSchema,
+  'error.invalid_doctor_action',
+  setDoctorPortalPresence
 );
 const sendDoctorMessageRequest = validatedDoctorRequest(
   doctorMessageSendSchema,
@@ -65,6 +72,7 @@ const getDoctorAiContextVersionRequest = validatedDoctorRequest(
 module.exports = {
   queryDoctorMessagesRequest,
   setDoctorChatPresenceRequest,
+  setDoctorPortalPresenceRequest,
   sendDoctorMessageRequest,
   doctorMessageActionRequest,
   sendDoctorVoiceRequest,

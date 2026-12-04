@@ -14,6 +14,7 @@ jest.mock('../../src/services/integrations/doctor-lifecycle.service', () => ({
 jest.mock('../../src/services/integrations/doctor-messaging.service', () => ({
   queryDoctorMessages: jest.fn(),
   setDoctorChatPresence: jest.fn(),
+  setDoctorPortalPresence: jest.fn(),
   sendDoctorMessage: jest.fn(),
   doctorMessageAction: jest.fn(),
   sendDoctorVoice: jest.fn(),
@@ -56,6 +57,13 @@ const signedCases = [
     schema: policy.doctorPresenceSchema,
     errorKey: 'error.invalid_doctor_action',
     input: { ...base, viewer_ref: ' doctor-1 ', session_id: messageId, revision: 2, active: false },
+  },
+  {
+    path: '/portal/presence',
+    operation: messaging.setDoctorPortalPresence,
+    schema: policy.doctorPortalPresenceSchema,
+    errorKey: 'error.invalid_doctor_action',
+    input: { tenant_id: base.tenant_id, doctor_ref: messageId, session_id: messageId, revision: 1, active: true },
   },
   {
     path: '/messages/send',
@@ -132,6 +140,7 @@ test('exposes the expected Doctor integration endpoints and methods', () => {
     'POST /lifecycle',
     'POST /messages/query',
     'POST /messages/presence',
+    'POST /portal/presence',
     'POST /messages/send',
     'POST /messages/action',
     'POST /messages/voice',

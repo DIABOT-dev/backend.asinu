@@ -4,11 +4,13 @@ const { WebSocket, WebSocketServer } = require('ws');
 const { randomUUID } = require('node:crypto');
 const { assertTenantAllowed, deliverDoctorRequest } = require('./doctor-task.service');
 const { isSessionCurrent } = require('../auth/session.service');
+const logger = require('../../lib/logger');
 
 const CHAT_PATH = '/api/doctor/chat/ws';
 const CHAT_PROTOCOL = 'asinu-chat';
 const HEARTBEAT_MS = 10_000;
 const DOCTOR_PRESENCE_TTL_MS = 25_000;
+const DOCTOR_PORTAL_PRESENCE_TTL_MS = 45_000;
 
 const connections = new Map();
 const doctorPresence = new Map();
@@ -65,31 +67,34 @@ const broadcastIvrInvitationChange = (tenantId, taskId, sessionId) =>
 
 const readDoctorPresence = (tenantId, taskId, doctorRef) => {
   if (!doctorRef) return null;
-  const sessions = doctorPresence.get(doctorPresenceKey(tenantId, taskId, doctorRef));
   let expiresAt = 0;
-  for (const session of sessions?.values() ?? []) {
-    expiresAt = Math.max(expiresAt, session.expiresAt);
+  for (const scope of taskId ? [taskId, null] : [null]) {
+    const sessions = doctorPresence.get(doctorPresenceKey(tenantId, scope, doctorRef));
+    for (const session of sessions?.values() ?? []) {
+      expiresAt = Math.max(expiresAt, session.expiresAt);
+    }
   }
   return expiresAt > Date.now()
     ? { doctor_ref: doctorRef, status: 'online', expires_at: new Date(expiresAt).toISOString() }
     : { doctor_ref: doctorRef, status: 'offline', expires_at: null };
 };
 
-const updateDoctorPresence = (tenantId, taskId, doctorRef, { sessionId, revision, active }) => {
+const updatePresence = (
+  tenantId,
+  taskId,
+  doctorRef,
+  { sessionId, revision, active },
+  ttl,
+  publish
+) => {
   const key = doctorPresenceKey(tenantId, taskId, doctorRef);
   const sessions = doctorPresence.get(key) ?? new Map();
   const previous = sessions.get(sessionId);
   if (previous && revision <= previous.revision) return;
   const before = readDoctorPresence(tenantId, taskId, doctorRef);
-  const publish = (data) => broadcastChatEvent({
-    tenantId,
-    taskId,
-    type: 'chat.doctor.presence.changed',
-    data,
-  });
   if (previous) clearTimeout(previous.timer);
   // Keep the final offline revision long enough to reject a delayed online request.
-  const retention = active ? DOCTOR_PRESENCE_TTL_MS : DOCTOR_PRESENCE_TTL_MS * 2;
+  const retention = active ? ttl : ttl * 2;
   const timer = setTimeout(() => {
     sessions.delete(sessionId);
     if (!sessions.size) doctorPresence.delete(key);
@@ -100,12 +105,50 @@ const updateDoctorPresence = (tenantId, taskId, doctorRef, { sessionId, revision
   sessions.set(sessionId, {
     revision,
     timer,
-    expiresAt: active ? Date.now() + DOCTOR_PRESENCE_TTL_MS : 0,
+    expiresAt: active ? Date.now() + ttl : 0,
   });
   doctorPresence.set(key, sessions);
   const after = readDoctorPresence(tenantId, taskId, doctorRef);
   if (before.expires_at !== after.expires_at) publish(after);
 };
+
+const publishDoctorPresence = (tenantId, taskId, data) =>
+  broadcastChatEvent({ tenantId, taskId, type: 'chat.doctor.presence.changed', data });
+
+const updateDoctorPresence = (tenantId, taskId, doctorRef, pulse) =>
+  updatePresence(tenantId, taskId, doctorRef, pulse, DOCTOR_PRESENCE_TTL_MS, (data) =>
+    publishDoctorPresence(tenantId, taskId, data)
+  );
+
+async function publishDoctorPortalPresence(pool, tenantId, doctorRef) {
+  // A portal connection is account-wide. Fan it out only to open chats
+  // whose latest lifecycle entry assigns this doctor in the same tenant.
+  const taskIds = [];
+  for (const clients of connections.values()) {
+    const socket = clients.values().next().value;
+    if (socket?.chatTenantId === tenantId) taskIds.push(socket.chatTaskId);
+  }
+  if (!taskIds.length) return;
+  const { rows } = await pool.query(
+    `SELECT task_id FROM (
+       SELECT DISTINCT ON (task_id) task_id, doctor_ref
+         FROM doctor_task_lifecycle_events
+        WHERE tenant_id = $1 AND task_id = ANY($2::text[])
+        ORDER BY task_id, occurred_at DESC, created_at DESC
+     ) AS assignment WHERE doctor_ref = $3`,
+    [tenantId, taskIds, doctorRef]
+  );
+  for (const { task_id: taskId } of rows) {
+    publishDoctorPresence(tenantId, taskId, readDoctorPresence(tenantId, taskId, doctorRef));
+  }
+}
+
+const updateDoctorPortalPresence = (pool, tenantId, doctorRef, pulse) =>
+  updatePresence(tenantId, null, doctorRef, pulse, DOCTOR_PORTAL_PRESENCE_TTL_MS, () => {
+    void publishDoctorPortalPresence(pool, tenantId, doctorRef).catch((error) =>
+      logger.warn('doctor.portal_presence_delivery_failed', { code: error.code })
+    );
+  });
 
 const recordDoctorPresence = (tenantId, taskId, doctorRef) =>
   updateDoctorPresence(tenantId, taskId, doctorRef, {
@@ -205,6 +248,8 @@ const attachDoctorChatWebSocketServer = (server, pool) => {
     const taskId = String(url.searchParams.get('task_id') || '').trim();
     const key = taskKey(tenantId, taskId);
     const clients = connections.get(key) || new Set();
+    socket.chatTenantId = tenantId;
+    socket.chatTaskId = taskId;
     socket.connectedAt = Date.now();
     socket.lastPongAt = socket.connectedAt;
     clients.add(socket);
@@ -318,4 +363,5 @@ module.exports = {
   readDoctorPresence,
   recordDoctorPresence,
   updateDoctorPresence,
+  updateDoctorPortalPresence,
 };

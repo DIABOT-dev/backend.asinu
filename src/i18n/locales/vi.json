@@ -1084,6 +1084,7 @@
   "notification.doctor_consultation_accepted_title": "Bác sĩ đã nhận ca tư vấn của bạn",
   "notification.doctor_consultation_accepted_body": "Khi bác sĩ phản hồi, bạn có thể đọc tin nhắn trong cuộc trò chuyện trên Asinu.",
   "notification.doctor_ivr_request_title": "Bác sĩ đã gửi câu hỏi",
+  "notification.doctor_ivr_round_answered": "Bệnh nhân đã trả lời câu hỏi lần {{round}}.",
   "notification.doctor_ivr_reply_body": "Mở Asinu để xem kết quả tư vấn.",
   "notification.doctor_ivr_request_body": "Mở Asinu để trả lời câu hỏi của bác sĩ.",
   "doctor_ivr.invalid_input": "Dữ liệu phiên chưa hợp lệ.",

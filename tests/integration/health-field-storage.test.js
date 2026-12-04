@@ -9,6 +9,10 @@ jest.mock('../../src/services/integrations/doctor-profile.service', () => ({
   verifyDoctorSignature: jest.fn(),
 }));
 jest.mock('../../src/services/notification/basic.notification.service', () => ({ sendAndSave: jest.fn() }));
+jest.mock('../../src/services/media/private-media.service', () => ({
+  ...jest.requireActual('../../src/services/media/private-media.service'),
+  authenticatedAssetUrl: (publicId) => publicId ? `https://media-fixture.invalid/${publicId}` : null,
+}));
 jest.mock('../../src/services/integrations/doctor-chat-realtime', () => ({
   ...jest.requireActual('../../src/services/integrations/doctor-chat-realtime'),
   broadcastChatEvent: jest.fn(),
@@ -169,6 +173,88 @@ const url = process.env.SECURITY_TEST_DATABASE_URL;
     await expect(act('patient', 'react', '😊')).rejects.toMatchObject({ code: 'MESSAGE_NOT_FOUND' });
     await act('patient', 'unsend');
     expect((await getAnswer('doctor', doctorRef)).answer.reply_to).toBeNull();
+  });
+  test('one patient can open two consultations without sharing their chat text or images', async () => {
+    const oldCase = `scope-old-${crypto.randomUUID()}`;
+    const newCase = `scope-new-${crypto.randomUUID()}`;
+    const doctor = crypto.randomUUID();
+    const previousSecret = process.env.DOCTOR_ASINU_INTEGRATION_SECRET;
+    const secret = 'same-patient-two-consultations-fixture';
+    let loadPatientProfile;
+    try {
+      process.env.DOCTOR_ASINU_INTEGRATION_SECRET = secret;
+      jest.isolateModules(() => {
+        ({ loadPatientProfile } = jest.requireActual('../../src/services/integrations/doctor-profile.service'));
+      });
+    } finally {
+      if (previousSecret === undefined) delete process.env.DOCTOR_ASINU_INTEGRATION_SECRET;
+      else process.env.DOCTOR_ASINU_INTEGRATION_SECRET = previousSecret;
+    }
+    const readProfile = async (task) => {
+      const body = { tenant_id: tenant, task_id: task, app_user_id: String(userId) };
+      const rawBody = Buffer.from(JSON.stringify(body));
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.`).update(rawBody).digest('hex');
+      return loadPatientProfile(pool, {
+        body,
+        rawBody,
+        headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
+      });
+    };
+    const send = (task, content) => messaging.sendDoctorMessage(pool, {}, {
+      tenant_id: tenant,
+      task_id: task,
+      app_user_id: String(userId),
+      sender_ref: doctor,
+      message_type: 'reply',
+      content,
+      client_message_id: crypto.randomUUID(),
+    });
+    const attach = (task, fileId) => send(task, `[ASINU_ATTACHMENT]${JSON.stringify({ id: fileId })}`);
+    const addCase = async (id) => {
+      await pool.query(
+        `INSERT INTO doctor_task_outbox (event_id, idempotency_key, tenant_id, payload, status)
+         VALUES ($1,$1,$2,$3,'sent')`,
+        [id, tenant, { event_type: 'doctor.task.requested', payload: { task_id: id, app_user_id: String(userId) } }]
+      );
+      const { rows: [file] } = await pool.query(
+        `INSERT INTO doctor_patient_files
+           (user_id, name, mime_type, size_bytes, secure_url, public_id, resource_type, delivery_type, source_task_id, uploaded_by)
+         VALUES ($1,'same-name.jpg','image/jpeg',512,'https://media-fixture.invalid/unused',$2,'image','authenticated',$2,$3)
+         RETURNING id`,
+        [userId, id, doctor]
+      );
+      return file.id;
+    };
+    try {
+      const oldFile = await addCase(oldCase);
+      const newFile = await addCase(newCase);
+      await send(oldCase, 'Tin nhắn ca cũ');
+      await attach(oldCase, oldFile);
+      expect((await messaging.listMessages(pool, tenant, newCase, userId)).messages).toEqual([]);
+      await expect(attach(newCase, oldFile)).rejects.toMatchObject({ code: 'INVALID_PATIENT_FILE' });
+      await send(newCase, 'Tin nhắn ca mới');
+      await attach(newCase, newFile);
+
+      for (const [task, file, text] of [
+        [oldCase, oldFile, 'Tin nhắn ca cũ'],
+        [newCase, newFile, 'Tin nhắn ca mới'],
+      ]) {
+        for (const [viewer, viewerRef] of [['patient', String(userId)], ['doctor', doctor]]) {
+          const thread = await messaging.listMessages(pool, tenant, task, userId, viewer, viewerRef);
+          expect(thread.messages.map(({ task_id }) => task_id)).toEqual([task, task]);
+          expect(thread.messages[0].content).toBe(text);
+          expect(JSON.parse(thread.messages[1].content.slice('[ASINU_ATTACHMENT]'.length))).toMatchObject({
+            id: file,
+            url: `https://media-fixture.invalid/${task}`,
+          });
+        }
+        const profile = await readProfile(task);
+        expect(profile.attachments.map(({ id, source_task_id }) => [id, source_task_id])).toEqual([[file, task]]);
+      }
+    } finally {
+      await pool.query('DELETE FROM doctor_task_outbox WHERE event_id = ANY($1::text[])', [[oldCase, newCase]]);
+    }
   });
   test('consultation records and Doctor AI context remain readable after encryption', async () => {
     const now = new Date().toISOString();

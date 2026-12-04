@@ -172,8 +172,9 @@ const loadPatientProfile = async (pool, req) => {
     `SELECT id, name, mime_type, size_bytes, public_id, resource_type, delivery_type,
             source_task_id, uploaded_by, created_at
        FROM doctor_patient_files
-      WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`,
-    [appUserId]
+      WHERE user_id = $1 AND source_task_id = $2
+      ORDER BY created_at DESC, id DESC LIMIT 100`,
+    [appUserId, taskId]
   );
   const consultationHistory = await pool.query(
     `WITH request_history AS (

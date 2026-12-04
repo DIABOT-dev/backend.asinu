@@ -42,7 +42,9 @@ async function listPatientConversation(pool, tenantId, taskId, userId) {
   return {
     ...data,
     task_status: taskStatus,
-    doctor_presence: readDoctorPresence(tenantId, taskId, taskStatus?.doctor?.id),
+    doctor_presence: taskStatus?.doctor?.id
+      ? readDoctorPresence(tenantId, taskId, taskStatus.doctor.id)
+      : data.doctor_presence ?? null,
   };
 }
 

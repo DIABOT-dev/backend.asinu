@@ -1084,6 +1084,7 @@
   "notification.doctor_consultation_accepted_title": "A doctor has accepted your consultation",
   "notification.doctor_consultation_accepted_body": "Your doctor’s reply will appear in your conversation in Asinu.",
   "notification.doctor_ivr_request_title": "Your doctor sent you questions",
+  "notification.doctor_ivr_round_answered": "The patient answered round {{round}} of questions.",
   "notification.doctor_ivr_reply_body": "Open Asinu to view your consultation result.",
   "notification.doctor_ivr_request_body": "Open Asinu to answer your doctor's questions.",
   "doctor_ivr.invalid_input": "The interview input is not valid.",
