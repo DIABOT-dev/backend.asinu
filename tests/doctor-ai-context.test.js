@@ -109,6 +109,50 @@ test('the actual conversation resolves the current medication gap without invent
   expect(context.missing_data.join(' ')).toContain('dị ứng');
 });
 
+test('a health overview uses current birth information and typed observations, not edits or log metadata', async () => {
+  const pool = fixturePool([], 'Gần đây tôi bị đau đầu.');
+  const originalQuery = pool.query.getMockImplementation();
+  let systolic = 125;
+  let profileUpdatedAt = '2026-12-03T01:00:00Z';
+  pool.query.mockImplementation(async (sql, params) => {
+    if (sql.includes('FROM user_onboarding_profiles')) {
+      if (sql.includes('p.*')) {
+        return { rows: [{
+          birth_year: 2003,
+          birth_year_from_date: 1991,
+          date_of_birth: '1991-10-20',
+          updated_at: profileUpdatedAt,
+        }] };
+      }
+      expect(sql).toContain('COALESCE(EXTRACT(YEAR FROM p.date_of_birth)::int, p.birth_year)');
+      return { rows: [{ birth_year: 1991, age: 35 }] };
+    }
+    if (sql.includes('common.log_type, common.source')) {
+      expect(params).toEqual(['42', true]);
+      expect(sql).toContain("common.log_type IN ('bp', 'blood_pressure', 'glucose'");
+      return { rows: [{
+        occurred_at: '2026-12-04T02:00:00Z',
+        systolic,
+        diastolic: 80,
+        note: 'Đổi năm sinh từ 2003 sang 1991',
+        metadata: { operation: 'PROFILE_EDIT' },
+      }] };
+    }
+    return originalQuery(sql, params);
+  });
+  const request = { ...input, touchpoint: 'patient_summary' };
+  const context = await loadDoctorClinicalContext(pool, request);
+  expect(context.profile.birth_year).toBe(1991);
+  expect(context.health_timeline_markdown).toContain('blood pressure 125/80');
+  expect(context.health_timeline_markdown).not.toMatch(/2003|1991-10-20|PROFILE_EDIT|Profile updated at/);
+  expect(pool.query.mock.calls.some(([sql]) => sql.includes('FROM doctor_patient_files'))).toBe(false);
+  expect(context.missing_data.join(' ')).not.toContain('giới tính');
+  profileUpdatedAt = '2026-12-04T09:00:00Z';
+  expect((await loadDoctorClinicalContext(pool, request)).context_hash).toBe(context.context_hash);
+  systolic = 138;
+  expect((await loadDoctorClinicalContext(pool, request)).context_hash).not.toBe(context.context_hash);
+});
+
 test('the signed completed plan is included in context and invalidates an older context hash when changed', async () => {
   const summary = {
     problem_summary: 'Đau bụng',

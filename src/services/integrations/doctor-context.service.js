@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const { assertTenantAllowed } = require('./doctor-task.service');
 const { assertProfileRequest } = require('./doctor-profile.service');
 const {
+  buildHealthTimeline,
   rebuildPatientHealthTimeline,
   stripCheckinAssessments,
 } = require('../health/health-timeline.service');
@@ -37,11 +38,13 @@ const hashClinicalContext = (value) =>
     .update(JSON.stringify(canonicalize(value)))
     .digest('hex');
 
-const buildDataQuality = (context) => {
+const buildDataQuality = (context, { includeDemographicGaps = true } = {}) => {
   const missing = [];
   const conflicts = [];
-  if (!context.profile.birth_year) missing.push('Chưa có năm sinh của bệnh nhân.');
-  if (!context.profile.gender) missing.push('Chưa có giới tính của bệnh nhân.');
+  if (includeDemographicGaps) {
+    if (!context.profile.birth_year) missing.push('Chưa có năm sinh của bệnh nhân.');
+    if (!context.profile.gender) missing.push('Chưa có giới tính của bệnh nhân.');
+  }
   if (!Array.isArray(context.profile.allergies) || !context.profile.allergies.length)
     missing.push('Chưa có thông tin dị ứng hoặc xác nhận không dị ứng.');
   if (!(context.medications || []).length)
@@ -92,7 +95,9 @@ const loadDoctorClinicalContext = async (pool, input) => {
   }
   const patientSummary = input.touchpoint === 'patient_summary';
   const declaredProfile = patientSummary ? `,
-                p.age, p.date_of_birth::text AS date_of_birth, p.height_cm, p.weight_kg, p.blood_type,
+                CASE WHEN p.date_of_birth IS NULL THEN p.age
+                     ELSE EXTRACT(YEAR FROM AGE((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, p.date_of_birth))::int END AS age,
+                p.height_cm, p.weight_kg, p.blood_type,
                 p.body_type, p.joint_issues, p.flexibility, p.stairs_performance, p.exercise_freq,
                 p.walking_habit, p.water_intake, p.sleep_duration, p.sleep_hours, p.checkup_freq,
                 p.meals_per_day, p.post_meal_drowsy, p.dinner_time, p.sweet_intake, p.goal, p.user_goal,
@@ -100,7 +105,8 @@ const loadDoctorClinicalContext = async (pool, input) => {
   const [profile, bloodPressure, glucose, medication, symptoms, records, checkins, messages, ivrIntake] =
     await Promise.all([
       pool.query(
-        `SELECT p.birth_year, p.gender, p.daily_medication,
+        `SELECT COALESCE(EXTRACT(YEAR FROM p.date_of_birth)::int, p.birth_year) AS birth_year,
+                p.gender, p.daily_medication,
                 COALESCE(p.medical_conditions, '[]'::jsonb) AS conditions,
                 COALESCE(p.chronic_symptoms, '[]'::jsonb) AS chronic_symptoms,
                 COALESCE(p.raw_profile->'allergies', '[]'::jsonb) AS allergies${declaredProfile}
@@ -147,7 +153,8 @@ const loadDoctorClinicalContext = async (pool, input) => {
            FROM doctor_task_messages
           WHERE tenant_id = $1 AND task_id = $2 AND user_id = $3 AND deleted_at IS NULL
             AND (sender_type = 'patient'
-                 OR (sender_type = 'doctor' AND sender_ref IS DISTINCT FROM 'doctor-sla-worker'))
+                 OR (sender_type = 'doctor'
+                     AND COALESCE(sender_ref, '') NOT IN ('doctor-sla-worker', 'doctor-ivr-completion')))
           ORDER BY created_at ASC, id ASC`,
         [tenantId, taskId, appUserId]
       ),
@@ -162,7 +169,9 @@ const loadDoctorClinicalContext = async (pool, input) => {
     records.rows
   );
   messages.rows = decryptHealthRows(appUserId, 'doctor_task_messages', ['content'], messages.rows);
-  const timelineMarkdown = await rebuildPatientHealthTimeline(pool, appUserId);
+  const timelineMarkdown = patientSummary
+    ? (await buildHealthTimeline(pool, appUserId, { forConsultation: true })).markdown
+    : await rebuildPatientHealthTimeline(pool, appUserId);
   const conversation = clinicalConversation({
     conversation: messages.rows.filter((message) => !patientSummary || message.sender_ref !== 'doctor-ivr-worker').map((message) => ({
       id: String(message.id),
@@ -216,10 +225,10 @@ const loadDoctorClinicalContext = async (pool, input) => {
     health_timeline_markdown: stripCheckinAssessments(timelineMarkdown),
     ...(patientSummary ? { ivr_intake: ivrIntake } : {}),
   };
-  const quality = buildDataQuality(context);
+  const quality = buildDataQuality(context, { includeDemographicGaps: !patientSummary });
   const hashInput = {
     ...context,
-    health_timeline_markdown: undefined,
+    health_timeline_markdown: patientSummary ? context.health_timeline_markdown : undefined,
     task_summary: input.task_summary || '',
     policy_version: input.clinical_support?.policy_version || '',
     ...(patientSummary ? {

@@ -52,7 +52,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     filesResult,
   ] = await Promise.all([
     pool.query(
-      `SELECT p.*
+      `SELECT p.*, EXTRACT(YEAR FROM p.date_of_birth)::int AS birth_year_from_date
          FROM user_onboarding_profiles p
         WHERE p.user_id = $1`,
       [userId]
@@ -72,7 +72,8 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     ),
     pool.query(
       `SELECT common.occurred_at, common.log_type, common.source,
-              common.note, common.metadata,
+              CASE WHEN NOT $2::boolean THEN common.note END AS note,
+              CASE WHEN NOT $2::boolean THEN common.metadata END AS metadata,
               bp.systolic, bp.diastolic, bp.pulse,
               glucose.value AS glucose_value, glucose.unit AS glucose_unit,
               medication.med_name, medication.dose_text, medication.frequency_text,
@@ -90,8 +91,9 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
          LEFT JOIN meal_logs meal ON meal.log_id = common.id
          LEFT JOIN insulin_logs insulin ON insulin.log_id = common.id
         WHERE common.user_id = $1
+          AND (NOT $2::boolean OR common.log_type IN ('bp', 'blood_pressure', 'glucose', 'medication', 'water', 'meal', 'insulin'))
         ORDER BY common.occurred_at ASC, common.id ASC`,
-      [userId]
+      [userId, forConsultation]
     ),
     pool.query(
       `SELECT symptom_name, severity, occurred_date, created_at
@@ -113,7 +115,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
         WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
       [userId]
     ),
-    pool.query(
+    forConsultation ? { rows: [] } : pool.query(
       `SELECT name, mime_type, size_bytes, source_task_id, created_at
          FROM doctor_patient_files
         WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
@@ -134,6 +136,9 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
       : String(value);
   };
   const rows = checkinResult.rows;
+  const birthInformation = forConsultation
+    ? profile.birth_year_from_date ?? profile.birth_year
+    : profile.birth_year || profile.date_of_birth;
   const lines = [
     '# Health timeline',
     '',
@@ -141,7 +146,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     '',
     '## Patient profile and declared health information',
     `- Gender: ${escapeMarkdown(profileValue(profile.gender))}`,
-    `- Birth year/date of birth: ${escapeMarkdown(profileValue(profile.birth_year || profile.date_of_birth))}`,
+    `- Birth year/date of birth: ${escapeMarkdown(profileValue(birthInformation))}`,
     `- Height: ${escapeMarkdown(profileValue(profile.height_cm))} cm`,
     `- Weight: ${escapeMarkdown(profileValue(profile.weight_kg))} kg`,
     `- Blood type: ${escapeMarkdown(profileValue(profile.blood_type))}`,
@@ -161,7 +166,9 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
         checkup_freq: profile.checkup_freq,
       })
     )}`,
-    `- Profile updated at: ${escapeMarkdown(profile.updated_at || 'unknown')}`,
+    ...(!forConsultation
+      ? [`- Profile updated at: ${escapeMarkdown(profile.updated_at || 'unknown')}`]
+      : []),
     '',
   ];
 
@@ -214,9 +221,11 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
       values.push(
         `insulin ${log.insulin_type || ''} ${log.dose_units}${log.insulin_unit || ' U'}${log.timing ? `, ${log.timing}` : ''}`
       );
-    if (log.note) values.push(`note ${log.note}`);
-    if (log.metadata && Object.keys(log.metadata).length)
-      values.push(`metadata ${JSON.stringify(log.metadata)}`);
+    if (!forConsultation) {
+      if (log.note) values.push(`note ${log.note}`);
+      if (log.metadata && Object.keys(log.metadata).length)
+        values.push(`metadata ${JSON.stringify(log.metadata)}`);
+    }
     if (values.length)
       lines.push(`- ${escapeMarkdown(log.occurred_at)}: ${escapeMarkdown(values.join('; '))}`);
   }
@@ -247,14 +256,16 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     lines.push('');
   }
 
-  lines.push('## Patient attachments');
-  if (!filesResult.rows.length) lines.push('- No attachments recorded.');
-  for (const file of filesResult.rows) {
-    lines.push(
-      `- ${escapeMarkdown(file.created_at)} | ${escapeMarkdown(file.name)} | ${escapeMarkdown(file.mime_type)} | task ${escapeMarkdown(file.source_task_id)}`
-    );
+  if (!forConsultation) {
+    lines.push('## Patient attachments');
+    if (!filesResult.rows.length) lines.push('- No attachments recorded.');
+    for (const file of filesResult.rows) {
+      lines.push(
+        `- ${escapeMarkdown(file.created_at)} | ${escapeMarkdown(file.name)} | ${escapeMarkdown(file.mime_type)} | task ${escapeMarkdown(file.source_task_id)}`
+      );
+    }
+    lines.push('');
   }
-  lines.push('');
 
   return { markdown: lines.join('\n'), checkinCount: rows.length };
 };

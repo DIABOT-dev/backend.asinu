@@ -46,7 +46,7 @@ const {
 } = require('./doctor-dialogue');
 
 const PROMPT_VERSION = 'doctor-copilot-2026-11-16.11';
-const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-12-03.1';
+const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-12-04.1';
 const PATIENT_SUMMARY_TIMEOUT_MS = 120_000;
 const patientSummarySkill = readFileSync(
   join(__dirname, 'doctor-skills', 'patient-summary', 'SKILL.md'),
