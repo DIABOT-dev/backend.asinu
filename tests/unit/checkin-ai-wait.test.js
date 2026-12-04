@@ -62,6 +62,38 @@ test('credit/authentication errors are not retried forever', async () => {
   expect(provider.callMedGemmaWithRetry).toHaveBeenCalledTimes(1);
 });
 
+test('a caller deadline cancels the provider without starting a check-in retry', async () => {
+  const deadline = new AbortController();
+  provider.callMedGemmaWithRetry.mockImplementationOnce(options => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+  }));
+  const pending = withCheckinAiWait(() => callTextAi({ ...params, signal: deadline.signal }), async () => {});
+  const checked = expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+  await jest.advanceTimersByTimeAsync(1);
+  deadline.abort(new DOMException('Synthetic question deadline', 'TimeoutError'));
+  await checked;
+  expect(provider.callMedGemmaWithRetry).toHaveBeenCalledTimes(1);
+});
+
+test('preparing a question set can use a five-minute deadline within polling', async () => {
+  const deadline = new AbortController();
+  setTimeout(() => deadline.abort(new DOMException('Question set deadline', 'TimeoutError')), 300_000);
+  provider.callMedGemmaWithRetry.mockImplementationOnce(options => new Promise((resolve, reject) => {
+    options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true });
+  }));
+  const pending = withCheckinAiWait(() => callTextAi({
+    ...params, timeoutMs: 300_000, signal: deadline.signal,
+  }), async () => {});
+  const checked = expect(pending).rejects.toMatchObject({ name: 'TimeoutError' });
+  await jest.advanceTimersByTimeAsync(299_999);
+  expect(provider.callMedGemmaWithRetry).toHaveBeenCalledTimes(1);
+  expect(provider.callMedGemmaWithRetry.mock.calls[0][0]).toMatchObject({ timeoutMs: 300_000 });
+  expect(provider.callMedGemmaWithRetry.mock.calls[0][0].signal.aborted).toBe(false);
+  await jest.advanceTimersByTimeAsync(1);
+  await checked;
+  expect(provider.callMedGemmaWithRetry).toHaveBeenCalledTimes(1);
+});
+
 test('parallel patient tasks do not share their cancellation or wait context', async () => {
   const releases = new Map();
   provider.callMedGemmaWithRetry.mockImplementation(options => new Promise((resolve, reject) => {

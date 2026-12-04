@@ -1,0 +1,16 @@
+services:
+  asinu-backend:
+    environment:
+      CHECKIN_COMPACT_INTERVIEW_ENABLED: 'true'
+
+  asinu-checkin-embedding:
+    image: ${ASINU_CHECKIN_EMBEDDING_IMAGE:?ASINU_CHECKIN_EMBEDDING_IMAGE is required}
+    container_name: asinu-checkin-embedding
+    restart: unless-stopped
+    # Keep the rank endpoint on the backend container's loopback.
+    network_mode: service:asinu-backend
+    healthcheck:
+      test: ['CMD', 'python', '-c', "from urllib.request import urlopen; urlopen('http://127.0.0.1:3312/healthz', timeout=2).close()"]
+      interval: 10s
+      timeout: 4s
+      retries: 5

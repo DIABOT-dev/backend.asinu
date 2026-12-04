@@ -1218,9 +1218,12 @@ const ALIASES = {
  * @param {string} complaint - the chief complaint text (Vietnamese)
  * @returns {{ key: string, data: object } | null}
  */
-function resolveComplaint(complaint) {
+function resolveComplaint(complaint, { wholePhrase = false } = {}) {
   if (!complaint) return null;
   const normalized = complaint.toLowerCase().trim();
+  const hasPhrase = (phrase) => wholePhrase
+    ? new RegExp(`(?<![\\p{L}\\p{N}])${phrase}(?![\\p{L}\\p{N}])`, 'u').test(normalized)
+    : normalized.includes(phrase) || phrase.includes(normalized);
 
   // 1. Exact match
   if (symptomMap[normalized] && symptomMap[normalized] !== null) {
@@ -1245,14 +1248,14 @@ function resolveComplaint(complaint) {
   // 4. Partial match — complaint contains a known key
   for (const key of Object.keys(symptomMap)) {
     if (symptomMap[key] === null) continue;
-    if (normalized.includes(key) || key.includes(normalized)) {
+    if (hasPhrase(key)) {
       return { key, data: symptomMap[key] };
     }
   }
 
   // 5. Partial match against aliases
   for (const [alias, target] of Object.entries(ALIASES)) {
-    if (normalized.includes(alias) || alias.includes(normalized)) {
+    if (hasPhrase(alias)) {
       return { key: target, data: symptomMap[target] };
     }
   }

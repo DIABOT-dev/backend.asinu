@@ -1,6 +1,8 @@
 'use strict';
 
 const { callTextAi } = require('../ai/ai.service');
+const { reportCheckinQuestionStage } = require('../ai/checkin-wait-policy.service');
+const { getClinicalConfig } = require('../ai/providers/clinical-config');
 const { getHonorifics } = require('../../lib/honorifics');
 const { buildState, buildQuestion } = require('../../core/checkin/triage-engine');
 const {
@@ -15,18 +17,24 @@ const { t } = require('../../i18n');
 const { buildConclusionFacts } = require('../../core/checkin/triage-conclusion');
 const coverage = require('./compact-coverage.service');
 const { resolveComplaint } = require('./clinical-mapping');
+const { getSymptomOptionsForLocation } = require('./body-location');
 const { PATIENT_CONTEXT_POLICY } = require('./patient-context.service');
 const { isOfferedAnswer } = require('./adaptive-question.service');
 const impactOptions = require('./impact-options.service');
 const answerContract = require('./question-answer-contract.service');
-const { generationPrompt, reviewPrompt } = require('./compact-question-prompts');
+const { generationPrompt, reviewPrompt, questionSetInstruction, questionSetReviewPrompt } = require('./compact-question-prompts');
+const regional = require('./regional-symptom-questions');
+const questionSetLibrary = require('./question-set-library');
+const COMPLAINT_MAPPING = { wholePhrase: true };
+const mentalComplaint = ({ label, region }) => region === 'mental' ||
+  /buồn bã|buồn chán|mất hứng thú|lo (?:âu|lắng)|căng thẳng|khó ngủ|mất ngủ|sadness|low mood|loss of interest|anxious|anxiety|insomnia/iu.test(label);
 
 function contextualComplaintLabel(concern, input, compact) {
   const label = textOf(concern.label);
   const positive = affirmativeParts(label).join(' ');
   if (/^tức(?:\s+tức)?$/iu.test(label) && concern.region && concern.region !== 'chest') return '';
   if (!/(?:đau|nhức|nhói|quặn)|\b(?:pain|ache|aching|cramp)\b/iu.test(positive)) return label;
-  const resolved = resolveComplaint(label);
+  const resolved = resolveComplaint(label, COMPLAINT_MAPPING);
   // Keep explicitly named complaints, including one outside the initially
   // selected region. Only a bare pain word may override a fuzzy dictionary hit.
   if (resolved?.data && !/^(?:đau|nhức|nhói|pain|ache|aching)$/iu.test(label)) return label;
@@ -77,6 +85,9 @@ const SOURCE_CODES = [
   'acute_illness',
 ];
 const EIGHT_GROUPS = GROUPS.filter(([field]) => field !== 'progression').map(([field, ...rest]) => [field === 'onset' ? 'timeline' : field, ...rest]);
+const SYSTEM_QUESTION_FIELDS = new Set(['red_flags', 'timeline', 'clinical_context', 'measurement', 'measurements', 'clarify']);
+const QUESTION_GENERATION_BUDGET_MS = 60_000;
+const QUESTION_SET_BUDGET_MS = 300_000;
 const CONTRACTS = {
   symptoms:
     'Clarify what is bothering this person now. Use their own words, selected areas and exact spots as context for relevant physical and non-physical concerns. There is no fixed symptom menu or target count. Multiple complaints may coexist.',
@@ -584,12 +595,14 @@ function getCoverageNextStep(input) {
     return ['symptoms', 'red_flags'].includes(q?.field) ? [{ ...a, step: q.field }]
       : compact.layout === 'eight_groups' && q?.field === 'associated' ? [{ ...a, step: 'symptoms' }] : [];
   });
-  const state = buildState(core, input.profile, input.healthContext);
+  const mappingContext = { complaintMapping: COMPLAINT_MAPPING };
+  const state = buildState(core, input.profile, input.healthContext, mappingContext);
   if (ledger.concerns.length) {
     const concernState = buildState(
       [{ step: 'symptoms', answer: ledger.concerns.map((c) => contextualComplaintLabel(c, input, compact)) }],
       input.profile,
-      input.healthContext
+      input.healthContext,
+      mappingContext
     );
     state.complaints = concernState.complaints;
     state.mappings = concernState.mappings;
@@ -647,7 +660,7 @@ function getCoverageNextStep(input) {
     }
   }
   state.redFlagsFound = [...new Set(state.redFlagsFound)];
-  const warnings = coverageWarnings(state, input.lang);
+  const warnings = coverageWarnings(state, ledger.concerns, input.lang);
   let goal = coverage.coverageGoal(compact, warnings, input);
   const pendingOffered = compact.questions[(input.previousAnswers || []).length];
   if (pendingOffered)
@@ -756,17 +769,59 @@ function getCoverageNextStep(input) {
   };
 }
 
-function coverageWarnings(state, lang) {
-  const labels = state.mappings?.length
-    ? state.mappings.flatMap((mapping) => mapping.redFlags || [])
-    : warningChoices(state, lang).map((c) => c.label);
+function coverageWarnings(state, concerns, lang) {
+  const mental = concerns.some(mentalComplaint);
+  const onlyMental = mental && concerns.every(mentalComplaint) && !state.mappings?.length;
+  const labels = state.mappings?.flatMap((mapping) => mapping.redFlags || []) || [];
   // Keep the existing language policy and add the same owned swollen-joint
   // warnings as v1. Batching replaces the old six-label truncation.
-  const all =
-    lang === 'en'
-      ? warningChoices(state, lang).map((c) => c.label)
-      : [...labels, ...warningChoices(state, lang).map((c) => c.label)];
+  const all = [
+    ...(mental ? [lang === 'en' ? 'Thoughts of hurting or killing myself' : 'Có ý nghĩ tự làm hại bản thân hoặc tự tử'] : []),
+    ...(lang === 'en' ? [] : labels),
+    ...(onlyMental ? [] : warningChoices(state, lang).map((c) => c.label)),
+  ];
   return [...new Set(all)].map((label, i) => ({ id: `warning_${i}`, label }));
+}
+
+function standardChoices(field, state, en) {
+  const concerns = state.compactAssessment.concerns;
+  const mental = concerns.length && concerns.every(mentalComplaint);
+  const sleep = concerns.some(c => /ngủ|sleep|insomnia/iu.test(c.label));
+  const headache = concerns.some(c => /đau đầu|nhức đầu|headache/iu.test(c.label));
+  if (field === 'impact') {
+    return [
+      ['normal', 'Vẫn sinh hoạt bình thường', 'I can go about my day as usual'],
+      ['slowed', 'Phải nghỉ một lúc rồi mới làm tiếp được', 'I need to take breaks, but can manage on my own'],
+      ...(sleep || mental ? [['focus', 'Ban ngày khó tập trung', 'Difficulty concentrating during the day']] : []),
+      ...(headache ? [['screen', 'Khó làm việc cần nhìn màn hình', 'Difficulty doing tasks that need a screen']] : []),
+      ['unable', 'Có việc thường ngày cần người giúp', 'I need help with some usual activities'],
+    ].map(([id, vi, english]) => ({ id, label: en ? english : vi,
+      impactCode: ['normal', 'unable'].includes(id) ? id : 'slowed' }));
+  }
+  if (field === 'source') {
+    const events = mental || sleep ? [
+      ['environment', 'Có thay đổi đáng kể trong sinh hoạt', 'A significant change in my routine'],
+      ['nutrition', 'Dùng trà, cà phê hoặc nước tăng lực nhiều hơn thường lệ', 'More tea, coffee or energy drinks than usual'],
+    ] : [
+      ['environment', 'Giờ giấc sinh hoạt thay đổi', 'My daily schedule changed'],
+      ['nutrition', 'Ăn uống khác thường', 'A change in what I ate or drank'],
+      ['acute_illness', 'Mới bị ốm', 'I recently became ill'],
+    ];
+    if (state.conditions.length) events.push(
+      ['medication', 'Có thay đổi về thuốc đang dùng', 'A change in the medicine I was taking'],
+    );
+    return events.map(([id, vi, english]) => ({ id, label: en ? english : vi }));
+  }
+  const options = [
+    ['appetite', 'Ăn ít hơn bình thường', 'Eating less than usual'],
+    ...(sleep ? [['daytime_tiredness', 'Mệt vào ban ngày', 'Feeling tired during the day']] : [['sleep', 'Giấc ngủ thay đổi', 'My sleep has changed']]),
+    ...(headache ? [['light_sensitivity', 'Khó chịu khi nhìn ánh sáng', 'Light bothers me']] : []),
+    ...(mental
+      ? [['social', 'Ít muốn gặp gỡ người khác', 'Less interested in seeing other people']]
+      : [['fever', 'Có sốt', 'Fever']]),
+  ];
+  return options.filter(([, vi, english]) => !concerns.some(c => normalized(c.label) === normalized(en ? english : vi)))
+    .map(([id, vi, english]) => ({ id, label: en ? english : vi }));
 }
 
 async function prepareCompactInterview(input) {
@@ -778,6 +833,7 @@ async function prepareCompactInterview(input) {
 
 function validateQuestion(content, field, context) {
   const contextualImpact = field === 'impact' && context.impact_choices_mode === 'patient_context';
+  const regionalSymptoms = context.symptom_regions;
   const requiredOptions = context.required_options || [];
   let parsed;
   try {
@@ -881,7 +937,7 @@ function validateQuestion(content, field, context) {
     ) ||
     context.previous_questions.some((q) => normalized(q) === normalized(question)) ||
     (!context.numericInput && choices.length < 1) ||
-    choices.length > Math.max(12, requiredOptions.length, context.required_option_ids?.length || 0) ||
+    choices.length > Math.max(12, (regionalSymptoms?.length || 0) * 5, requiredOptions.length, context.required_option_ids?.length || 0) ||
     choices.some(
       (c) =>
         !c ||
@@ -908,7 +964,9 @@ function validateQuestion(content, field, context) {
     /xuất hiện|kéo dài|mỗi (?:lần|cơn)|thường xuyên|how often|when|lasts?/iu.test(question)
   )
     return null;
-  const requiredCodes = contextualImpact ? null : context.required_option_ids || CODES[field];
+  const flexibleSource = field === 'source' && context.flexible_source;
+  if (flexibleSource && choices.some(c => !SOURCE_CODES.includes(c.id))) return null;
+  const requiredCodes = contextualImpact || flexibleSource ? null : context.required_option_ids || CODES[field];
   if (
     requiredCodes &&
     (choices.length !== requiredCodes.length ||
@@ -996,23 +1054,132 @@ function validateQuestion(content, field, context) {
       ))
   )
     return null;
+  const symptomGroups = regionalSymptoms && regional.validateRegions(
+    regionalSymptoms, parsed.region_questions, choices, (groupQuestion, groupOptions) => validateQuestion(
+      JSON.stringify({ field, question: groupQuestion, options: groupOptions }), field,
+      { ...context, symptom_regions: undefined },
+    ),
+  );
+  if (regionalSymptoms && !symptomGroups) return null;
   return {
     step: `compact_${field}`,
     question,
     choices: (impactChoices || choices).map((c) => ({ id: c.id, label: clean(c.label),
       ...(contextualImpact ? { impactCode: c.impactCode } : {}),
+      ...(symptomGroups ? { region: c.region } : {}),
     })),
+    ...(symptomGroups ? { symptomGroups } : {}),
     ...(contextualImpact ? { impactChoicesMode: 'patient_context' } : {}),
     field,
     origin: 'ai',
   };
 }
 
-async function generateQuestion(base, input) {
+function isMentalSymptomQuestion(base) {
+  const locations = base.state.bodyLocations;
+  return base.field === 'symptoms' && locations?.length === 1 && locations[0] === 'mental' &&
+    base.coverageGoal?.reportClarification === undefined;
+}
+
+function setCandidates(followups, first, context) {
+  if (!Array.isArray(followups)) return [];
+  const candidates = [];
+  for (const item of followups) {
+    const field = item?.field;
+    if (!['impact', 'source', 'associated', 'character'].includes(field)) continue;
+    const symptom = field === 'character' && first.choices.find(c => c.id === item.symptom_id);
+    if (field === 'character' && !symptom) continue;
+    const key = symptom ? `character:${symptom.id}` : field;
+    if (candidates.some(c => c.key === key)) continue;
+    const question = validateQuestion(JSON.stringify(item), field, {
+      lang: context.lang,
+      addressing: context.addressing,
+      previous_questions: [first.question],
+      ...(field === 'impact' ? { impact_choices_mode: 'patient_context' } : {}),
+      ...(field === 'source' ? { flexible_source: true } : {}),
+      ...(symptom ? { target_concerns: [symptom] } : {}),
+    });
+    if (!question || question.choices.length < 2) continue;
+    if (!symptom) {
+      for (const choice of question.choices) {
+        const scope = item.options.find(option => option?.id === choice.id ||
+          normalized(option?.label) === normalized(choice.label))?.symptom_ids;
+        if (scope === undefined) continue;
+        choice.symptomIds = Array.isArray(scope)
+          ? [...new Set(scope.filter(id => first.choices.some(initial => initial.id === id)))]
+          : [];
+      }
+      // An unknown link cannot make a conditional answer global.
+      question.choices = question.choices.filter(choice => choice.symptomIds?.length !== 0);
+      if (question.choices.length < 2) continue;
+    }
+    candidates.push({ key, question, ...(symptom ? { symptom: symptom.label } : {}) });
+  }
+  return candidates;
+}
+
+function preparedQuestion(base, input) {
+  const compact = base.compactAdaptive.compact;
+  if (base.coverageGoal?.clarificationIndex !== undefined) return null;
+  const assessment = base.state.compactAssessment;
+  const firstQuestion = compact.questions[0];
+  const firstChoices = firstQuestion?.choices || [];
+  const selectedOption = concern => firstChoices.find(c => c.label === concern.label &&
+    (!c.region || c.region === concern.region));
   const field = base.field;
+  const pendingDetail = field === 'character' && answerContract.buildAnswerContract({
+    field, bundled_details: true,
+    missing_details: assessment.missing.filter(item => base.coverageGoal.targets.includes(item.concern_id) &&
+      !['onset', 'progression'].includes(item.field)),
+    target_concerns: assessment.concerns.filter(c => base.coverageGoal.targets.includes(c.id)),
+  });
+  const matches = (compact.preparedFollowups || []).filter(c => c.question.field === field);
+  if (pendingDetail) {
+    if (pendingDetail.detail_field !== 'character') return null;
+    const candidates = assessment.concerns.filter(c => pendingDetail.target_ids.includes(c.id))
+      .map(concern => ({ concern, detail: matches.find(c => c.symptom === concern.label &&
+        c.key === `character:${selectedOption(concern)?.id}`)?.question ||
+        regional.fallbackDetail(concern.label, input.lang) }))
+      .filter(({ detail }) => detail);
+    if (!candidates.length) return null;
+    const { detail } = candidates[0];
+    const metadata = { answerDetailField: 'character', requestedTargets: candidates.map(({ concern }) => concern.id) };
+    if (candidates.length === 1) return { ...detail, ...metadata };
+    const en = input.lang === 'en';
+    const { honorific } = getHonorifics({ ...input.profile, lang: input.lang });
+    return {
+      ...detail,
+      ...metadata,
+      origin: candidates.every(c => c.detail.origin === 'ai') ? 'ai' : 'system',
+      question: en ? 'Which details best describe what you are feeling?' : `Với từng vấn đề vừa kể, ${honorific} thấy giống mô tả nào dưới đây?`,
+      choices: candidates.flatMap(({ concern, detail }) => detail.choices.map(choice => ({
+        id: `${concern.id}_${choice.id}`,
+        label: `${concern.label}: ${choice.label}`,
+      }))),
+    };
+  }
+  const candidate = matches[0]?.question;
+  const selected = assessment.concerns.map(selectedOption);
+  if (!candidate || !selected.length || selected.some(option => !option)) return null;
+  let choices = candidate.choices.filter(choice => !choice.symptomIds ||
+    (firstQuestion.origin === 'ai' && selected.some(option => choice.symptomIds.includes(option.id))));
+  if (field === 'associated') {
+    const known = new Set([
+      ...assessment.concerns.map(c => normalized(c.label)),
+      ...assessment.answers.flatMap(a => affirmativeParts(a.answer).map(normalized)),
+    ]);
+    choices = choices.filter(c => !known.has(normalized(c.label)));
+  }
+  if (field === 'impact' && !impactOptions.normalizeImpactChoices(choices, impactMeaning)) return null;
+  return choices.length ? { ...candidate, choices } : null;
+}
+
+async function generateQuestion(base, input, prepareSet = false) {
+  const field = base.field;
+  const symptomRegions = input.useSystemQuestions ? regional.symptomRegions(base) : [];
   const contextualImpact = field === 'impact' && base.compactAdaptive.compact.layout === 'eight_groups';
   const adaptiveSymptomChoices = field === 'symptoms';
-  const h = getHonorifics({ ...input.profile, lang: input.lang });
+  const h = input.templateAddressing || getHonorifics({ ...input.profile, lang: input.lang });
   const known = buildConclusionFacts(base.state, input.profile, input.healthContext, input.lang);
   const required = field === 'clinical_context' && base.compactAdaptive.compact.layout === 'eight_groups'
     ? clinicalFallbackChoices(base, input.lang)
@@ -1038,6 +1205,10 @@ async function generateQuestion(base, input) {
       task;
   if (base.compactAdaptive.compact.layout === 'eight_groups') task +=
     '\nThis interview has EIGHT shared topic groups. Do not restart by body area. Ask only the current missing group and retain facts already provided; do not demand optional details as a checklist.';
+  if (isMentalSymptomQuestion(base)) task +=
+    '\nThe person selected mental wellbeing. Ask about the changes they notice in mood, stress, sleep or concentration as relevant to their report. Start with distinct everyday experiences. Avoid near-synonyms and vague labels like abnormal thoughts.';
+  if (symptomRegions.length) task +=
+    '\nPrepare the selected areas together for one screen. Write one short shared heading question and one concrete question per key in symptom_regions. Assign each option to the question for its region. Use globally distinct IDs and labels. Offer short current complaints that may coexist. Keep each choice to one concern, with no timeline, treatment or measurement bundled into it. For mental, ask about mood, stress, thinking or sleep. For whole_body, ask about general symptoms without naming a body spot.';
   if (field === 'clinical_context' && base.compactAdaptive.compact.layout === 'eight_groups') task +=
     '\nCopy ALL required_options exactly, with their supplied IDs and labels, including measured-but-cannot-remember choices. Medicine status and EACH required measurement appear in separate option sections on the SAME screen. These are closed factual statuses, not diagnoses. Actual readings are entered and confirmed inline: blood pressure top/bottom in mmHg; glucose defaults to mg/dL with a mmol/L unit selector. Do not ask the person to remember a unit. Do not ask doses or whether a reading is medically normal. Generate only the warm question wording. If only one clinical part is missing, ask ONLY that part.';
   if (field === 'timeline') task +=
@@ -1072,6 +1243,7 @@ async function generateQuestion(base, input) {
     answers: base.state.compactAssessment.answers,
     current_complaints: (base.state.compactAssessment.concerns || []).map(({ id, label, region }) => ({ id, label, region })),
     ...(adaptiveSymptomChoices ? { symptom_choices_mode: 'patient_context' } : {}),
+    ...(symptomRegions.length ? { symptom_regions: symptomRegions } : {}),
     ...(contextualImpact ? { impact_choices_mode: 'patient_context' } : {}),
     ...(field === 'character' ? { prior_detail_answers: base.state.compactAssessment.answers.filter(a => a.group === 'character').slice(-3) } : {}),
     previous_questions: base.compactAdaptive.compact.questions.map((q) => q.question),
@@ -1150,7 +1322,9 @@ async function generateQuestion(base, input) {
     input.lang === 'en'
       ? 'English only (question and all option labels)'
       : 'Tiếng Việt tự nhiên, có dấu';
-  const optionInstruction = context.numericInput
+  const optionInstruction = symptomRegions.length
+    ? 'Provide a short region_questions entry for every key in symptom_regions. Prefer two to four useful options per area. Keep Other and Unknown out of the generated groups.'
+    : context.numericInput
     ? 'Return zero ordinary numeric choices. The user enters their actual measured value; never supply example patient values or ranges.'
     : context.required_options.length
       ? 'Return exactly ALL CONTEXT.required_options, preserving every supplied ID and label. Do not add, remove, combine or paraphrase them. Their count is required and is not subject to the bounds for generated menus.'
@@ -1159,11 +1333,20 @@ async function generateQuestion(base, input) {
         : contextualImpact
           ? 'Prefer 2–6 distinct impact choices, including exactly one unaffected choice. Include impact_code in each option.'
           : 'Prefer 2–8 distinct ordinary choices. Use the number that fits the question without padding.';
-  const reviewCoverageInstruction = context.numericInput
+  const reviewCoverageInstruction = symptomRegions.length
+    ? 'Review the question and ordinary options for every group in QUESTION.symptomGroups. Use each choice’s region to evaluate it against the question in that group. Require useful coverage per region without padding. Verify that all groups ask about current concerns and every choice reports one current concern.'
+    : context.numericInput
     ? 'This is an actual measured-value question. Zero ordinary numeric choices is REQUIRED: the app provides an entry field and uncertainty escapes. Do not reject an empty menu or require invented numeric choices/ranges. Judge ordinary_answers_covered by whether the visible question asks for the actual reading, not a multiple-choice count.'
     : 'Set ordinary_answers_covered to true when the menu covers the important ordinary replies for this question. The number of options alone is not evidence of good or poor coverage.';
+  // Bounded clients do not use the check-in polling policy. The configured
+  // 9Router reviewer can take longer than the direct MedGemma budget.
+  const reviewTimeoutMs = getClinicalConfig().provider === '9router' ? 20_000 : 5_000;
+  const signal = input.useSystemQuestions
+    ? AbortSignal.timeout(prepareSet ? QUESTION_SET_BUDGET_MS : QUESTION_GENERATION_BUDGET_MS)
+    : undefined;
   let correction, rejectedQuestion;
-  for (let attempt = 0; attempt < (context.answer_contract ? 3 : 2); attempt++) {
+  for (let attempt = 0; attempt < (prepareSet || symptomRegions.length ? 1 : context.answer_contract ? 3 : 2); attempt++) {
+    reportCheckinQuestionStage('generating_questions');
     const response = await callTextAi({
       provider: 'medgemma',
       strictProvider: true,
@@ -1171,7 +1354,8 @@ async function generateQuestion(base, input) {
         process.env.CHECKIN_COMPACT_QUESTION_MODEL ||
         process.env.CHECKIN_QUESTION_MODEL ||
         'medgemma-27b-it',
-      system: generationPrompt({ field, task, lang: input.lang, contextualImpact, optionInstruction }),
+      system: generationPrompt({ field, task, lang: input.lang, contextualImpact, optionInstruction, regionalSymptoms: symptomRegions.length > 0 }) +
+        (prepareSet ? questionSetInstruction(SOURCE_CODES) : ''),
       prompt: JSON.stringify({
         CONTEXT: context,
         OPTION_ID_FORMAT:
@@ -1188,9 +1372,12 @@ async function generateQuestion(base, input) {
       }),
       jsonMode: true,
       temperature: 0.1,
-      maxTokens: ['red_flags', 'clinical_context'].includes(field) ? Math.max(950, required.length * 100) : 950,
-      timeoutMs: 10000,
+      maxTokens: prepareSet ? 2250 + Math.max(1, symptomRegions.length) * 620
+        : symptomRegions.length ? Math.max(950, symptomRegions.length * 340)
+        : ['red_flags', 'clinical_context'].includes(field) ? Math.max(950, required.length * 100) : 950,
+      timeoutMs: prepareSet ? QUESTION_SET_BUDGET_MS : 10000,
       maxRetries: 0,
+      ...(signal ? { signal } : {}),
     });
     const question = validateQuestion(response.content, field, context);
     try { rejectedQuestion = JSON.parse(response.content); } catch { rejectedQuestion = null; }
@@ -1200,6 +1387,36 @@ async function generateQuestion(base, input) {
       correction = `Rejected question for ${field}: ${mismatch || 'invalid structure, addressing or choice meaning'}. Check the rejected question against TASK. Visible options are short reports from the patient. ${field === 'timeline' ? 'Copy the supplied timeline options exactly. ' : ''}`;
       continue;
     }
+    if (prepareSet) {
+      const singleRegion = base.state.bodyLocations?.length === 1 && base.state.bodyLocations[0];
+      if (singleRegion) question.choices = question.choices.map(c => ({ ...c, region: singleRegion }));
+      const candidates = setCandidates(rejectedQuestion?.followups, question, context);
+      reportCheckinQuestionStage('reviewing_questions');
+      const result = await callTextAi({
+        provider: 'medgemma',
+        strictProvider: true,
+        model: process.env.CHECKIN_QUESTION_REVIEW_MODEL || 'medgemma-27b-it',
+        system: questionSetReviewPrompt(),
+        prompt: JSON.stringify({ CONTEXT: context, TASK: task, QUESTION: question, FOLLOWUPS: candidates }),
+        jsonMode: true,
+        temperature: 0.1,
+        maxTokens: Math.max(550, 300 + candidates.length * 50),
+        timeoutMs: QUESTION_SET_BUDGET_MS,
+        maxRetries: 0,
+        signal,
+      });
+      const verdict = JSON.parse(result.content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
+      const approved = Array.isArray(verdict.followups) ? verdict.followups : [];
+      return {
+        first: verdict.valid === true && !verdict.errors?.length
+          ? { ...question, answerContractVersion: answerContract.VERSION } : null,
+        preparedFollowups: candidates.filter(({ key, question: candidate }) => {
+          const check = approved.find(item => item?.key === key);
+          return check?.valid === true && impactOptions.impactReviewAccepted(candidate, check, impactMeaning);
+        }),
+      };
+    }
+    reportCheckinQuestionStage('reviewing_questions');
     const review = await callTextAi({
       provider: 'medgemma',
       strictProvider: true,
@@ -1222,8 +1439,9 @@ async function generateQuestion(base, input) {
       jsonMode: true,
       temperature: 0,
       maxTokens: context.answer_contract ? Math.max(800, question.choices.length * 110 + 350) : contextualImpact ? 650 : 250,
-      timeoutMs: 5000,
+      timeoutMs: reviewTimeoutMs,
       maxRetries: 0,
+      ...(signal ? { signal } : {}),
     });
     try {
       const verdict = JSON.parse(
@@ -1252,10 +1470,36 @@ async function generateQuestion(base, input) {
   return null;
 }
 
+function generateLibraryQuestionSet({ regions, lang, addressing }) {
+  const templateInput = {
+    lang, bodyLocations: regions, templateAddressing: addressing, profile: {}, healthContext: {},
+    interviewLayout: 'eight_groups', previousAnswers: [], useSystemQuestions: true,
+  };
+  return generateQuestion(getCompactNextStep(templateInput), templateInput, true);
+}
+
+async function prepareQuestionSet(base, input) {
+  const fromLibrary = await questionSetLibrary.getOrLearn(input.pool, {
+    regions: base.state.bodyLocations || [],
+    lang: input.lang,
+    addressing: getHonorifics({ ...input.profile, lang: input.lang }),
+    note: base.state.bodyLocationOther,
+  }, generateLibraryQuestionSet);
+  return fromLibrary === undefined ? generateQuestion(base, input, true) : fromLibrary;
+}
+
 async function resolveCompactQuestion(base, input) {
   const adaptive = base.compactAdaptive;
+  const useSet = input.useSystemQuestions && adaptive.compact.layout === 'eight_groups';
+  const prepareSet = useSet && base.field === 'symptoms' && !adaptive.compact.questions.length;
+  const systemQuestion = useSet && SYSTEM_QUESTION_FIELDS.has(base.field);
+  const symptomRegions = prepareSet ? regional.symptomRegions(base) : [];
+  const mentalSymptoms = isMentalSymptomQuestion(base);
+  const mentalChoices = mentalSymptoms ? getSymptomOptionsForLocation('mental', input.lang)
+    .filter(({ key }) => key !== 'insomnia')
+    .map(({ key, label }) => ({ id: key, label, region: 'mental' })) : [];
   let question = adaptive.compact.questions.find((q) => q.step === base.step);
-  if (question?.origin === 'ai' && answerContract.needsReview(question.field) &&
+  if (!useSet && question?.origin === 'ai' && answerContract.needsReview(question.field) &&
     (question.answerContractVersion !== answerContract.VERSION ||
       (question.field === 'impact' && adaptive.compact.layout === 'eight_groups' && !impactOptions.contextualImpact(question)))) {
     // Only an unanswered older menu is refreshed. Submitted wire questions
@@ -1272,24 +1516,34 @@ async function resolveCompactQuestion(base, input) {
       throw Object.assign(new Error('A checked question is not ready'), { code: 'CHECKIN_QUESTION_RETRY', statusCode: 503 });
     }
   }
-  if (
-    question?.origin === 'fallback' &&
-    question.field === 'clinical_context' &&
-    question.choices.length === 0
-  ) {
-    // Repair the unanswered status question, preserving its text, step and past answers.
-    question.choices = clinicalFallbackChoices(base, input.lang);
+  if (question?.origin === 'fallback' && question.choices.length === 0) {
+    // Repair an unanswered menu without changing the question already sent to the app.
+    if (question.field === 'clinical_context') question.choices = clinicalFallbackChoices(base, input.lang);
+    if (mentalSymptoms) question.choices = mentalChoices;
   }
   if (!question) {
-    try {
-      question = await generateQuestion(base, input);
-    } catch {
-      /* Provider failure must not lose the conversation or change provider. */
+    if (useSet && !prepareSet) question = preparedQuestion(base, input);
+    if (!useSet || prepareSet) {
+      try {
+        const generated = prepareSet ? await prepareQuestionSet(base, input) : await generateQuestion(base, input);
+        if (generated && prepareSet) {
+          adaptive.compact.preparedFollowups = generated.preparedFollowups;
+          question = generated.first;
+        } else question = generated;
+      } catch {
+        /* Provider failure must not lose the conversation or change provider. */
+      }
     }
     if (!question) {
-      // A transparent free-answer fallback; never pretend static options came from Dr7.
+      // Keep fallback questions identifiable and allow an open reply.
       const h = getHonorifics({ ...input.profile, lang: input.lang });
       const en = input.lang === 'en';
+      const regionFallback = symptomRegions.length ? regional.fallbackRegions(symptomRegions, input.lang, h) : null;
+      const singleRegion = prepareSet && base.state.bodyLocations?.length === 1 && base.state.bodyLocations[0];
+      const singleRegionChoices = singleRegion && !mentalSymptoms
+        ? getSymptomOptionsForLocation(singleRegion, input.lang).slice(0, 6)
+            .map(({ key, label }) => ({ id: key, label, region: singleRegion }))
+        : mentalChoices;
       let fallbackDetailField;
       let fallbackTargets;
       const prompts = en
@@ -1335,6 +1589,16 @@ async function resolveCompactQuestion(base, input) {
             measurements: `${h.Honorific} ghi giúp ${h.selfRef} kết quả, đơn vị và giờ đo hôm nay nhé?`,
             clarify: `${h.Honorific} muốn ghi nhận theo mô tả nào dưới đây?`,
           };
+      if (mentalSymptoms) prompts.symptoms = t('checkin.triage.question.symptoms_mental', input.lang, h);
+      if (useSet) {
+        prompts.source = en ? 'Do you remember any changes before this started?'
+          : `Trước khi thấy những biểu hiện này, ${h.honorific} có nhớ điều gì thay đổi không?`;
+        prompts.associated = en ? 'Have you noticed any other changes at the same time?'
+          : `Cùng lúc đó, ${h.honorific} còn nhận thấy điều gì khác không?`;
+      }
+      if (regionFallback) prompts.symptoms = t('checkin.triage.question.symptoms_selected', input.lang, h);
+      if (singleRegionChoices.length && singleRegion && !mentalSymptoms)
+        prompts.symptoms = regional.regionQuestion(singleRegion, input.lang, h);
       if (base.coverageGoal?.clinicalParts?.length === 1)
         prompts.clinical_context =
           base.coverageGoal.clinicalParts[0] === 'medication_today'
@@ -1402,7 +1666,8 @@ async function resolveCompactQuestion(base, input) {
                 !(base.field === 'character' && adaptive.compact.layout === 'eight_groups')
               ? `${en ? 'About' : 'Về'} ${labels.join(', ')}: ${prompts[base.field]}`
               : prompts[base.field],
-        origin: 'fallback',
+        origin: systemQuestion ? 'system' : 'fallback',
+        ...(regionFallback ? { symptomGroups: regionFallback.symptomGroups } : {}),
         ...(fallbackDetailField ? { answerDetailField: fallbackDetailField } : {}),
         ...(fallbackTargets ? { requestedTargets: fallbackTargets } : {}),
         choices: ['red_flags', 'clarify'].includes(base.field)
@@ -1411,10 +1676,17 @@ async function resolveCompactQuestion(base, input) {
             ? clinicalFallbackChoices(base, input.lang)
             : base.field === 'timeline'
               ? timelineChoices(base.coverageGoal.timelineFields || [], input.lang)
-            : [],
+              : regionFallback?.choices || (useSet && ['impact', 'source', 'associated'].includes(base.field)
+                ? standardChoices(base.field, base.state, en) : singleRegionChoices),
       };
+      if (useSet && base.field === 'impact') question.impactChoicesMode = 'patient_context';
       if (base.warningBatch?.index > 1 && !base.warningBatch.clarification)
         question.question = warningContinuationQuestion(base.warningBatch, h, input.lang);
+    }
+    if (prepareSet) {
+      question.preparedDetailIds = question.choices.filter(choice => regional.fallbackDetail(choice.label, input.lang) ||
+        adaptive.compact.preparedFollowups?.some(item => item.key === `character:${choice.id}` &&
+          item.symptom === choice.label)).map(choice => choice.id);
     }
     question.step = base.step;
     if (base.coverageGoal)
@@ -1429,6 +1701,7 @@ async function resolveCompactQuestion(base, input) {
         requiredCodes: base.coverageGoal.requiredCodes,
         timelineFields: base.coverageGoal.timelineFields,
         layout: adaptive.compact.layout,
+        ...(prepareSet ? { preparedIntake: true } : {}),
       });
     if (base.coverageGoal?.measurementTypes)
       question.measurementTypes = base.coverageGoal.measurementTypes;
@@ -1472,6 +1745,12 @@ async function resolveCompactQuestion(base, input) {
       optionsGrouped.push({ key: 'other', label: en ? 'Another answer' : 'Câu trả lời khác', icon: '', items: [unknown, other] });
     }
   }
+  if (question.symptomGroups?.length) optionsGrouped = [
+    ...question.symptomGroups.map(({ key, label }) => ({
+      key, label, icon: '', items: question.choices.filter(choice => choice.region === key).map(choice => choice.label),
+    })),
+    { key: 'other', label: '', icon: '', items: [unknown, other] },
+  ];
   const measurementInputs = (question.measurementTypes || [])
     .filter((type) => ['huyet_ap', 'duong_huyet'].includes(type))
     .filter(() => ['clinical_context', 'measurements'].includes(base.field))

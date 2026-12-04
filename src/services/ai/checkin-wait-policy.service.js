@@ -11,6 +11,14 @@ function checkinAiWaitEnabled() {
   return Boolean(context.getStore());
 }
 
+function reportCheckinQuestionStage(stage) {
+  context.getStore()?.reportQuestionStage?.(stage);
+}
+
+function checkinAiWaitSignal() {
+  return context.getStore()?.signal;
+}
+
 function isAiTimeout(error) {
   return ['AbortError', 'TimeoutError', 'RequestTimeoutError'].includes(error?.name) ||
     ['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(error?.code) ||
@@ -23,24 +31,26 @@ function isAiTimeout(error) {
 async function waitForCheckinAi(options, invoke) {
   const state = context.getStore();
   if (!state) return invoke(options);
+  const signal = options.signal ? AbortSignal.any([state.signal, options.signal]) : state.signal;
+  const timeoutMs = Math.max(CHECKIN_AI_ATTEMPT_MS, options.timeoutMs || 0);
   let attempt = 0;
   for (;;) {
-    state.signal.throwIfAborted();
+    signal.throwIfAborted();
     await state.assertActive();
     try {
-      const result = await invoke({ ...options, timeoutMs: CHECKIN_AI_ATTEMPT_MS, maxRetries: 0, signal: state.signal });
-      state.signal.throwIfAborted();
+      const result = await invoke({ ...options, timeoutMs, maxRetries: 0, signal });
+      signal.throwIfAborted();
       return result;
     } catch (error) {
-      state.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (!isAiTimeout(error)) throw error;
-      logger.warn('checkin.ai_wait_retry', { attempt: ++attempt, model: options.model || 'default', timeoutMs: CHECKIN_AI_ATTEMPT_MS });
-      await delay(Math.min(5000, attempt * 1000), undefined, { signal: state.signal });
+      logger.warn('checkin.ai_wait_retry', { attempt: ++attempt, model: options.model || 'default', timeoutMs });
+      await delay(Math.min(5000, attempt * 1000), undefined, { signal });
     }
   }
 }
 
-async function withCheckinAiWait(work, assertActive) {
+async function withCheckinAiWait(work, assertActive, reportQuestionStage) {
   const controller = new AbortController();
   let checking = false;
   const check = async () => {
@@ -62,7 +72,7 @@ async function withCheckinAiWait(work, assertActive) {
   }, 10000);
   timer.unref?.();
   try {
-    return await context.run({ signal: controller.signal, assertActive: check }, async () => {
+    return await context.run({ signal: controller.signal, assertActive: check, reportQuestionStage }, async () => {
       await check();
       const result = await work();
       await check();
@@ -73,4 +83,4 @@ async function withCheckinAiWait(work, assertActive) {
   }
 }
 
-module.exports = { CHECKIN_AI_ATTEMPT_MS, checkinAiWaitEnabled, isAiTimeout, waitForCheckinAi, withCheckinAiWait };
+module.exports = { CHECKIN_AI_ATTEMPT_MS, checkinAiWaitEnabled, checkinAiWaitSignal, isAiTimeout, reportCheckinQuestionStage, waitForCheckinAi, withCheckinAiWait };

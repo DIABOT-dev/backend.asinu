@@ -266,6 +266,19 @@ test('unavailable optional sources do not break a check-in and are explicitly ma
   expect(result.markdown).toContain('Đau đầu từ sáng nay');
 });
 
+test('selected areas prioritize relevant older notes from the same patient', async () => {
+  const data = input();
+  data.session.body_locations = ['mental'];
+  const notes = ['Nốt bầm ở chân', 'Đau bụng nhẹ', 'Tê tay chân', 'Đau đầu vào buổi sáng', 'Khó ngủ giữa đêm']
+    .map((content, index) => ({ id: index + 1, user_id: 7, content, source_table: 'user_memories' }));
+  const pool = { query: async sql => ({ rows: sql.includes('FROM user_memories') ? notes : [] }) };
+  const { markdown } = await buildPatientContext(pool, 7, data);
+  expect(markdown).toContain('Khó ngủ giữa đêm');
+  expect(markdown).not.toContain('Đau đầu vào buổi sáng');
+  expect(markdown.indexOf('Khó ngủ giữa đêm')).toBeLessThan(markdown.indexOf('Nốt bầm ở chân'));
+  expect(markdown).toContain('ai_memory_unverified_not_current_fact');
+});
+
 test.each(['vi', 'en'])(
   'the actual Dr7 question receives this context without importing historical symptoms into the coverage ledger (%s)',
   async (lang) => {

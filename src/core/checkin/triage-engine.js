@@ -217,7 +217,7 @@ function buildState(previousAnswers = [], profile = {}, healthContext = {}, cont
   let newSymptomPending = false;
 
   const addComplaints = (value, current = false) => {
-    const found = complaintsOf(value);
+    const found = complaintsOf(value, context.complaintMapping);
     for (const complaint of found) {
       if (!complaints.some((item) => item.text.toLowerCase() === complaint.text.toLowerCase()))
         complaints.push(complaint);

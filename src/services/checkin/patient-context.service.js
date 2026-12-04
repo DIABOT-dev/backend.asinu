@@ -2,6 +2,7 @@
 
 const { getHonorifics, getUserAge } = require('../../lib/honorifics');
 const { isUnknown, textOf } = require('../../core/checkin/triage-facts');
+const { getSymptomsForLocation } = require('./body-location');
 
 const VERSION = 1;
 const MAX_CHARACTERS = 14000;
@@ -362,6 +363,20 @@ async function buildPatientContext(pool, userId, input) {
   const owner = ownerId(userId);
   assertOwner(input.session, owner);
   assertOwner(input.profile, owner, 'uid');
+  const locations = Array.isArray(input.session?.body_locations)
+    ? input.session.body_locations
+    : [input.session?.body_location].filter(Boolean);
+  const phrase = (value) => ` ${clean(value, 2000).toLocaleLowerCase().replace(/[^\p{L}\p{N}\p{M}]+/gu, ' ').trim()} `;
+  const focus = [...new Set(locations.flatMap(location => [
+    ...getSymptomsForLocation(location, 'vi'),
+    ...getSymptomsForLocation(location, 'en'),
+  ]).map(phrase))];
+  const memoryLimit = focus.length ? 16 : 4;
+  const relevantFirst = (rows) => rows.map((row) => {
+    assertOwner(row, owner);
+    const content = phrase(row.content);
+    return { row, relevant: focus.some(term => content.includes(term)) };
+  }).sort((a, b) => Number(b.relevant) - Number(a.relevant)).slice(0, 4).map(({ row }) => row);
   const unavailable = [];
   const read = async (source, sql) => {
     try {
@@ -374,11 +389,11 @@ async function buildPatientContext(pool, userId, input) {
   const [chat, agent, medicines] = await Promise.all([
     read(
       'user_memories',
-      `SELECT id, user_id, content, category, updated_at, 'user_memories' AS source_table FROM user_memories WHERE user_id=$1 ORDER BY updated_at DESC LIMIT 4`
+      `SELECT id, user_id, content, category, updated_at, 'user_memories' AS source_table FROM user_memories WHERE user_id=$1 ORDER BY updated_at DESC LIMIT ${memoryLimit}`
     ),
     read(
       'agent_checkin_memory',
-      `SELECT id, user_id, content, memory_type AS category, source AS generated_by, confidence, updated_at, 'agent_checkin_memory' AS source_table FROM agent_checkin_memory WHERE user_id=$1 AND is_active=TRUE AND (expires_at IS NULL OR expires_at>NOW()) ORDER BY updated_at DESC LIMIT 4`
+      `SELECT id, user_id, content, memory_type AS category, source AS generated_by, confidence, updated_at, 'agent_checkin_memory' AS source_table FROM agent_checkin_memory WHERE user_id=$1 AND is_active=TRUE AND (expires_at IS NULL OR expires_at>NOW()) ORDER BY updated_at DESC LIMIT ${memoryLimit}`
     ),
     read(
       'med_items',
@@ -388,7 +403,7 @@ async function buildPatientContext(pool, userId, input) {
   return renderPatientContext({
     ...input,
     userId: owner,
-    memories: [...chat, ...agent],
+    memories: [...relevantFirst(chat), ...relevantFirst(agent)],
     medicines,
     unavailable,
   });

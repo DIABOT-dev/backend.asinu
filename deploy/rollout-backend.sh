@@ -50,18 +50,42 @@ else
 fi
 "${runtime_compose[@]}" config --quiet
 "${migration_compose[@]}" config --quiet
+runtime_base=("${runtime_compose[@]}")
+embedding=0
+previous_embedding=""
+if [ -n "${ASINU_CHECKIN_EMBEDDING_IMAGE:-}" ]; then
+  embedding=1
+  export ASINU_CHECKIN_EMBEDDING_IMAGE
+  runtime_compose+=(-f docker-compose.checkin-embedding.yml)
+  "${runtime_compose[@]}" config --quiet
+  previous_embedding="$(docker inspect --format '{{.Config.Image}}' asinu-checkin-embedding 2>/dev/null || true)"
+  printf 'previous_embedding=%s\ntarget_embedding=%s\n' "$previous_embedding" "$ASINU_CHECKIN_EMBEDDING_IMAGE" >> ".deploy-history/${release_stamp}.images"
+  "${runtime_compose[@]}" pull asinu-checkin-embedding
+fi
 "${runtime_compose[@]}" pull asinu-backend
 "${migration_compose[@]}" pull asinu-migrate
 "${migration_compose[@]}" run --rm --no-deps asinu-migrate </dev/null
+if [ -n "$previous_embedding" ]; then
+  "${runtime_compose[@]}" stop asinu-checkin-embedding
+fi
 "${runtime_compose[@]}" up -d --no-deps asinu-backend
+embedding_started=1
+if [ "$embedding" -eq 1 ] &&
+   ! "${runtime_compose[@]}" up -d --no-deps --force-recreate asinu-checkin-embedding; then
+  embedding_started=0
+fi
 healthy=0
-for _ in $(seq 1 45); do
-  if curl -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/readyz" >/dev/null; then
-    healthy=1
-    break
-  fi
-  sleep 2
-done
+if [ "$embedding_started" -eq 1 ]; then
+  for _ in $(seq 1 45); do
+    if curl -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:${HOST_PORT}/api/readyz" >/dev/null &&
+       { [ "$embedding" -eq 0 ] ||
+         docker exec asinu-backend wget -qT 3 -O /dev/null http://127.0.0.1:3312/healthz; }; then
+      healthy=1
+      break
+    fi
+    sleep 2
+  done
+fi
 if [ "$healthy" -eq 1 ]; then
   if ! docker exec asinu-backend node -e '
     const { createPool } = require("./src/lib/db");
@@ -78,25 +102,43 @@ if [ "$healthy" -eq 1 ]; then
         }
         const sequence = await pool.query("SELECT has_sequence_privilege(current_user,$1,$2) AS allowed", ["public.crm_operational_event_sequence", "USAGE"]);
         if (!sequence.rows[0].allowed) throw new Error("CRM outbox sequence is not ready");
+        if (process.argv[1] === "1") {
+          const check = await pool.query("SELECT to_regclass($1) IS NOT NULL AS present, has_table_privilege(current_user,$1,$2) AS can_read, has_table_privilege(current_user,$1,$3) AS can_insert", ["public.checkin_question_sets", "SELECT", "INSERT"]);
+          const flag = process.env.CHECKIN_COMPACT_INTERVIEW_ENABLED === "true";
+          console.log(JSON.stringify({ checkin_question_set_schema: check.rows[0], compact_enabled: flag }));
+          if (!check.rows[0].present || !check.rows[0].can_read || !check.rows[0].can_insert || !flag)
+            throw new Error("Check-in question library is not ready");
+        }
       } finally { await pool.end(); }
-    })().catch(() => { console.error("Cancellation schema verification failed"); process.exitCode = 1; });
-  '; then
+    })().catch(() => { console.error("Runtime schema or check-in configuration verification failed"); process.exitCode = 1; });
+  ' "$embedding"; then
     healthy=0
   fi
 fi
 if [ "$healthy" -ne 1 ]; then
   docker inspect asinu-backend --format 'Backend status={{.State.Status}}'
+  if [ "$embedding" -eq 1 ]; then
+    "${runtime_compose[@]}" stop asinu-checkin-embedding || true
+  fi
   if [ "$json_mode" -eq 1 ]; then
     printf '{"services":{"asinu-backend":{"image":"%s"}}}\n' "$previous_image" > "$runtime_override"
   else
     export ASINU_BACKEND_IMAGE="$previous_image"
   fi
-  "${runtime_compose[@]}" up -d --no-deps asinu-backend
+  "${runtime_base[@]}" up -d --no-deps asinu-backend
+  if [ "$embedding" -eq 1 ]; then
+    if [ -n "$previous_embedding" ]; then
+      export ASINU_CHECKIN_EMBEDDING_IMAGE="$previous_embedding"
+      "${runtime_compose[@]}" up -d --no-deps --force-recreate asinu-checkin-embedding
+    else
+      "${runtime_compose[@]}" rm -f asinu-checkin-embedding || true
+    fi
+  fi
   echo 'Previous backend image restored.' >&2
   exit 1
 fi
 if [ "$json_mode" -eq 1 ]; then
-  # Persist only the verified image pin, preserving credentials, mounts and flags.
+  # Persist the verified image and check-in release flag in the private configuration.
   python3 - <<'PYIMAGE'
 import json, os, tempfile
 from pathlib import Path
@@ -104,6 +146,14 @@ for filename, service in [('runtime.compose.json','asinu-backend'),('migration.c
     target=Path(filename)
     config=json.loads(target.read_text())
     config['services'][service]['image']=os.environ['ASINU_BACKEND_IMAGE']
+    if service=='asinu-backend' and os.environ.get('ASINU_CHECKIN_EMBEDDING_IMAGE'):
+        key='CHECKIN_COMPACT_INTERVIEW_ENABLED'
+        environment=config['services'][service].setdefault('environment', {})
+        if isinstance(environment, list):
+            environment[:] = [value for value in environment if value.split('=', 1)[0] != key]
+            environment.append(key+'=true')
+        else:
+            environment[key]='true'
     descriptor, temporary=tempfile.mkstemp(prefix='.verified-image-',dir='.')
     try:
         with os.fdopen(descriptor,'w') as output:
@@ -115,3 +165,6 @@ for filename, service in [('runtime.compose.json','asinu-backend'),('migration.c
 PYIMAGE
 fi
 printf 'Verified backend image: %s\n' "$ASINU_BACKEND_IMAGE"
+if [ "$embedding" -eq 1 ]; then
+  printf 'Verified check-in embedding image: %s\n' "$ASINU_CHECKIN_EMBEDDING_IMAGE"
+fi

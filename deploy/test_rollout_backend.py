@@ -9,7 +9,7 @@ SCRIPT = Path(__file__).with_name('rollout-backend.sh').resolve()
 
 
 class RolloutTests(unittest.TestCase):
-    def run_fixture(self, json_mode=True, failure=''):
+    def run_fixture(self, json_mode=True, failure='', embedding=False):
         with tempfile.TemporaryDirectory(prefix='asinu-rollout-') as directory:
             root = Path(directory)
             commands = root / 'bin'
@@ -50,6 +50,7 @@ if name=='seq':print(1)
                 'STACK_DIR': str(root), 'ASINU_BACKEND_IMAGE': 'new-image:verified',
                 'GHCR_USER': 'fixture', 'GHCR_TOKEN': 'fixture-token', 'HOST_PORT': '3300',
                 'DEPLOY_ENV': 'prod', 'TEST_TRACE': str(trace), 'TEST_FAILURE': failure,
+                'ASINU_CHECKIN_EMBEDDING_IMAGE': 'new-embedding:verified' if embedding else '',
             }, capture_output=True, text=True, timeout=20)
             calls = [json.loads(line) for line in trace.read_text().splitlines()]
             runtime = json.loads((root / 'runtime.compose.json').read_text()) if json_mode else None
@@ -88,6 +89,27 @@ if name=='seq':print(1)
         self.assertEqual(len([call for call in calls if 'up' in call]), 2)
         self.assertEqual(runtime['services']['asinu-backend']['image'], 'old-image:verified')
         self.assertEqual(overrides[0]['services']['asinu-backend']['image'], 'old-image:verified')
+
+    def test_embedding_starts_after_migration_and_backend_and_enables_compact_checkin(self):
+        result, calls, runtime, _ = self.run_fixture(embedding=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        migration = next(i for i, call in enumerate(calls) if 'run' in call and 'asinu-migrate' in call)
+        api = next(i for i, call in enumerate(calls) if 'up' in call and call[-1] == 'asinu-backend')
+        embedding = next(i for i, call in enumerate(calls) if 'up' in call and call[-1] == 'asinu-checkin-embedding')
+        self.assertLess(migration, api)
+        self.assertLess(api, embedding)
+        self.assertIn('docker-compose.checkin-embedding.yml', calls[embedding])
+        self.assertTrue(any('http://127.0.0.1:3312/healthz' in call for call in calls))
+        self.assertEqual(runtime['services']['asinu-backend']['environment']['CHECKIN_COMPACT_INTERVIEW_ENABLED'], 'true')
+
+    def test_failed_embedding_health_restores_backend_without_new_flag(self):
+        result, calls, runtime, _ = self.run_fixture(failure='schema', embedding=True)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        restored = [call for call in calls if 'up' in call and call[-1] == 'asinu-backend'][-1]
+        self.assertNotIn('docker-compose.checkin-embedding.yml', restored)
+        service = runtime['services']['asinu-backend']
+        self.assertEqual(service['image'], 'old-image:verified')
+        self.assertNotIn('CHECKIN_COMPACT_INTERVIEW_ENABLED', service['environment'])
 
 
 if __name__ == '__main__':

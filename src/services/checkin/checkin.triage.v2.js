@@ -236,6 +236,12 @@ async function getNextTriageQuestion(input) {
     return formatEmergencyResult(emergency, assessmentProfile, lang);
   }
 
+  const prepareCompact = () => prepareCompactInterview({ ...engineInput, previousAnswers: answersWithSteps, adaptiveState });
+  // The keyword check above can return immediately. The reviewed extraction
+  // and the secondary safety classifier both read the same submitted reply.
+  const compactPreparation = compactInterview && input.useSystemQuestions && answersWithSteps.length && engineResult.action !== 'conclude'
+    ? prepareCompact().then(result => ({ result }), error => ({ error })) : null;
+
   // 2b. AI safety classifier. Re-evaluate the first symptom on each request;
   // the provider layer caches it, while the safety hint remains available when
   // the later request reaches a conclusion.
@@ -251,7 +257,9 @@ async function getNextTriageQuestion(input) {
   if (symptomText) {
     if (symptomText && symptomText.length >= 2) {
       try {
-        const safety = await classifySymptomSeverity(symptomText, assessmentProfile);
+        const safety = compactInterview && input.useSystemQuestions
+          ? await classifySymptomSeverity(symptomText, assessmentProfile, { bounded: true })
+          : await classifySymptomSeverity(symptomText, assessmentProfile);
         if (safety.severity === 'emergency') {
           // Bypass triage, conclude ngay với severity='emergency' (giữ nguyên,
           // không downgrade về 'high' như trước — emergency là level cao nhất
@@ -310,7 +318,11 @@ async function getNextTriageQuestion(input) {
     }
   }
   if (compactInterview) {
-    engineResult = await prepareCompactInterview({ ...engineInput, previousAnswers: answersWithSteps, adaptiveState });
+    if (compactPreparation) {
+      const { result, error } = await compactPreparation;
+      if (error) throw error;
+      engineResult = result;
+    } else engineResult = await prepareCompact();
   }
   engineResult.state.adaptiveAnswers = compactInterview ? [] : adaptiveFacts(adaptive, answersWithSteps);
   if (!compactInterview && (adaptive.sources.some(source => ['fallback', 'capacity'].includes(source.status)) ||
@@ -389,7 +401,10 @@ async function getNextTriageQuestion(input) {
   // Safety checks above run before the clinical provider generates a question.
   // Questions are persisted with the same encrypted phase state as old interviews.
   if (compactInterview) {
-    return resolveCompactQuestion(engineResult, { profile: normalizedProfile, healthContext: normalizedHC, lang });
+    return resolveCompactQuestion(engineResult, {
+      profile: normalizedProfile, healthContext: normalizedHC, lang, useSystemQuestions: input.useSystemQuestions,
+      pool: input.pool,
+    });
   }
 
   // 5. If options empty for associated/red_flags/cause → AI generates mapping

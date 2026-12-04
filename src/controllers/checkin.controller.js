@@ -190,6 +190,7 @@ async function triageHandler(pool, req, res) {
     return res.status(400).json({ ok: false, error: t('error.invalid_params', getLang(req)) });
   }
   try {
+    let progress;
     const pending = checkinService.processTriageStep(
       pool,
       req.user.id,
@@ -203,6 +204,7 @@ async function triageHandler(pool, req, res) {
         interviewLayout: interview_layout,
         phaseId: phase_id,
         waitForAi: wait_for_ai === true,
+        observeProgress: (current) => { progress = current; },
       }
     );
     // The service deduplicates the same user/phase/answer request. Reply before
@@ -217,7 +219,9 @@ async function triageHandler(pool, req, res) {
     } finally {
       clearTimeout(timer);
     }
-    if (result === waiting) return res.status(202).json({ ok: true, processing: true });
+    if (result === waiting) return res.status(202).json({
+      ok: true, processing: true, ...(progress?.stage ? { stage: progress.stage } : {}),
+    });
     return res.json({ ok: true, ...result });
   } catch (err) {
     if (err.code === 'CHECKIN_QUESTION_RETRY')

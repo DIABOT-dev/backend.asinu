@@ -123,3 +123,39 @@ jobs:
           tags: asinu-backend:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Build check-in embedding image
+        uses: docker/build-push-action@v7
+        with:
+          context: scripts/checkin-embedding
+          load: true
+          tags: asinu-checkin-embedding:ci
+          cache-from: type=gha,scope=checkin-embedding
+          cache-to: type=gha,scope=checkin-embedding,mode=max
+
+      - name: Verify Vietnamese embedding ranking
+        run: |
+          set -eu
+          docker run -d --rm --name checkin-embedding-ci asinu-checkin-embedding:ci
+          trap 'docker stop checkin-embedding-ci >/dev/null 2>&1 || true' EXIT
+          docker exec -i checkin-embedding-ci python - <<'PY'
+          import json, time
+          from urllib.request import Request, urlopen
+          payload = {"query": "Nhức ở thái dương", "candidates": [
+              "Đầy bụng sau khi ăn", "Đau đầu vùng thái dương", "Ngứa và nổi mẩn trên da",
+          ]}
+          request = Request("http://127.0.0.1:3312/rank", data=json.dumps(payload).encode(),
+                            headers={"Content-Type": "application/json"})
+          for attempt in range(30):
+              try:
+                  with urlopen(request, timeout=3) as response:
+                      order = json.load(response)["order"]
+                  break
+              except OSError:
+                  if attempt == 29:
+                      raise
+                  time.sleep(1)
+          if sorted(order) != [0, 1, 2] or order[0] != 1:
+              raise RuntimeError("Unexpected Vietnamese ranking")
+          print("Vietnamese embedding ranking verified")
+          PY

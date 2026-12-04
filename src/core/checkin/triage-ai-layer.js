@@ -418,7 +418,7 @@ const _severityCache = new Map();
  * @param {object} profile - { age, medical_conditions[] }
  * @returns {Promise<{severity: 'emergency'|'urgent'|'moderate'|'mild'|'unknown', reason?: string, needsFamilyAlert: boolean, needsDoctor: boolean}>}
  */
-async function classifySymptomSeverity(symptom, profile = {}) {
+async function classifySymptomSeverity(symptom, profile = {}, { bounded = false } = {}) {
   if (!symptom) return { severity: 'mild', needsFamilyAlert: false, needsDoctor: false };
 
   const conditions = (profile.medical_conditions || []).join(', ') || 'không';
@@ -456,6 +456,7 @@ QUY TẮC AN TOÀN:
 
 CHỈ JSON.`;
 
+  const timeoutMs = 3000;
   try {
     const response = await callTextAi({
       provider: 'medgemma',
@@ -463,8 +464,11 @@ CHỈ JSON.`;
       prompt,
       maxTokens: 200,
       temperature: 0.1,
-      timeoutMs: 3000,
+      timeoutMs,
       maxRetries: 0,
+      // The polling policy only extends the interview's AI calls. Use the
+      // classifier's own budget when it is on the question navigation path.
+      ...(bounded ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     });
 
     const raw = response.content;

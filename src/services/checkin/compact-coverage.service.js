@@ -658,7 +658,7 @@ async function extractAnswer(context, attempt = 0, correction = null) {
       prompt: JSON.stringify({
         CONTEXT: context,
         ANSWER_INTERPRETATION:
-          'Read the entire final answer, including any quick replies and the typed or spoken explanation. The explanation may add facts, narrow a choice, or explicitly correct it. Keep the facts that still apply. For a clear correction, record the corrected statement with a quote that includes the correction. If it is unclear which report applies, preserve the uncertainty for clarification. Do not make a person restate a clear answer using an offered label.',
+          'Read the entire final answer, including any quick replies and the typed or spoken explanation. Use offered_choice_regions to attribute picked labels when present. The explanation may add facts, narrow a choice, or explicitly correct it. Keep the facts that still apply. For a clear correction, record the corrected statement with a quote that includes the correction. If it is unclear which report applies, preserve the uncertainty for clarification. Do not make a person restate a clear answer using an offered label.',
         ...(context.eight_group_interview ? { INTERVIEW_POLICY:
           'Eight shared topic groups, not a questionnaire per complaint. detail_fields/requested_details are RECOMMENDED details, not mandatory. Prioritize one or two useful missing details per complaint; keep ALL explicitly supplied facts. Character/location/actual relevant measurements are core. If a supplemental pattern/episode duration/aggravating/actions detail MUST change urgency or the next action, add required_details:[{field,purpose:"urgency"|"next_action",reason:"specific decision this answer changes",quote:"exact current symptom quote"}] on that new_concern or requested_details item. Most ordinary complaints need NO required_details. Generic better understanding/personalization is not a blocking reason. Do not request all possible details. For associated changes, fever, poor appetite, sleep, stool or urine context is a global answer, not automatically a new chief complaint. Add a new_concern only when an explicitly reported distinct problem needs its own assessment. In a bundled detail answer, attribute facts only to the named complaint. For timeline, extract onset and progression independently for each named symptom, never apply one timeline across different symptoms unless explicitly shared.' } : {}),
         CURRENT_ANSWER_INDEX: context.answer_index,
@@ -813,10 +813,15 @@ function directAnswer(coverage, question, answer, index) {
   if (field === 'symptoms') {
     // A quick reply in a mixed answer may be qualified or withdrawn by the
     // rest of the patient's sentence. Let reviewed extraction read it whole.
-    if (offered) choices.forEach((c) =>
-      addConcern(coverage, c.label, { answerIndex: index, quote: c.label }, c.region || null));
+    if (offered) choices.forEach((c) => {
+      const details = question.preparedDetailIds && !question.preparedDetailIds.includes(c.id) ? [] : undefined;
+      addConcern(coverage, c.label, { answerIndex: index, quote: c.label }, c.region || null, details);
+    });
     if (unknown) coverage.global.symptoms = fact(value, 'unknown', index);
-    return false; // Initial extraction also recovers facts supplied up front.
+    // Region choices already identify one concern and its owner per label.
+    // A typed or spoken addition still goes through reviewed extraction.
+    return unknown || (offered && choices.length > 0 &&
+      (question.preparedIntake || question.origin === 'fallback' || Boolean(question.symptomGroups?.length)));
   }
   if (field === 'clinical_context') {
     for (const part of question.clinicalParts || ['medication_today', 'measurements_today']) {
@@ -1000,6 +1005,9 @@ async function refreshCoverage(compact, input) {
         field: question.field,
         targets: question.targets || [],
         offered_choices: question.choices.map(({ label }) => label),
+        ...(question.symptomGroups?.length ? {
+          offered_choice_regions: question.choices.map(({ label, region }) => ({ label, region })),
+        } : {}),
         lang: input.lang,
         locations: input.bodyLocations || [],
         exact_location: input.bodyLocationOther || '',

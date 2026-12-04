@@ -606,17 +606,24 @@ async function processTriageStep(
   options = {}
 ) {
   const key = `${userId}:${checkinId}:${triageFingerprint(previousAnswers, requestLang)}:${options.conclusionFormat || 'structured'}:${options.assessmentVersion || 'legacy'}:${options.adaptiveQuestions === true ? 'adaptive' : 'fixed'}:${options.phaseId || 'unscoped'}:${options.waitForAi === true ? 'waiting' : 'bounded'}`;
-  if (triageRequests.has(key)) return triageRequests.get(key);
+  const existing = triageRequests.get(key);
+  if (existing) {
+    options.observeProgress?.(existing.progress);
+    return existing.pending;
+  }
   const waitingPhase = options.waitForAi === true ? `${userId}:${checkinId}:${options.phaseId || 'unscoped'}` : null;
   if (waitingPhase && waitingTriagePhases.has(waitingPhase))
     throw Object.assign(new Error('Another answer is being processed for this phase'), { code: 'TRIAGE_CHANGED', statusCode: 409 });
+  const progress = {};
+  options.observeProgress?.(progress);
   const pending = processTriageStepOnce(
     pool,
     userId,
     checkinId,
     previousAnswers,
     requestLang,
-    options
+    options,
+    progress
   ).then(async (result) => {
     if (result.isDone && result.conclusionVersion === 2 && result.severity !== 'emergency') {
       // Derive speech from the saved visible result even when it was created by
@@ -635,12 +642,12 @@ async function processTriageStep(
     }
     return result;
   });
-  triageRequests.set(key, pending);
+  triageRequests.set(key, { pending, progress });
   if (waitingPhase) waitingTriagePhases.set(waitingPhase, pending);
   try {
     return await pending;
   } finally {
-    if (triageRequests.get(key) === pending) triageRequests.delete(key);
+    if (triageRequests.get(key)?.pending === pending) triageRequests.delete(key);
     if (waitingPhase && waitingTriagePhases.get(waitingPhase) === pending) waitingTriagePhases.delete(waitingPhase);
   }
 }
@@ -651,7 +658,8 @@ async function processTriageStepOnce(
   checkinId,
   previousAnswers,
   requestLang = null,
-  options = {}
+  options,
+  progress
 ) {
   const { rows } = await pool.query(
     `SELECT * FROM health_checkins WHERE id = $1 AND user_id = $2`,
@@ -763,6 +771,7 @@ async function processTriageStepOnce(
       conclusionFormat: options.conclusionFormat,
       assessmentVersion,
       interviewLayout: options.interviewLayout,
+      useSystemQuestions: options.waitForAi === true,
       previousAnswers,
       previousSessionSummary: session.triage_summary || null,
       previousTriageMessages: prevTriageMessages,
@@ -789,7 +798,7 @@ async function processTriageStepOnce(
       );
       if (!active.rows[0] || phaseIdOf(active.rows[0]) !== currentPhaseId)
         throw Object.assign(new Error('Check-in phase changed'), { code: 'TRIAGE_CHANGED', statusCode: 409 });
-    })
+    }, (stage) => { progress.stage = stage; })
     : generateNext());
 
   const nextAdaptive = result._adaptiveState || adaptiveState;

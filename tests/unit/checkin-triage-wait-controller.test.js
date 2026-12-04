@@ -37,3 +37,31 @@ test('changed phase and invalid options retain their error response, rather than
   expect(invalid.statusCode).toBe(400);
   expect(service.processTriageStep).toHaveBeenCalledTimes(1);
 });
+
+test('polling exposes the live generation and review stages before the accepted question', async () => {
+  let release;
+  const operation = new Promise(resolve => { release = resolve; });
+  const progress = { stage: 'generating_questions' };
+  service.processTriageStep.mockImplementation((pool, userId, checkinId, answers, lang, options) => {
+    options.observeProgress(progress);
+    return operation;
+  });
+  const first = response();
+  const generating = triageHandler({}, request(), first);
+  await jest.advanceTimersByTimeAsync(8000);
+  await generating;
+  expect(first.json).toHaveBeenCalledWith({ ok: true, processing: true, stage: 'generating_questions' });
+
+  const second = response();
+  const reviewing = triageHandler({}, request(), second);
+  progress.stage = 'reviewing_questions';
+  await jest.advanceTimersByTimeAsync(8000);
+  await reviewing;
+  expect(second.json).toHaveBeenCalledWith({ ok: true, processing: true, stage: 'reviewing_questions' });
+
+  const last = response();
+  const completed = triageHandler({}, request(), last);
+  release({ question: 'Synthetic accepted question' });
+  await completed;
+  expect(last.json).toHaveBeenCalledWith({ ok: true, question: 'Synthetic accepted question' });
+});

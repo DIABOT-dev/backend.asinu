@@ -88,7 +88,7 @@ function onsetOf(value) {
   );
 }
 
-function complaintsOf(value) {
+function complaintsOf(value, mappingOptions) {
   const complaints = [];
   for (const part of affirmativeParts(value)) {
     if (
@@ -109,7 +109,7 @@ function complaintsOf(value) {
     )
       continue;
     const normalized = normalizeSymptomForEngine(normalizeAnswer(part));
-    const resolved = resolveComplaint(String(normalized));
+    const resolved = resolveComplaint(String(normalized), mappingOptions);
     // Keep an unknown complaint verbatim; it must not turn into a diagnosis
     // or be discarded merely because it isn't in the mapping dictionary.
     const text = part

@@ -2,6 +2,7 @@
 
 const { createHash, randomUUID } = require('node:crypto');
 const { callTextAi } = require('../ai/ai.service');
+const { reportCheckinQuestionStage } = require('../ai/checkin-wait-policy.service');
 const { PATIENT_CONTEXT_POLICY } = require('./patient-context.service');
 const {
   encryptHealthField,
@@ -264,6 +265,7 @@ If options contain numbers, provide ranges in the same order: {"min":null|number
 ${context.patient_context_markdown ? PATIENT_CONTEXT_POLICY : ''}`;
   let rejected = null;
   for (let attempt = 0; attempt < 2; attempt++) {
+    reportCheckinQuestionStage('generating_questions');
     const response = await callTextAi({
       provider: 'medgemma',
       model: process.env.CHECKIN_QUESTION_MODEL || undefined,
@@ -299,6 +301,7 @@ ${context.patient_context_markdown ? PATIENT_CONTEXT_POLICY : ''}`;
       continue;
     }
     if (!validated.length) return validated;
+    reportCheckinQuestionStage('reviewing_questions');
     const review = await callTextAi({
       // Independent review: the configured Dr7/MedGemma small model can miss
       // overlapping choices. Keep the same clinical provider, using its larger

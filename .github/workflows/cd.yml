@@ -194,6 +194,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       image: ${{ steps.meta.outputs.image }}
+      embedding_image: ${{ steps.meta.outputs.embedding_image }}
       sha: ${{ steps.meta.outputs.sha }}
 
     steps:
@@ -221,6 +222,7 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           sha="$(git rev-parse HEAD)"
           echo "image=${image}:${sha}" >> "$GITHUB_OUTPUT"
+          echo "embedding_image=${image}:embedding-${sha}" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "repository=$image" >> "$GITHUB_OUTPUT"
 
@@ -245,11 +247,21 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build and publish the check-in embedding image
+        uses: docker/build-push-action@v7
+        with:
+          context: scripts/checkin-embedding
+          push: true
+          tags: ${{ steps.meta.outputs.embedding_image }}
+          cache-from: type=gha,scope=checkin-embedding
+          cache-to: type=gha,scope=checkin-embedding,mode=max
+
       - name: Package summary
         run: |
           {
             echo "### Backend package"
             echo "- Image: ${{ steps.meta.outputs.image }}"
+            echo "- Check-in embedding: ${{ steps.meta.outputs.embedding_image }}"
             echo "- Commit: ${{ steps.meta.outputs.sha }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -294,6 +306,7 @@ jobs:
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           ASINU_BACKEND_IMAGE: ${{ needs.package.outputs.image }}
+          ASINU_CHECKIN_EMBEDDING_IMAGE: ${{ needs.package.outputs.embedding_image }}
           GHCR_USER: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GHCR_PULL_TOKEN || secrets.GITHUB_TOKEN }}
           DEPLOY_ENV: ${{ github.event_name == 'workflow_dispatch' && inputs.environment || 'prod' }}
@@ -317,17 +330,18 @@ jobs:
           mkdir -p "$1/.deploy-history"
           cd "$1"
           stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-          for name in docker-compose.yml docker-compose.openbao.yml runtime.compose.json migration.compose.json; do
+          for name in docker-compose.yml docker-compose.openbao.yml docker-compose.checkin-embedding.yml runtime.compose.json migration.compose.json; do
             if [ -f "$name" ]; then cp -p "$name" ".deploy-history/pre-${stamp}-${name}"; fi
           done
           REMOTE
           ssh "${ssh_args[@]}" "$target" "mkdir -p '$STACK_DIR/.deploy-tools'"
           tar -C deploy -cf - prepare-auto-deploy.py |
             ssh "${ssh_args[@]}" "$target" "tar --no-same-owner -xf - -C '$STACK_DIR/.deploy-tools'"
-          tar -C deploy -cf - docker-compose.yml docker-compose.openbao.yml |
+          tar -C deploy -cf - docker-compose.yml docker-compose.openbao.yml docker-compose.checkin-embedding.yml |
             ssh "${ssh_args[@]}" "$target" "tar --no-same-owner -xf - -C '$STACK_DIR'"
           {
             printf 'export ASINU_BACKEND_IMAGE=%q\n' "$ASINU_BACKEND_IMAGE"
+            printf 'export ASINU_CHECKIN_EMBEDDING_IMAGE=%q\n' "$ASINU_CHECKIN_EMBEDDING_IMAGE"
             printf 'export GHCR_USER=%q\n' "$GHCR_USER"
             printf 'export GHCR_TOKEN=%q\n' "$GHCR_TOKEN"
             printf 'export STACK_DIR=%q\n' "$STACK_DIR"
@@ -338,6 +352,8 @@ jobs:
           deployed_image="$(ssh "${ssh_args[@]}" "$target" docker inspect asinu-backend --format '{{.Config.Image}}')"
           test "$deployed_image" = "$ASINU_BACKEND_IMAGE"
           printf 'Production container revision verified: %s\n' "$deployed_image"
+          embedding_image="$(ssh "${ssh_args[@]}" "$target" docker inspect asinu-checkin-embedding --format '{{.Config.Image}}')"
+          test "$embedding_image" = "$ASINU_CHECKIN_EMBEDDING_IMAGE"
 
       - name: Verify public endpoint
         if: env.BASE_URL != ''
