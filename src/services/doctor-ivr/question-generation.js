@@ -58,7 +58,7 @@ Viết một câu cho mỗi ý khác nhau, với các lựa chọn ngắn, rõ, 
 Rút gọn cách diễn đạt để hỏi đủ các ý đã nhập trong thời lượng cho phép. Nếu vẫn không thể hỏi đủ trong một phiên, chỉ trả {"follow_up_duration_exceeded":true} để bác sĩ sửa yêu cầu, không tự bỏ ý. Giữ vai trò bác sĩ duyệt trước khi gửi.`;
 
 const supplementRevisionInstruction = `
-Soạn lại toàn bộ bộ câu hỏi bổ sung trong supplement_revision. Dùng bản đang sửa làm cơ sở và đối chiếu với hồ sơ, hội thoại, các lượt đã trả lời cùng yêu cầu ban đầu nếu có. Áp dụng góp ý mới trong feedback, kể cả thay đổi, thêm hoặc bỏ ý theo yêu cầu bác sĩ. Giữ những câu và phương án đã phù hợp, trừ khi góp ý yêu cầu sửa. Khi góp ý trống, giữ phạm vi câu hỏi và cải thiện cách diễn đạt, tính rõ ràng và độ bao quát của đáp án. Trả lại đầy đủ bộ câu hỏi để bác sĩ duyệt.`;
+Soạn lại toàn bộ bộ câu hỏi bổ sung trong supplement_revision. Dùng bản đang sửa làm cơ sở và đối chiếu với hồ sơ, hội thoại, các lượt đã trả lời cùng yêu cầu ban đầu nếu có. Áp dụng góp ý mới trong feedback, kể cả thay đổi, thêm hoặc bỏ ý theo yêu cầu bác sĩ. Giữ những câu và phương án đã phù hợp, trừ khi góp ý yêu cầu sửa. Khi góp ý trống, giữ phạm vi câu hỏi và cải thiện cách diễn đạt, tính rõ ràng và độ bao quát của đáp án. Nếu bản nháp chưa có câu hỏi, soạn dựa trên những dữ kiện còn thiếu trong ca hiện tại. Trả lại đầy đủ bộ câu hỏi để bác sĩ duyệt.`;
 
 const supplementRevisionInput = z.object({
   title: z.string().trim().max(160),
@@ -135,9 +135,20 @@ function buildQuestionGenerationContext({
 }
 
 function normalizedQuestion(value) {
-  return String(value || '').normalize('NFC').toLocaleLowerCase('vi')
+  return String(value || '').normalize('NFKC').toLocaleLowerCase('vi')
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim()
     .replace(/^(?:anh chị|anh|chị|ông|bà|bác|cô|chú|em|bạn)\s+/u, '');
+}
+
+function duplicateSuggestionIndexes(questions) {
+  const seen = new Set([normalizedQuestion(questions.at(-1).text)]);
+  const duplicates = new Set();
+  questions.slice(0, -1).forEach(({ text }, index) => {
+    const key = normalizedQuestion(text);
+    if (seen.has(key)) duplicates.add(index);
+    else seen.add(key);
+  });
+  return duplicates;
 }
 
 function repeatedQuestionIndexes(questions, context, draftQuestions, { reviewOnset = false } = {}) {
@@ -320,6 +331,7 @@ module.exports = {
   generationSystem,
   answeredFactsInstruction,
   questionSuggestionsInstruction,
+  duplicateSuggestionIndexes,
   repeatedQuestionIndexes,
   repeatedQuestionReviewSystem,
   readRepeatedQuestionReview,

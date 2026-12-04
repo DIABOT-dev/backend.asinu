@@ -1,6 +1,6 @@
 'use strict';
 const rateLimit = require('express-rate-limit');
-function createOperationLimiter(operation, limitCount, code, error) {
+function createOperationLimiter(operation, limitCount, code, error, matches = () => true) {
   const limit = rateLimit({
     windowMs: 60000,
     limit: limitCount,
@@ -9,7 +9,8 @@ function createOperationLimiter(operation, limitCount, code, error) {
     legacyHeaders: false,
     message: { ok: false, code, error },
   });
-  return (req, res, next) => (req.body?.operation === operation ? limit(req, res, next) : next());
+  return (req, res, next) =>
+    req.body?.operation === operation && matches(req.body.data) ? limit(req, res, next) : next();
 }
 const createDoctorIvrGenerationLimiter = () =>
   createOperationLimiter(
@@ -25,13 +26,22 @@ const createDoctorIvrPreviewLimiter = () =>
     'IVR_PREVIEW_RATE_LIMIT',
     'Bạn đã nghe thử nhiều lần. Vui lòng thử lại sau một phút.'
   );
-const createDoctorIvrDictationLimiter = () =>
+const createDoctorIvrDictationLimiter = () => [
+  createOperationLimiter(
+    'dictate',
+    24,
+    'IVR_DICTATION_PREVIEW_RATE_LIMIT',
+    'Tạm dừng cập nhật chữ trực tiếp.',
+    (data) => data?.preview === true
+  ),
   createOperationLimiter(
     'dictate',
     6,
     'IVR_DICTATION_RATE_LIMIT',
-    'Bạn đã nhập bằng giọng nói nhiều lần. Vui lòng thử lại sau một phút.'
-  );
+    'Bạn đã nhập bằng giọng nói nhiều lần. Vui lòng thử lại sau một phút.',
+    (data) => data?.preview !== true
+  ),
+];
 const createDoctorIvrReplyDraftLimiter = () =>
   createOperationLimiter(
     'draft_reply',

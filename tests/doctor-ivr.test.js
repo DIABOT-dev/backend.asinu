@@ -1,5 +1,5 @@
 const { randomUUID } = require('node:crypto');
-const { questionSpeech } = require('../src/services/doctor-ivr/question-speech');
+const { questionSpeech, spokenQuestion, spokenSelection } = require('../src/services/doctor-ivr/question-speech');
 const {
   validateQuestionSet,
   fixedFinal,
@@ -77,6 +77,10 @@ describe('physician-reviewed IVR question contract', () => {
     expect(first).not.toContain(value.questions[1].text);
     expect(questionSpeech(value, 'q2')).not.toContain(value.greeting);
     expect(questionSpeech(value, 'q_final')).toContain('Cuối cùng,');
+    expect(spokenQuestion({ text: 'Bác muốn trả lời thêm không?', options: [
+      { key: 1, label: 'Có' }, { key: 2, label: 'Không' },
+    ] })).toContain('Chọn một nếu câu trả lời là có. Chọn hai nếu câu trả lời là không.');
+    expect(spokenSelection('Không')).toBe('Bạn đã chọn không. Đã ghi nhận câu trả lời.');
   });
   test('a yes/no question about hypertension medicine does not require measurement intervals', () => {
     const value = content();
@@ -266,8 +270,8 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await pool.query(`CREATE TABLE users(id INTEGER PRIMARY KEY,deleted_at TIMESTAMPTZ,fcm_token TEXT,voip_push_token TEXT,voip_push_environment TEXT,language_preference TEXT);INSERT INTO users(id) VALUES(1),(2);
    CREATE TABLE user_onboarding_profiles(user_id INTEGER PRIMARY KEY, birth_year INTEGER, age INTEGER, gender TEXT, date_of_birth DATE);
    CREATE TABLE checkin_call_attempts(target_user_id INTEGER,state TEXT,ring_deadline TIMESTAMPTZ,confirm_deadline TIMESTAMPTZ);
-   CREATE TABLE doctor_task_outbox(id SERIAL,tenant_id TEXT,payload JSONB,created_at TIMESTAMPTZ DEFAULT NOW());
-   CREATE TABLE doctor_task_lifecycle_events(tenant_id TEXT,task_id TEXT,status TEXT,doctor_ref TEXT,payload JSONB,occurred_at TIMESTAMPTZ,created_at TIMESTAMPTZ);
+   CREATE TABLE doctor_task_outbox(id SERIAL,tenant_id TEXT,payload JSONB,status TEXT DEFAULT 'pending',created_at TIMESTAMPTZ DEFAULT NOW());
+   CREATE TABLE doctor_task_lifecycle_events(event_id TEXT,tenant_id TEXT,task_id TEXT,status TEXT,doctor_ref TEXT,payload JSONB,occurred_at TIMESTAMPTZ,created_at TIMESTAMPTZ);
    CREATE TABLE doctor_privacy_request_receipts(user_id INTEGER,tenant_id TEXT,action TEXT,status TEXT,created_at TIMESTAMPTZ DEFAULT NOW());
    CREATE TABLE user_ai_consents(user_id INTEGER,version TEXT,providers JSONB,revoked_at TIMESTAMPTZ);
    CREATE TABLE notifications(user_id INTEGER,data JSONB);
@@ -291,6 +295,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       '085_doctor_chat_messenger_features.sql',
       '109_encrypted_message_storage.sql',
       '139_doctor_chat_interactions.sql',
+      '141_doctor_checkin_attachment.sql',
     ]) {
       await pool.query(fs.readFileSync(require('path').join(__dirname, '../db/migrations', migration), 'utf8'));
     }
@@ -330,6 +335,9 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
         'utf8'
       )
     );
+    await pool.query(fs.readFileSync(
+      require('path').join(__dirname, '../db/migrations/145_doctor_ivr_text_answers.sql'), 'utf8'
+    ));
     jest.resetModules();
     const audioService = require('../src/services/checkin-call/audio.service');
     synthesizeAudio = jest.spyOn(audioService, 'synthesizeText').mockResolvedValue({
@@ -512,6 +520,15 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       (await ivr.patientAction(pool, 1, s.id, { action: 'answer', request_id: finalRequest }))
         .status
     ).toBe('completed');
+    const notice = { sender_type: 'system', content: 'Bệnh nhân đã trả lời câu hỏi lần 1.' };
+    const messages = (await loadChat()).messages;
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toMatchObject(notice);
+    const doctorMessages = (await listMessages(
+      pool, input.tenant_id, input.task_id, 1, 'doctor', input.doctor_id
+    )).messages;
+    expect(doctorMessages[1]).toMatchObject(notice);
+    expect(doctorMessages[1]).not.toHaveProperty('ivr_session_id');
     await worker.runDoctorIvrWorker(pool);
     const listed = await invoke('list');
     s = listed.sessions[0];
@@ -604,7 +621,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     expect(prefetched).toEqual({ base64: Buffer.from('fixture-tts').toString('base64'), mimeType: 'audio/mpeg' });
     expect(concurrent).toEqual(prefetched);
     expect(synthesizeAudio).toHaveBeenCalledTimes(1);
-    expect(synthesizeAudio).toHaveBeenCalledWith('Bạn đã chọn: Từ hôm trước', 'vi', expect.objectContaining({ timeoutMs: 8000 }));
+    expect(synthesizeAudio).toHaveBeenCalledWith('Bạn đã chọn: Từ hôm trước.', 'vi', expect.objectContaining({ timeoutMs: 8000 }));
     session = await answer(session, 'q1', 'q1_b');
     expect(session.current_question_id).toBe('q2');
     await expect(load()).resolves.toEqual(prefetched);
@@ -623,6 +640,41 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(ivr.closingAudio(pool, 2, id)).rejects.toMatchObject({ statusCode: 404 });
     await expect(ivr.closingAudio(pool, 1, id)).resolves.toEqual(prefetched);
     expect(synthesizeAudio).toHaveBeenLastCalledWith(`${questions.closing} ${safety}`, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
+  });
+  test('accepts typed text for an open answer and keeps it in the report without transcription', async () => {
+    await newTask('typed-open-answer');
+    const created = await invoke('approve', { content: content() });
+    await worker.runDoctorIvrWorker(pool);
+    let session = await ivr.patientGet(pool, 1, created.session_id);
+    const text = 'Tôi muốn hỏi thêm về kết quả.';
+    await expect(answer(session, 'q1', 'q1_a', { text_answer: text }))
+      .rejects.toMatchObject({ code: 'IVR_INVALID_ANSWER' });
+    for (const questionId of ['q1', 'q2', 'q3']) {
+      session = await answer(session, questionId, `${questionId}_a`);
+    }
+    const { createDoctorIvrController } = require('../src/controllers/doctor-ivr.controller');
+    const handler = createDoctorIvrController(pool).patientAction;
+    const res = { json: jest.fn(), set: jest.fn().mockReturnThis(), status: jest.fn().mockReturnThis() };
+    const next = jest.fn();
+    await handler({ user: { id: 1 }, params: { id: session.id }, body: {
+      action: 'answer', question_id: 'q_final', option_id: 'qf_yes', revision: session.revision,
+      request_id: randomUUID(), text_answer: ` ${text} `,
+    } }, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({
+      status: 'completed', answers: expect.arrayContaining([expect.objectContaining({
+        question_id: 'q_final', answer_type: 'text', transcript: text, audio_url: null, stt_status: 'none',
+      })]),
+    }) }));
+    const { rows: [stored] } = await pool.query(
+      "SELECT transcript_enc, audio_enc FROM doctor_ivr_answers WHERE session_id=$1 AND question_id='q_final'",
+      [session.id]
+    );
+    expect(stored.transcript_enc).not.toContain(text);
+    expect(stored.audio_enc).toBeNull();
+    await worker.runDoctorIvrWorker(pool);
+    const report = (await invoke('list')).sessions[0].report;
+    expect(report.answers.at(-1)).toMatchObject({ answer: text, type: 'text' });
   });
   test('private templates remain encrypted and feature flag stops new sessions', async () => {
     await invoke('template', { content: clone(content()), name: 'Mẫu riêng' });
@@ -694,6 +746,14 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       skip_reason: 'user_skip',
       option_id: null,
     });
+    for (const questionId of ['q2', 'q3', 'q_final']) {
+      s = await answer(s, questionId, undefined, { skip_reason: 'user_skip' });
+    }
+    expect(s.status).toBe('completed');
+    const { listMessages } = require('../src/services/integrations/doctor-messaging.service');
+    const { messages } = await listMessages(pool, input.tenant_id, input.task_id, 1);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].ivr_session_id).toBe(created.session_id);
   });
   test('keeps one active immutable version under concurrent approvals', async () => {
     await newTask('concurrent');
@@ -847,6 +907,12 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
         used: round, limit: 3, can_start: round < 3,
       });
     }
+    const { listMessages } = require('../src/services/integrations/doctor-messaging.service');
+    const { messages } = await listMessages(
+      pool, input.tenant_id, input.task_id, 1, 'doctor', input.doctor_id
+    );
+    expect(messages.filter((message) => message.sender_type === 'system').map((message) => message.content))
+      .toEqual([2, 3, 4].map((round) => `Bệnh nhân đã trả lời câu hỏi lần ${round}.`));
     await expect(invoke('approve', { content: extra, supplement: true })).rejects.toMatchObject({
       code: 'IVR_SUPPLEMENT_LIMIT',
     });

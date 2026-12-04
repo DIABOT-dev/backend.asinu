@@ -10,6 +10,21 @@ const jwt = require('jsonwebtoken');
 const { randomUUID } = require('node:crypto');
 const ivr = require('../src/services/doctor-ivr/ivr.service');
 const routes = require('../src/routes/doctor-ivr.routes');
+const { createDoctorIvrDictationLimiter } = require('../src/middleware/doctor-ivr-rate-limit.middleware');
+
+test('a full minute of live transcription requests leaves room for the final transcript', async () => {
+  const app = express();
+  app.use(express.json());
+  app.post('/fixture/dictation', ...createDoctorIvrDictationLimiter(), (_req, res) => res.sendStatus(204));
+  const dictate = (preview) => request(app).post('/fixture/dictation').send({
+    operation: 'dictate', tenant_id: 'fixture', doctor_id: 'doctor-1', data: { preview },
+  });
+
+  for (let index = 0; index < 24; index++) await dictate(true).expect(204);
+  const rateLimited = await dictate(true).expect(429);
+  expect(rateLimited.body.code).toBe('IVR_DICTATION_PREVIEW_RATE_LIMIT');
+  await dictate(undefined).expect(204);
+});
 
 describe('patient IVR HTTP contract with actual authentication and input validation', () => {
   let app, pool, id, token, body;

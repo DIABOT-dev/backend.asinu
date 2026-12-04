@@ -34,6 +34,7 @@ const patientInput = z
     skip_reason: z.enum(['no_response', 'no_speech', 'user_skip']).optional(),
     recording_consent: z.union([z.boolean(), z.literal('true')]).optional(),
     voice_pending: z.boolean().optional(),
+    text_answer: z.string().trim().min(1).max(2000).optional(),
     duration_s: z.coerce.number().nonnegative().max(65).optional(),
   })
   .strict()
@@ -42,6 +43,8 @@ const patientInput = z
       ctx.addIssue({ code: 'custom', message: 'Missing revision' });
     if (data.action === 'answer' && (!data.request_id || !data.question_id))
       ctx.addIssue({ code: 'custom', message: 'Missing answer identity' });
+    if (data.text_answer !== undefined && data.action !== 'answer')
+      ctx.addIssue({ code: 'custom', message: 'Text requires an answer action' });
   });
 const handle = (work) => async (req, res, next) => {
   try {

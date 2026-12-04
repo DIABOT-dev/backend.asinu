@@ -23,7 +23,7 @@ module.exports = function doctorIvrRoutes(pool) {
     requireDoctorSignature,
     createDoctorIvrGenerationLimiter(),
     createDoctorIvrPreviewLimiter(),
-    createDoctorIvrDictationLimiter(),
+    ...createDoctorIvrDictationLimiter(),
     createDoctorIvrReplyDraftLimiter(),
     controller.doctorOperation
   );

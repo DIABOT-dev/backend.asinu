@@ -2,7 +2,7 @@
 const { t } = require('../../i18n');
 const ivr = require('./ivr.service');
 const { questionSpeech } = require('./question-speech');
-const { applyReportQuality, reportFlags } = require('./content-quality');
+const { applyReportQuality, containsConfiguredRedFlag, reportFlags } = require('./content-quality');
 const { withAiUser } = require('../ai/ai-consent.service');
 const { callTextAi } = require('../ai/ai.service');
 const { synthesizeText } = require('../checkin-call/audio.service');
@@ -146,7 +146,8 @@ async function transcribe(pool) {
       const result = await withAiUser(pool, s.user_id, () =>
         getWhisperTranscription(
           bytes,
-          a.mime_type === 'audio/webm' ? 'answer.webm' : 'answer.m4a',
+          /wav/u.test(a.mime_type || '') ? 'answer.wav'
+            : a.mime_type === 'audio/webm' ? 'answer.webm' : 'answer.m4a',
           'vi',
           { detailed: true }
         )
@@ -168,20 +169,7 @@ async function transcribe(pool) {
         ]
       );
       if (!saved.rowCount) continue;
-      const danger = (
-        s.policy?.red_flag_phrases ||
-        String(process.env.DOCTOR_IVR_RED_FLAG_PHRASES || '').split('|')
-      )
-        .map((v) => v.trim().toLocaleLowerCase('vi'))
-        .filter(Boolean);
-      const fold = (value) =>
-        String(value)
-          .toLocaleLowerCase('vi')
-          .normalize('NFD')
-          .replace(/\p{Diacritic}/gu, '')
-          .replace(/đ/gu, 'd');
-      const matches = danger.filter((phrase) => fold(text).includes(fold(phrase)));
-      if (matches.length) {
+      if (containsConfiguredRedFlag(text, s.policy)) {
         const flagged = await pool.query(
           'UPDATE doctor_ivr_answers SET is_red_flag=TRUE WHERE id=$1 AND client_request_id=$2 AND NOT is_red_flag',
           [a.id, a.client_request_id]
@@ -280,7 +268,7 @@ async function reports(pool) {
         question_id: a.question_id,
         question: state.content.questions.find((q) => q.id === a.question_id)?.text,
         answer:
-          a.answer_type === 'voice'
+          a.answer_type === 'voice' || a.answer_type === 'text'
             ? a.transcript
             : state.content.questions
                 .find((q) => q.id === a.question_id)

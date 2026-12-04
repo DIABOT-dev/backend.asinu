@@ -51,7 +51,7 @@ function intakeAnswers(session) {
     const choice = question?.options.find((item) => item.id === answer.option_id);
     return {
       question: question?.text,
-      answer: answer.answer_type === 'voice' ? answer.transcript : (choice?.label ?? null),
+      answer: ['voice', 'text'].includes(answer.answer_type) ? answer.transcript : (choice?.label ?? null),
       answer_type: answer.answer_type,
       skipped: answer.answer_type === 'skip',
       answered_at: answer.answered_at,

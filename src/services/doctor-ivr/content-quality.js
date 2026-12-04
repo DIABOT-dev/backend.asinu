@@ -111,6 +111,20 @@ function applyReportQuality(report, generated) {
         .slice(0, 5000);
   return report;
 }
+function containsConfiguredRedFlag(text, policy) {
+  const fold = (value) => String(value ?? '')
+    .toLocaleLowerCase('vi')
+    .normalize('NFD')
+    .replace(/\p{Diacritic}/gu, '')
+    .replace(/đ/gu, 'd');
+  const normalized = fold(text);
+  const phrases = policy?.red_flag_phrases || String(process.env.DOCTOR_IVR_RED_FLAG_PHRASES || '').split('|');
+  return phrases.some((phrase) => {
+    const value = fold(phrase).trim();
+    return value && normalized.includes(value);
+  });
+}
+
 function reportFlags(history, answers, content) {
   const unique = new Map();
   for (const event of history) {
@@ -132,5 +146,6 @@ module.exports = {
   questionMessages,
   asksForMoreInformation,
   applyReportQuality,
+  containsConfiguredRedFlag,
   reportFlags,
 };

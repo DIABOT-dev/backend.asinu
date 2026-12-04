@@ -6,12 +6,13 @@ const logger = require('../../lib/logger');
 const { compatibleDeviceTokens } = require('./ivr.devices');
 const { inspectRecording } = require('./recording');
 const { isAudioBuffer } = require('../../middleware/upload.middleware');
-const { questionSpeech, spokenQuestion } = require('./question-speech');
+const { questionSpeech, spokenQuestion, spokenSelection } = require('./question-speech');
 const { audioVersion, synthesizeText } = require('../checkin-call/audio.service');
 const { getSpeechAudio } = require('../checkin-call/conclusion-audio.service');
+const { omitAiNoticeFromSpeech } = require('../../core/checkin/triage-conclusion-speech');
 const { questionSetChanges } = require('./question-set.diff');
 const { patientPolicy, nextEvening, nextCallTime, questionFingerprint } = require('./ivr.policy');
-const { reportFlags, asksForMoreInformation } = require('./content-quality');
+const { reportFlags, asksForMoreInformation, containsConfiguredRedFlag } = require('./content-quality');
 const { draftPatientReply, intakeAnswers } = require('./reply-drafting');
 const { uploadBuffer, deleteAsset } = require('../media/cloudinary-upload.service');
 const { authenticatedAssetUrl, requirePrivateDeliveryConfig } = require('../media/private-media.service');
@@ -24,6 +25,7 @@ const { assertTenantAllowed } = require('../integrations/doctor-task.service');
 const {
   isDoctorTaskMessageable,
   loadOwnedTask,
+  saveIvrCompletionMessage,
   saveIvrQuestionMessage,
 } = require('../integrations/doctor-messaging.service');
 const { broadcastChatEvent, broadcastIvrInvitationChange } = require('../integrations/doctor-chat-realtime');
@@ -39,6 +41,7 @@ const {
 const {
   generationSystem,
   answeredFactsInstruction,
+  duplicateSuggestionIndexes,
   repeatedQuestionIndexes,
   repeatedQuestionReviewSystem,
   readRepeatedQuestionReview,
@@ -138,10 +141,11 @@ async function scope(pool, input) {
   };
 }
 async function audit(db, s, actor, type, detail = {}, sessionId = null) {
+  const eventId = crypto.randomUUID();
   await db.query(
     'INSERT INTO doctor_ivr_events(id,session_id,tenant_id,task_id,user_id,actor,event_type,detail_enc) VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING',
     [
-      crypto.randomUUID(),
+      eventId,
       sessionId,
       s.tenant_id || s.tenant,
       s.task_id || s.taskId,
@@ -151,6 +155,7 @@ async function audit(db, s, actor, type, detail = {}, sessionId = null) {
       seal(s.user_id || s.user, 'event', detail),
     ]
   );
+  return eventId;
 }
 async function getSession(db, id, user, lock = false) {
   const row = (
@@ -616,16 +621,12 @@ async function doctorOperation(pool, input) {
     let revision;
     if (data.supplement_revision !== undefined) {
       const parsed = supplementRevisionInput.safeParse(data.supplement_revision);
-      if (
-        data.supplement !== true ||
-        !parsed.success ||
-        (!request && !parsed.data.questions.length && !parsed.data.feedback)
-      )
-        throw error('IVR_INVALID_SUPPLEMENT_REVISION', 'Cần nội dung câu hỏi bổ sung hoặc góp ý để AI soạn lại.', 400);
+      if (data.supplement !== true || !parsed.success)
+        throw error('IVR_INVALID_SUPPLEMENT_REVISION', 'Bản nháp câu hỏi bổ sung không hợp lệ.', 400);
       revision = parsed.data;
     }
     if (data.replace_session_id !== undefined && !revision)
-      throw error('IVR_INVALID_SUPPLEMENT_REVISION', 'Cần nội dung câu hỏi bổ sung hoặc góp ý để AI soạn lại.', 400);
+      throw error('IVR_INVALID_SUPPLEMENT_REVISION', 'Cần bản nháp câu hỏi bổ sung để soạn lại.', 400);
     if (!(await mayProcessAi(pool, s.user)))
       throw error('AI_CONSENT_REQUIRED', 'Người bệnh chưa đồng ý xử lý AI.', 403);
     const [context, profile] = await Promise.all([
@@ -707,7 +708,8 @@ async function doctorOperation(pool, input) {
       answered_questions: generationContext.answered_questions,
       previous_intake: generationContext.previous_intake,
     };
-    let last, previousDraft, lastAiResult, accepted;
+    let last, previousDraft, lastAiResult, accepted, reviewedCandidate;
+    const answeredTexts = new Set();
     let lastRepairIndexes = new Set();
     const repairs = [];
     const configuredTimeout = Number(process.env.DOCTOR_IVR_QUESTION_TIMEOUT_MS);
@@ -798,6 +800,14 @@ async function doctorOperation(pool, input) {
         value.greeting = usePatientAddress(value.greeting);
         value.closing = usePatientAddress(value.closing);
         value.questions = value.questions.map((q) => ({ ...q, text: usePatientAddress(q.text) }));
+        if (suggestions) {
+          const duplicates = duplicateSuggestionIndexes(value.questions);
+          if (duplicates.size) {
+            const keep = (_question, index) => !duplicates.has(index);
+            previousDraft = { ...previousDraft, questions: previousDraft.questions.filter(keep) };
+            value.questions = value.questions.filter(keep);
+          }
+        }
         if (value.questions.some((q) => communicationConflict(q.text, style)))
           throw new Error('Xưng hô với người bệnh theo address và dùng nhất quán trong bộ câu hỏi.');
         if (
@@ -829,19 +839,35 @@ async function doctorOperation(pool, input) {
             (reviewEvidence.opening_statement || reviewEvidence.shared_checkin ||
               reviewEvidence.consultation_intake || reviewEvidence.answered_questions.length ||
               reviewEvidence.previous_intake.some((round) => round.answers.length));
-        let repeated = repeatedQuestionIndexes(
+        const questionCount = content.questions.length - 1;
+        const repeated = new Set(repeatedQuestionIndexes(
           content.questions,
           generationContext,
           previousDraft.questions,
           { reviewOnset: Boolean(reviewForRepeatedQuestions) },
-        );
-        if (!repeated.length && reviewForRepeatedQuestions) {
+        ));
+        if (suggestions) {
+          content.questions.slice(0, -1).forEach(({ text }, index) => {
+            if (answeredTexts.has(text)) repeated.add(index);
+          });
+        }
+        // Review the remaining questions before repair so a slow repair cannot
+        // discard suggestions that have already passed review.
+        const shouldReview = reviewForRepeatedQuestions &&
+          (!repeated.size || !reviewedCandidate || attempt === 3 || remainingDraft) &&
+          repeated.size < questionCount;
+        if (shouldReview) {
           const remainingReviewMs = deadline - Date.now();
           if (remainingReviewMs < 500) break;
-          const questions = content.questions.slice(0, -1).map(({ text, options }) => ({
-            text,
-            answers: options.filter((option) => option.type === 'option').map((option) => option.label),
-          }));
+          const indexes = [];
+          const questions = content.questions.slice(0, -1).flatMap(({ text, options }, index) => {
+            if (repeated.has(index)) return [];
+            indexes.push(index);
+            return [{
+              text,
+              answers: options.filter((option) => option.type === 'option').map((option) => option.label),
+            }];
+          });
           const review = await withAiUser(pool, s.user, () => callTextAi({
             ...providerOptions,
             system: repeatedQuestionReviewSystem,
@@ -851,21 +877,29 @@ async function doctorOperation(pool, input) {
             timeoutMs: remainingReviewMs,
           }));
           if (Date.now() >= deadline) break;
-          repeated = readRepeatedQuestionReview(review.content, questions.length);
+          for (const index of readRepeatedQuestionReview(review.content, questions.length))
+            repeated.add(indexes[index]);
         }
-        if (repeated.length) {
-          throw Object.assign(
-            error('IVR_QUESTION_ALREADY_ANSWERED', 'Câu hỏi lặp dữ kiện người bệnh đã khai. Thay bằng chi tiết còn thiếu.', 422),
-            { repeatedQuestionIndexes: repeated },
-          );
-        }
-        accepted = {
+        const generatedDraft = {
           attempt: attempt + 1,
           provider: result.provider,
           model: result.model,
-          repairs,
+          repairs: [...repairs],
           content,
         };
+        if (repeated.size) {
+          if (suggestions) {
+            for (const index of repeated) answeredTexts.add(content.questions[index].text);
+            if ((shouldReview || !reviewForRepeatedQuestions) && repeated.size < questionCount) {
+              reviewedCandidate = { ...generatedDraft, content: value };
+            }
+          }
+          throw Object.assign(
+            error('IVR_QUESTION_ALREADY_ANSWERED', 'Câu hỏi lặp dữ kiện người bệnh đã khai. Thay bằng chi tiết còn thiếu.', 422),
+            { repeatedQuestionIndexes: [...repeated] },
+          );
+        }
+        accepted = generatedDraft;
         break;
       } catch (e) {
         last = e;
@@ -881,6 +915,27 @@ async function doctorOperation(pool, input) {
         });
       }
     }
+    if (!accepted && reviewedCandidate) {
+      const questions = reviewedCandidate.content.questions.filter(
+        (question) => question.fixed || !answeredTexts.has(question.text)
+      );
+      if (questions.length > 1) {
+        const keptIds = new Set(questions.map(({ id }) => id));
+        const retained = questions.map((question) => ({
+          ...question,
+          options: question.options.map((option) =>
+            option.next && !keptIds.has(option.next) ? { ...option, next: undefined } : option
+          ),
+        }));
+        accepted = {
+          ...reviewedCandidate,
+          content: validateQuestionSet({ ...reviewedCandidate.content, questions: retained }, {
+            supplement: !!data.supplement,
+            suggestions: true,
+          }),
+        };
+      }
+    }
     if (accepted) {
       const current = await scope(pool, input);
       assertTaskOpen(current.task);
@@ -894,6 +949,10 @@ async function doctorOperation(pool, input) {
       throw error('IVR_GENERATION_TIMEOUT', 'AI chưa hoàn tất bộ câu hỏi trong thời gian chờ.', 504);
     if (guidedSupplement && last?.reason === 'duration_limit')
       throw error('IVR_SUPPLEMENT_DURATION_LIMIT', 'Nội dung đọc quá dài cho phiên 5 phút.', 422);
+    if (suggestions && last?.code === 'IVR_QUESTION_ALREADY_ANSWERED') {
+      assertTaskOpen((await scope(pool, input)).task);
+      return { no_new_questions: true };
+    }
     if (last?.code === 'IVR_QUESTION_ALREADY_ANSWERED') throw last;
     throw error(
       'IVR_GENERATION_FAILED',
@@ -1203,7 +1262,8 @@ async function patientAction(pool, user, id, input, file = null) {
     input.action !== 'ack'
   )
     throw error('IVR_TASK_CLOSED', 'Ca tư vấn đã kết thúc.');
-  return transaction(pool, async (db) => {
+  let completionMessageId;
+  const result = await transaction(pool, async (db) => {
     const s = await getSession(db, id, user, true),
       content = reveal(user, 'question-set', s.content_enc);
     if (input.action === 'answer' && /^[0-9a-f-]{36}$/iu.test(input.request_id || '')) {
@@ -1336,10 +1396,17 @@ async function patientAction(pool, user, id, input, file = null) {
       o = q.options.find((item) => item.id === input.option_id);
     const skip = ['no_response', 'no_speech', 'user_skip'].includes(input.skip_reason);
     if (!skip && !o) throw error('IVR_INVALID_ANSWER', 'Đáp án không hợp lệ.', 400);
+    const text = input.text_answer;
+    if (text !== undefined && (
+      typeof text !== 'string' || !text.trim() || text.trim().length > 2000 ||
+      skip || o?.type !== 'voice' || file || input.voice_pending
+    )) throw error('IVR_INVALID_ANSWER', 'Câu trả lời nhập chưa hợp lệ.', 400);
     let audio = null,
       duration = null,
       type = skip ? 'skip' : 'option';
-    if (o?.type === 'voice' && !skip) {
+    if (text !== undefined) {
+      type = 'text';
+    } else if (o?.type === 'voice' && !skip) {
       if (input.recording_consent !== 'true' && input.recording_consent !== true)
         throw error('IVR_RECORDING_CONSENT_REQUIRED', 'Cần đồng ý ghi âm.', 403);
       if (!(await mayProcessAi(db, user)))
@@ -1359,6 +1426,8 @@ async function patientAction(pool, user, id, input, file = null) {
       ])
     ).rows[0];
     const answerId = old?.id || crypto.randomUUID();
+    const textRedFlag = type === 'text' && containsConfiguredRedFlag(text, s.policy);
+    const isRedFlag = !skip && (Boolean(o?.red_flag) || textRedFlag);
     await audit(
       db,
       s,
@@ -1368,14 +1437,14 @@ async function patientAction(pool, user, id, input, file = null) {
         question_id: q.id,
         option_id: skip ? null : o.id,
         previous: old ? { option_id: old.option_id, answer_type: old.answer_type } : null,
-        red_flag: !!o?.red_flag,
+        red_flag: isRedFlag,
       },
       id
     );
     await db.query(
       `INSERT INTO doctor_ivr_answers(id,session_id,question_id,option_id,answer_type,client_request_id,audio_enc,mime_type,audio_duration_s,transcript_enc,stt_status,is_red_flag,skip_reason,question_fingerprint)
    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-   ON CONFLICT(session_id,question_id) DO UPDATE SET option_id=EXCLUDED.option_id,answer_type=EXCLUDED.answer_type,client_request_id=EXCLUDED.client_request_id,audio_enc=EXCLUDED.audio_enc,mime_type=EXCLUDED.mime_type,audio_duration_s=EXCLUDED.audio_duration_s,transcript_enc=NULL,stt_status=EXCLUDED.stt_status,stt_confidence=NULL,stt_needs_review=FALSE,stt_attempts=0,stt_started_at=NULL,is_red_flag=EXCLUDED.is_red_flag,skip_reason=EXCLUDED.skip_reason,question_fingerprint=EXCLUDED.question_fingerprint,active=TRUE,answered_at=NOW()`,
+   ON CONFLICT(session_id,question_id) DO UPDATE SET option_id=EXCLUDED.option_id,answer_type=EXCLUDED.answer_type,client_request_id=EXCLUDED.client_request_id,audio_enc=EXCLUDED.audio_enc,mime_type=EXCLUDED.mime_type,audio_duration_s=EXCLUDED.audio_duration_s,transcript_enc=EXCLUDED.transcript_enc,stt_status=EXCLUDED.stt_status,stt_confidence=NULL,stt_needs_review=FALSE,stt_attempts=0,stt_started_at=NULL,is_red_flag=EXCLUDED.is_red_flag,skip_reason=EXCLUDED.skip_reason,question_fingerprint=EXCLUDED.question_fingerprint,active=TRUE,answered_at=NOW()`,
       [
         answerId,
         id,
@@ -1386,24 +1455,54 @@ async function patientAction(pool, user, id, input, file = null) {
         audio,
         file?.mimetype || null,
         duration,
-        null,
+        type === 'text' ? seal(user, 'transcript', text.trim()) : null,
         type === 'voice' ? (audio ? 'pending' : 'awaiting_upload') : 'none',
-        !skip && !!o?.red_flag,
+        isRedFlag,
         skip ? input.skip_reason : null,
         questionFingerprint(s.tenant_id, q),
       ]
     );
-    if (!skip && o.red_flag)
-      await audit(db, s, 'system', 'red_flag.detected', { question_id: q.id, label: o.label }, id);
+    if (isRedFlag) {
+      const detail = textRedFlag
+        ? { question_id: q.id, source: 'text_rule', needs_review: true }
+        : { question_id: q.id, label: o.label };
+      await audit(db, s, 'system', 'red_flag.detected', detail, id);
+    }
     const next = nextQuestion(content, q.id, skip ? null : o.id),
       path = [...s.path, q.id];
     await db.query(
       "UPDATE doctor_ivr_sessions SET status=$2,current_question_id=$3,path=$4,revision=revision+1,started_at=COALESCE(started_at,NOW()),completed_at=CASE WHEN $2='completed' THEN NOW() ELSE NULL END,updated_at=NOW() WHERE id=$1",
       [id, next ? 'in_progress' : 'completed', next, JSON.stringify(path)]
     );
-    if (!next) await audit(db, s, 'system', 'session.completed', {}, id);
-    return serialize(db, await getSession(db, id, user));
+    const session = await serialize(db, await getSession(db, id, user));
+    if (!next) {
+      const eventId = await audit(db, s, 'system', 'session.completed', {}, id);
+      if (session.answers.some((answer) => answer.answer_type !== 'skip')) {
+        const rounds = deliveredSessions(await taskIvrSessions(db, taskScope))
+          .filter((round) => round.status !== 'draft')
+          .reverse();
+        const round = rounds.findIndex((round) => round.id === id) + 1;
+        completionMessageId = await saveIvrCompletionMessage(db, {
+          tenantId: s.tenant_id,
+          taskId: s.task_id,
+          userId: s.user_id,
+          eventId,
+          round,
+          language: taskScope.language,
+        });
+      }
+    }
+    return session;
   });
+  if (completionMessageId) {
+    broadcastChatEvent({
+      tenantId: initial.tenant_id,
+      taskId: initial.task_id,
+      type: 'chat.message.changed',
+      data: { task_id: initial.task_id, message_id: completionMessageId, action: 'created' },
+    });
+  }
+  return result;
 }
 function questionAudioHash(spoken, voice) {
   return crypto.createHash('sha256').update(audioVersion('vi', voice)).update('\n').update(spoken).digest('hex');
@@ -1443,7 +1542,7 @@ async function answerAudio(pool, user, id, questionId, optionId, voice) {
     if (!saved.rowCount) throw notFound();
   }
 
-  return patientAudio(pool, session, `Bạn đã chọn: ${option.label}`, { voice, timeoutMs: 8000 });
+  return patientAudio(pool, session, spokenSelection(option.label), { voice, timeoutMs: 8000 });
 }
 async function closingAudio(pool, user, id, voice) {
   assertEnabled();
@@ -1459,7 +1558,9 @@ async function closingAudio(pool, user, id, voice) {
   const safety = flagged.rowCount
     ? session.policy?.safety_message || String(process.env.DOCTOR_IVR_SAFETY_MESSAGE || '')
     : '';
-  return patientAudio(pool, session, [content.closing, safety].filter(Boolean).join(' '), { voice, timeoutMs: 8000 });
+  const spoken = omitAiNoticeFromSpeech([content.closing, safety].filter(Boolean).join(' ').normalize('NFC'));
+  if (!spoken) throw error('IVR_NOT_FOUND', 'Chưa có lời kết để đọc.', 404);
+  return patientAudio(pool, session, spoken, { voice, timeoutMs: 8000 });
 }
 async function replyAudio(pool, user, id, voice) {
   assertEnabled();
