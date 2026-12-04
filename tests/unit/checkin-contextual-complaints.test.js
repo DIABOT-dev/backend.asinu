@@ -6,12 +6,16 @@ jest.mock('../../src/security/openbao-keyring.cjs', () => ({
 }));
 jest.mock('../../src/services/ai/ai.service', () => ({ callTextAi: jest.fn() }));
 const { callTextAi } = require('../../src/services/ai/ai.service');
-const { getCompactNextStep } = require('../../src/services/checkin/compact-interview.service');
+const {
+  getCompactNextStep,
+  resolveCompactQuestion,
+} = require('../../src/services/checkin/compact-interview.service');
 const {
   initialize,
   refreshCoverage,
 } = require('../../src/services/checkin/compact-coverage.service');
 const { resolveComplaint } = require('../../src/services/checkin/clinical-mapping');
+const { WARNING_PAGE_SIZE } = require('../../src/services/checkin/warning-reply');
 const { t } = require('../../src/i18n');
 const { providerResponse } = require('../fixtures/compact-interview');
 
@@ -56,6 +60,30 @@ function scene(locations = ['abdomen'], label = 'Đau âm ỉ', region = null) {
   };
   return { input, compact, coverage };
 }
+
+async function abdominalWarningLabels(input) {
+  const previousAnswers = [...input.previousAnswers];
+  let adaptiveState = input.adaptiveState;
+  const labels = [];
+  const expected = resolveComplaint('đau bụng').data.redFlags;
+  const pages = Math.ceil(expected.length / WARNING_PAGE_SIZE);
+  for (let index = 0; index < pages; index++) {
+    const next = getCompactNextStep({ ...input, previousAnswers, adaptiveState });
+    expect(next.coverageGoal.field).toBe('red_flags');
+    const choices = next.coverageGoal.requiredOptions.map(choice => choice.label);
+    expect(choices.length).toBeGreaterThan(0);
+    expect(choices.length).toBeLessThanOrEqual(WARNING_PAGE_SIZE);
+    labels.push(...choices);
+    const question = await resolveCompactQuestion(next, { ...input, useSystemQuestions: true });
+    adaptiveState = question._adaptiveState;
+    previousAnswers.push({ step: question.step, question: question.question, answer: 'Không có' });
+  }
+  const next = getCompactNextStep({ ...input, previousAnswers, adaptiveState });
+  expect(next.coverageGoal?.field).not.toBe('red_flags');
+  expect(labels).toEqual(expected);
+  return labels;
+}
+
 beforeEach(() => {
   callTextAi.mockReset();
   callTextAi.mockImplementation(providerResponse);
@@ -63,19 +91,14 @@ beforeEach(() => {
 
 test.each(['Đau âm ỉ', 'Đau nhói', 'Đau', 'Dull pain', 'Aching'])(
   'a selected abdominal-pain description retains its location and all owned abdominal warnings: %s',
-  (label) => {
+  async (label) => {
     const s = scene(['abdomen'], label);
     const next = getCompactNextStep(s.input);
     expect(next.state.primaryMapping).toBe(resolveComplaint('đau bụng').data);
     expect(next.state.allSymptoms).toEqual([label]);
     expect(next.state.bodyLocationOther).toBe('Bụng: bụng trên rốn');
     expect(next.coverageGoal.field).toBe('red_flags');
-    expect(next.coverageGoal.requiredOptions.map((c) => c.label)).toEqual(
-      expect.arrayContaining(resolveComplaint('đau bụng').data.redFlags)
-    );
-    expect(next.coverageGoal.requiredOptions.map((c) => c.label)).toContain(
-      'nôn ra máu hoặc chất nâu đen'
-    );
+    expect(await abdominalWarningLabels(s.input)).toContain('nôn ra máu hoặc chất nâu đen');
     expect(s.coverage.concerns[0].label).toBe(label);
     expect(callTextAi).not.toHaveBeenCalled();
   }
@@ -111,7 +134,7 @@ test('bare pain in the limbs cannot acquire the headache warning menu through fu
  expect(next.state.allSymptoms).toContain('Đau');
 });
 
-test('a new painful region explicitly spoken outside the initial selection retains its owned warnings',()=>{
+test('a new painful region explicitly spoken outside the initial selection retains its owned warnings', async () => {
  const s=scene(['skin'],'Đau âm ỉ');
  const answer='Da cổ ngứa, còn bụng dưới bên phải đau âm ỉ từ sáng nay';
  s.input.bodyLocationOther='Da: vùng cổ';
@@ -120,7 +143,7 @@ test('a new painful region explicitly spoken outside the initial selection retai
  s.coverage.concerns[0].facts.location={value:'bụng dưới bên phải',status:'reported',evidence:{answerIndex:0,quote:'bụng dưới bên phải'}};
  const next=getCompactNextStep(s.input);
  expect(next.state.mappings).toContain(resolveComplaint('đau bụng').data);
- expect(next.coverageGoal.requiredOptions.map(c=>c.label)).toEqual(expect.arrayContaining(resolveComplaint('đau bụng').data.redFlags));
+ await abdominalWarningLabels(s.input);
  expect(s.coverage.concerns[0].label).toBe('Đau âm ỉ');
 });
 
@@ -186,11 +209,7 @@ test('an already-offered generic warning is preserved and the unanswered abdomin
   await refreshCoverage(s.compact, s.input);
   const next = getCompactNextStep(s.input);
   expect(next.step).not.toBe(offered.step);
-  expect(next.coverageGoal.requiredOptions.map((c) => c.label)).toEqual(
-    expect.arrayContaining(resolveComplaint('đau bụng').data.redFlags)
-  );
-  expect(next.coverageGoal.requiredOptions.map((c) => c.label)).not.toEqual(
-    expect.arrayContaining(labels)
-  );
+  const abdominalLabels = await abdominalWarningLabels(s.input);
+  expect(abdominalLabels.some(label => labels.includes(label))).toBe(false);
   expect(s.input.previousAnswers[1].answer).toBe('Không có');
 });
