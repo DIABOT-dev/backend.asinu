@@ -256,6 +256,40 @@ const url = process.env.SECURITY_TEST_DATABASE_URL;
       await pool.query('DELETE FROM doctor_task_outbox WHERE event_id = ANY($1::text[])', [[oldCase, newCase]]);
     }
   });
+  test('Doctor reads the newest messages first and pages backward across tied timestamps', async () => {
+    const threadId = 'pagination-' + crypto.randomUUID();
+    const ids = Array.from({ length: 65 }, () => crypto.randomUUID()).sort();
+    await pool.query(
+      'INSERT INTO doctor_task_outbox(event_id,idempotency_key,tenant_id,payload,status) VALUES($1,$1,$2,$3,\'sent\')',
+      [threadId, tenant, { event_type: 'doctor.task.requested', payload: { task_id: threadId, app_user_id: String(userId) } }]
+    );
+    try {
+      await pool.query(
+        `INSERT INTO doctor_task_messages(id, tenant_id, task_id, user_id, sender_type, content, client_message_id, created_at, pinned_at)
+         SELECT id,$2,$3,$4,'patient',$5,id,'2026-12-01T06:00:00.000412Z',
+                CASE WHEN id = $6::uuid THEN NOW() END FROM unnest($1::uuid[]) id`,
+        [ids, tenant, threadId, userId, fields.encryptHealthField(userId, 'doctor_task_messages.content', 'Tin nhắn mẫu'), ids[0]]
+      );
+      const doctorRef = crypto.randomUUID();
+      const readPage = (options) => messaging.listMessages(pool, tenant, threadId, userId, 'doctor', doctorRef, false, options);
+      const latest = await readPage({ limit: 30 });
+      const previous = await readPage({ limit: 30, before: latest.next_before });
+      const oldest = await readPage({ limit: 30, before: previous.next_before });
+      expect(latest.messages.map(({ id }) => id)).toEqual(ids.slice(35));
+      expect(previous.messages.map(({ id }) => id)).toEqual(ids.slice(5, 35));
+      expect(oldest.messages.map(({ id }) => id)).toEqual(ids.slice(0, 5));
+      expect(oldest.next_before).toBeNull();
+      expect(latest.unread_count).toBe(65);
+      expect(latest.pinned_message.id).toBe(ids[0]);
+      expect((await readPage({ message_id: ids[0] })).messages.map(({ id }) => id)).toEqual([ids[0]]);
+      const wrongThread = await messaging.listMessages(pool, tenant, taskId, userId, 'doctor', doctorRef, false, {
+        limit: 30, before: latest.next_before,
+      });
+      expect(wrongThread.messages).toEqual([]);
+    } finally {
+      await pool.query('DELETE FROM doctor_task_outbox WHERE event_id = $1', [threadId]);
+    }
+  });
   test('consultation records and Doctor AI context remain readable after encryption', async () => {
     const now = new Date().toISOString();
     await lifecycle.ingestDoctorLifecycle(pool, { body: {

@@ -192,6 +192,11 @@ const doctorMessageIdentitySchema = z
 
 const doctorMessageQuerySchema = doctorMessageIdentitySchema.extend({
   viewer_active: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+  before: z.uuid().optional(),
+  message_id: z.uuid().optional(),
+}).refine((input) => !input.before || (input.limit && !input.message_id), {
+  message: 'An earlier message page requires a limit and a single cursor.',
 });
 
 const presenceFields = {

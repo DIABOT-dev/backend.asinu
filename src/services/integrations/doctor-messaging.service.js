@@ -346,7 +346,8 @@ const listMessages = async (
   userId,
   viewerType = 'patient',
   viewerRef = String(userId),
-  viewerActive = false
+  viewerActive = false,
+  { limit, before, message_id: messageId } = {}
 ) => {
   assertTenantAllowed(tenantId);
   const task = await loadOwnedTask(pool, tenantId, taskId, userId, viewerType === 'patient');
@@ -358,16 +359,29 @@ const listMessages = async (
     recordDoctorPresence(tenantId, taskId, viewerRef);
   }
   const join = messageViewerJoin(viewerType, viewerRef);
+  const paged = limit !== undefined && !messageId;
+  const latestPage = paged && !before;
+  const scope = 'm.tenant_id = $1 AND m.task_id = $2 AND m.user_id = $3';
+  const parameters = [tenantId, taskId, userId, ...join.params];
+  const pageFilter = messageId
+    ? 'AND m.id = $6::uuid'
+    : paged
+      ? `AND ($6::uuid IS NULL OR (m.created_at, m.id) < (
+          SELECT anchor.created_at, anchor.id FROM doctor_task_messages anchor
+          WHERE anchor.id = $6::uuid AND anchor.tenant_id = $1 AND anchor.task_id = $2 AND anchor.user_id = $3
+        ))`
+      : '';
   const result = await pool.query(
     `SELECT ${messageProjection}
        FROM doctor_task_messages m
        ${join.sql}
-      WHERE m.tenant_id = $1 AND m.task_id = $2 AND m.user_id = $3
-      ORDER BY m.created_at ASC, m.id ASC
-      LIMIT 500`,
-    [tenantId, taskId, userId, ...join.params]
+      WHERE ${scope} ${pageFilter}
+      ${paged ? 'ORDER BY m.created_at DESC, m.id DESC LIMIT $7' : 'ORDER BY m.created_at ASC, m.id ASC LIMIT 500'}`,
+    messageId ? [...parameters, messageId] : paged ? [...parameters, before ?? null, limit + 1] : parameters
   );
-  let messages = result.rows.map((row) => {
+  const hasOlder = paged && result.rows.length > limit;
+  const rows = paged ? result.rows.slice(0, limit).reverse() : result.rows;
+  let messages = rows.map((row) => {
     const message = projectMessage(row);
     return (viewerType === 'patient' || message.sender_ref === ivrCompletionSender) &&
       message.sender_type === 'doctor' &&
@@ -401,6 +415,34 @@ const listMessages = async (
   const pinned = messages
     .filter((message) => message.is_pinned && !message.is_deleted && !message.is_deleted_for_me)
     .sort((a, b) => new Date(b.pinned_at) - new Date(a.pinned_at));
+  let pinnedMessage = pinned[0] || null;
+  let unreadCount;
+  if (latestPage) {
+    const [pinnedResult, unreadResult] = await Promise.all([
+      pool.query(
+        `SELECT ${messageProjection}
+           FROM doctor_task_messages m
+           ${join.sql}
+          WHERE ${scope} AND m.pinned_at IS NOT NULL AND m.deleted_at IS NULL AND d.message_id IS NULL
+          ORDER BY m.pinned_at DESC, m.id DESC LIMIT 1`,
+        parameters
+      ),
+      pool.query(
+        `SELECT COUNT(*)::int AS unread_count
+           FROM doctor_task_messages m
+          WHERE ${scope} AND m.sender_type = 'patient' AND m.read_at IS NULL AND m.deleted_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM doctor_task_message_deletions d
+              WHERE d.tenant_id = m.tenant_id AND d.task_id = m.task_id AND d.message_id = m.id
+                AND d.viewer_type = $4 AND d.viewer_ref = $5
+            )`,
+        parameters
+      ),
+    ]);
+    const pinnedRow = pinnedResult.rows[0];
+    pinnedMessage = pinnedRow && (messages.find((message) => message.id === pinnedRow.id) ?? projectMessage(pinnedRow));
+    unreadCount = unreadResult.rows[0].unread_count;
+  }
   return {
     task_id: taskId,
     ...(viewerType === 'patient' && {
@@ -411,8 +453,10 @@ const listMessages = async (
     initial_request: readConsultationInitialRequest(task.summary) ||
       (viewerType === 'patient' ? readSharedInitialRequest(userId, task) : null),
     messages,
-    pinned_message: pinned[0] || null,
-    typing: await listTyping(pool, tenantId, taskId, viewerType, viewerRef),
+    ...(paged && { next_before: hasOlder ? rows[0].id : null }),
+    ...(latestPage && { unread_count: unreadCount }),
+    pinned_message: pinnedMessage || null,
+    typing: before || messageId ? null : await listTyping(pool, tenantId, taskId, viewerType, viewerRef),
     // This is based only on the authenticated task-scoped chat transport.
     // Do not substitute recent messages or typing for patient presence.
     patient_presence: chatPresence(tenantId, taskId),
@@ -1235,7 +1279,8 @@ const queryDoctorMessages = async (pool, req, input) => {
     appUserId,
     'doctor',
     input.viewer_ref || input.sender_ref || 'doctor',
-    input.viewer_active === true && Boolean(input.viewer_ref)
+    input.viewer_active === true && Boolean(input.viewer_ref),
+    { limit: input.limit, before: input.before, message_id: input.message_id }
   );
 };
 
