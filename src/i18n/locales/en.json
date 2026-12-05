@@ -1088,6 +1088,7 @@
   "notification.doctor_ivr_reply_body": "Open Asinu to view your consultation result.",
   "notification.doctor_ivr_request_body": "Open Asinu to answer your doctor's questions.",
   "doctor_ivr.invalid_input": "The interview input is not valid.",
+  "doctor_ivr.call_device_not_ready": "This device has not registered for doctor calls. Open a version of Asinu that supports calls and allow notifications.",
   "doctor_ivr.generation_failed": "Unable to generate valid questions. Retry or write your own.",
   "doctor_ivr.invalid_reply_draft": "AI could not generate a valid draft. You can try again or enter a reply.",
   "doctor_ivr.reply_draft_unavailable": "Unable to draft the reply. Please try again.",
