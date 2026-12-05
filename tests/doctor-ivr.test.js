@@ -932,6 +932,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       blood_pressure: [{ systolic: 126, diastolic: 79, occurred_at: '2026-10-20T07:00:00Z' }],
     });
     const draft = 'Khi gặp bác sĩ, anh hãy cho bác sĩ biết thời điểm bắt đầu ghi nhật ký.';
+    const doctorNotes = 'Xem lại mốc thời gian trong nhật ký.';
     const opinion = 'Giải thích mục đích của việc đem theo nhật ký.';
     const requestDraft = async (data) => {
       const response = { set: jest.fn().mockReturnThis(), json: jest.fn(), status: jest.fn() };
@@ -943,9 +944,10 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     };
     replyAi
       .mockResolvedValueOnce({ content: JSON.stringify({ reply: 'Anh có thể chia sẻ thêm không?' }) })
-      .mockResolvedValueOnce({ content: draft });
+      .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: draft, doctor_notes: doctorNotes }) });
     await expect(requestDraft({ session_id: s.id, doctor_opinion: ` ${opinion} ` })).resolves.toEqual({
       reply: draft,
+      doctor_notes: doctorNotes,
     });
     const prompt = JSON.parse(replyAi.mock.calls.at(-1)[0].prompt);
     expect(prompt.retry_instruction).toContain('Loại bỏ mọi câu hỏi, dấu hỏi');
@@ -995,8 +997,21 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       revision, conversation, ivr_rounds: prompt.ivr_rounds,
     });
     expect((await ivr.patientGet(pool, 1, s.id)).doctor_reply).toBeNull();
-    await invoke('reply', { session_id: s.id, reply: revisedReply });
-    expect((await ivr.patientGet(pool, 1, s.id)).doctor_reply).toBe(revisedReply);
+    const v4Reply = `Khi nào cần đi khám?\n${revisedReply}`;
+    clinicalContext.mockResolvedValueOnce({ conversation, clinical_intake: clinicalIntake });
+    replyAi.mockResolvedValueOnce({ content: 'Bản nháp cũ.' })
+      .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: v4Reply, doctor_notes: doctorNotes }) });
+    const loads = clinicalContext.mock.calls.length;
+    await expect(requestDraft({ session_id: s.id, prompt_version: 'compare' })).resolves.toEqual({
+      variants: [{ version: 'v3.1', reply: 'Bản nháp cũ.' }, { version: 'v4.0', reply: v4Reply, doctor_notes: doctorNotes }],
+    });
+    expect(clinicalContext.mock.calls.length - loads).toBe(1);
+    expect((await ivr.patientGet(pool, 1, s.id)).doctor_reply).toBeNull();
+    await expect(invoke('reply', { session_id: s.id, reply: v4Reply })).rejects.toMatchObject({ code: 'IVR_REPLY_NEEDS_FOLLOW_UP' });
+    await invoke('reply', { session_id: s.id, reply: v4Reply, prompt_version: 'v4.0' });
+    const patientResult = await ivr.patientGet(pool, 1, s.id);
+    expect(patientResult.doctor_reply).toBe(v4Reply);
+    expect(JSON.stringify(patientResult)).not.toContain(doctorNotes);
   });
   test('a reviewed video uses private delivery and the same final reply lifecycle', async () => {
     await newTask('final-video');

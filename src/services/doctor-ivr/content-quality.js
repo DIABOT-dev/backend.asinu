@@ -86,6 +86,17 @@ function asksForMoreInformation(text) {
     reply
   );
 }
+function requestsReplyInChat(text) {
+  const sentences = text.split(/[.!?？…\n]+/u);
+  return sentences.some((sentence) => {
+    const words = sentence.trim().replace(/\s+/gu, ' ');
+    const visitGuidance = /(?:khi|lúc|trong lần) (?:đi |tái )?khám|(?:khi|lúc) gặp bác sĩ/iu.test(words);
+    if (/(?:trả lời|phản hồi|nhắn lại) (?:ngay |tại đây|tin nhắn|câu hỏi)|(?:đợi|chờ) (?:bác|bạn|anh|chị) (?:trả lời|phản hồi)/iu.test(words)) return true;
+    if (visitGuidance) return false;
+    return /vui lòng trả lời|(?:cho (?:tôi|bác sĩ|mình) biết|chia sẻ thêm|cung cấp thêm (?:thông tin|chi tiết))|(?:bác|bạn|anh|chị|cô|chú|ông|bà) (?:có |đã |đang |còn )?[^.!?]{1,100} (?:không|chưa)(?: ạ)?$|(?:please (?:tell me|reply)|can you tell me)/iu.test(words);
+  });
+}
+
 function applyReportQuality(report, generated) {
   if (typeof generated?.summary !== 'string' || typeof generated?.draft_reply !== 'string')
     throw new Error('Invalid report');
@@ -145,6 +156,7 @@ module.exports = {
   questionIssues,
   questionMessages,
   asksForMoreInformation,
+  requestsReplyInChat,
   applyReportQuality,
   containsConfiguredRedFlag,
   reportFlags,

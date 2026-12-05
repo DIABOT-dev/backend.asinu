@@ -94,9 +94,11 @@ const loadDoctorClinicalContext = async (pool, input) => {
     throw integrationError(404, 'DOCTOR_TASK_NOT_FOUND', 'The Doctor task was not found.');
   }
   const patientSummary = input.touchpoint === 'patient_summary';
+  // JSONB keeps exact ages numeric and legacy age groups as text.
   const declaredProfile = patientSummary ? `,
-                CASE WHEN p.date_of_birth IS NULL THEN p.age
-                     ELSE EXTRACT(YEAR FROM AGE((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, p.date_of_birth))::int END AS age,
+                CASE WHEN p.date_of_birth IS NULL THEN to_jsonb(p.age)
+                     ELSE to_jsonb(EXTRACT(YEAR FROM AGE((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, p.date_of_birth))::int)
+                END AS age,
                 p.height_cm, p.weight_kg, p.blood_type,
                 p.body_type, p.joint_issues, p.flexibility, p.stairs_performance, p.exercise_freq,
                 p.walking_habit, p.water_intake, p.sleep_duration, p.sleep_hours, p.checkup_freq,
