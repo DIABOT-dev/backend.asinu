@@ -1121,8 +1121,11 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
         ),
       ]
     );
-    const recovered = await request(app).get('/api/mobile/med-schedules').set(auth(id));
-    expect(recovered.status).toBe(200);
+    const recoveries = await Promise.all(
+      Array.from({ length: 8 }, () => request(app).get('/api/mobile/med-schedules').set(auth(id)).expect(200))
+    );
+    expect(recoveries.every(({ body }) => body.drafts.length === 1 && body.draft.id === job)).toBe(true);
+    const recovered = recoveries[0];
     expect(recovered.body.draft.id).toBe(job);
     expect(recovered.body.draft.snapshot.items[0].confirmed).toBe(false);
     expect(recovered.body.draft.photos[media]).toMatch(/^\/api\/mobile\/med-media\//);

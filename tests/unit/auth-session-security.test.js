@@ -48,6 +48,27 @@ test('logout invalidates copied tokens and newly issued sessions remain usable',
   );
 });
 
+test('multiple routers validate once per HTTP request and still reject a revoked session', async () => {
+  const { app, pool, user } = fixture();
+  const router = express.Router();
+  router.use(authenticateJWT);
+  router.get('/status', authenticateJWT, (req, res) => res.json({ id: req.user.id }));
+  app.use('/nested', router);
+  const token = auth.issueJwt(user).token;
+  const call = () => request(app).get('/nested/status').auth(token, { type: 'bearer' });
+
+  const replies = await Promise.all([call(), call(), call()]);
+  expect(replies.map(({ status, body }) => [status, body.id])).toEqual([
+    [200, user.id],
+    [200, user.id],
+    [200, user.id],
+  ]);
+  expect(pool.query).toHaveBeenCalledTimes(3);
+  user.auth_token_version = 1;
+  await call().expect(401);
+  expect(pool.query).toHaveBeenCalledTimes(4);
+});
+
 test('legacy JWTs work until the first revocation and cannot bypass it', async () => {
   const { app, user } = fixture();
   const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '1h' });

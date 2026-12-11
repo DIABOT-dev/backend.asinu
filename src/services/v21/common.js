@@ -53,7 +53,9 @@ async function config(db, user) {
   }
 }
 async function assertFeature(db, user, feature) {
-  if (!(await config(db, user))[feature]) throw error('V21_FEATURE_DISABLED', 404);
+  const flags = await config(db, user);
+  if (!flags[feature]) throw error('V21_FEATURE_DISABLED', 404);
+  return flags;
 }
 async function patientAccess(db, actor, patient, { selfOnly = false } = {}) {
   actor = idSchema.parse(actor);

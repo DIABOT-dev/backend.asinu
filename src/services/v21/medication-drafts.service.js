@@ -85,40 +85,41 @@ async function access(db, actor, patient) {
   med.requireEncryption();
   return patient;
 }
-async function read(db, actor, patient, { recoverLegacy = true } = {}) {
-  patient = await access(db, actor, patient);
-  const load = async () =>
-    (
-      await db.query(
-        "SELECT * FROM med_setup_drafts WHERE actor_id=$1 AND patient_user_id=$2 AND state='ACTIVE' ORDER BY updated_at DESC,id DESC",
-        [actor, patient]
+const activeDraftsSql = `SELECT * FROM med_setup_drafts
+  WHERE actor_id=$1 AND patient_user_id=$2 AND state='ACTIVE'`;
+const legacyScanSql = `FROM med_scan_jobs j WHERE j.uploader_id=$1 AND j.patient_user_id=$2
+  AND j.status IN ('DONE','UNREADABLE') AND j.result_json IS NOT NULL AND j.media_id IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM med_items i WHERE i.photo_media_id=j.media_id)
+  AND NOT EXISTS (SELECT 1 FROM med_setup_drafts d WHERE d.actor_id=$1 AND d.patient_user_id=$2)`;
+
+async function read(db, actor, patient, options) {
+  const authorizedPatient = await access(db, actor, patient);
+  return readAuthorizedDrafts(db, actor, authorizedPatient, options);
+}
+
+// The caller has already checked patient access, the feature and encryption.
+async function readAuthorizedDrafts(db, actor, patient, { recoverLegacy = true } = {}) {
+  const scope = [actor, patient];
+  const load = () => db.query(`${activeDraftsSql} ORDER BY updated_at DESC,id DESC`, scope);
+  const current = recoverLegacy
+    ? await db.query(
+        `WITH active AS (${activeDraftsSql})
+         SELECT d.*, recovery.needed AS needs_recovery
+           FROM (SELECT NOT EXISTS (SELECT 1 FROM active) AND EXISTS (SELECT 1 ${legacyScanSql}) AS needed) recovery
+           LEFT JOIN active d ON TRUE ORDER BY d.updated_at DESC,d.id DESC`,
+        scope
       )
-    ).rows;
-  let rows = await load();
-  if (!rows.length && recoverLegacy) {
-    // Recover a pre-draft upload once. A delete/save tombstone prevents old
-    // scans from reappearing. This never runs the model or creates med_items.
+    : await load();
+  let rows = current.rows.filter((row) => row.id != null);
+  if (current.rows[0]?.needs_recovery) {
+    // Recheck the candidate and access under the same patient lock as draft writers.
     await c.transaction(db, async (tx) => {
       await c.lockPatient(tx, patient);
       await access(tx, actor, patient);
-      if (
-        (
-          await tx.query(
-            'SELECT 1 FROM med_setup_drafts WHERE actor_id=$1 AND patient_user_id=$2',
-            [actor, patient]
-          )
-        ).rowCount
-      )
-        return;
-      const job = (
-        await tx.query(
-          `SELECT j.* FROM med_scan_jobs j WHERE j.uploader_id=$1 AND j.patient_user_id=$2
-        AND j.status IN('DONE','UNREADABLE') AND j.result_json IS NOT NULL AND j.media_id IS NOT NULL
-        AND NOT EXISTS(SELECT 1 FROM med_items i WHERE i.photo_media_id=j.media_id)
-        ORDER BY j.created_at DESC LIMIT 1`,
-          [actor, patient]
-        )
-      ).rows[0];
+      const { rows: [job] } = await tx.query(
+        `SELECT j.* ${legacyScanSql} ORDER BY j.created_at DESC LIMIT 1`,
+        scope
+      );
       if (!job) return;
       const result = JSON.parse(med.reveal(patient, 'med_scan_jobs.result_json', job.result_json));
       const items = (result.readable !== false && Array.isArray(result.items) ? result.items : [])
@@ -154,7 +155,7 @@ async function read(db, actor, patient, { recoverLegacy = true } = {}) {
       });
       await write(tx, actor, patient, { id: job.id, revision: 0, snapshot });
     });
-    rows = await load();
+    rows = (await load()).rows;
   }
   const drafts = rows.map((row) => {
     const snapshot = snapshotSchema.parse(
@@ -263,4 +264,4 @@ async function remove(pool, actor, patient, id, revision) {
     return { removed: true };
   });
 }
-module.exports = { read, write, remove, snapshotSchema };
+module.exports = { read, readAuthorizedDrafts, write, remove, snapshotSchema };

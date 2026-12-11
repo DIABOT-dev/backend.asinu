@@ -77,7 +77,7 @@ async function patients(db, actor) {
 }
 async function overview(db, actor, patient, { includePaused = false } = {}) {
   patient = await c.patientAccess(db, actor, patient);
-  await c.assertFeature(db, patient, 'medication');
+  const flags = await c.assertFeature(db, patient, 'medication');
   requireEncryption();
   const [items, schedules, meals, profile] = await Promise.all([
     db.query('SELECT * FROM med_items WHERE patient_user_id=$1 AND active ORDER BY created_at', [
@@ -92,16 +92,18 @@ async function overview(db, actor, patient, { includePaused = false } = {}) {
       [patient, includePaused]
     ),
     db.query('SELECT * FROM user_meal_times WHERE user_id=$1', [patient]),
-    db.query('SELECT medical_conditions FROM user_onboarding_profiles WHERE user_id=$1', [patient]),
+    db.query(
+      `SELECT p.medical_conditions, n.reminders_enabled FROM users u
+       LEFT JOIN user_onboarding_profiles p ON p.user_id=u.id
+       LEFT JOIN user_notification_preferences n ON n.user_id=u.id
+       WHERE u.id=$1`,
+      [patient]
+    ),
   ]);
-  const prefs = (
-    await db.query('SELECT reminders_enabled FROM user_notification_preferences WHERE user_id=$1', [
-      patient,
-    ])
-  ).rows[0];
+  const preferences = profile.rows[0];
   const self = Number(actor) === patient;
   return {
-    remindersEnabled: prefs?.reminders_enabled !== false,
+    remindersEnabled: preferences?.reminders_enabled !== false,
     problemsOnly: !self,
     patientId: patient,
     items: items.rows.map(publicItem),
@@ -112,10 +114,10 @@ async function overview(db, actor, patient, { includePaused = false } = {}) {
       dinner: '18:00',
       bedtime: '21:30',
     },
-    conditions: profile.rows[0]?.medical_conditions || [],
+    conditions: preferences?.medical_conditions || [],
     self,
-    flags: await c.config(db, patient),
-    ...(await require('./medication-drafts.service').read(db, actor, patient)),
+    flags,
+    ...(await require('./medication-drafts.service').readAuthorizedDrafts(db, actor, patient)),
   };
 }
 async function createItem(pool, actor, patient, body) {
