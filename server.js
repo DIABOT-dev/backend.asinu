@@ -116,11 +116,10 @@ app.get('/api/healthz/detailed', async (req, res) => {
 });
 // -------------------------
 
-// Rate limiting - relaxed for mobile app usage
-// 1000 requests per 15 minutes per IP (more reasonable for mobile apps with multiple API calls)
+// General API allowance per IP. Authentication and feature limits are separate.
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 1000,
+  max: 3_000,
   message: { ok: false, error: t('error.too_many_requests', getLang(null)) },
   standardHeaders: true,
   legacyHeaders: false,
