@@ -110,20 +110,20 @@ describe('temporarily hidden health measurement notifications', () => {
       query: jest
         .fn()
         .mockResolvedValueOnce({ rows: [visible] })
-        .mockResolvedValueOnce({ rows: [{ count: '1' }] })
-        .mockResolvedValueOnce({ rows: [{ count: '1' }] }),
+        .mockResolvedValueOnce({ rows: [{ total: '14', unread_count: '2' }] }),
     };
     await expect(getNotifications(pool, 42, { page: 2, limit: 10 })).resolves.toEqual({
       ok: true,
       notifications: [visible],
-      pagination: { page: 2, limit: 10, total: 1, unreadCount: 1 },
+      pagination: { page: 2, limit: 10, total: 14, unreadCount: 2 },
     });
+    expect(pool.query).toHaveBeenCalledTimes(2);
     expect(pool.query.mock.calls[0][1]).toEqual([42, 10, 10, HEALTH_METRIC_REMINDER_TYPES]);
     expect(pool.query.mock.calls[0][0]).toContain('NOT (type = ANY($4::text[]))');
-    for (const [sql, values] of pool.query.mock.calls.slice(1)) {
-      expect(sql).toContain('NOT (type = ANY($2::text[]))');
-      expect(values).toEqual([42, HEALTH_METRIC_REMINDER_TYPES]);
-    }
+    const [sql, values] = pool.query.mock.calls[1];
+    expect(sql).toContain('NOT (type = ANY($2::text[]))');
+    expect(sql).toContain('FILTER (WHERE is_read = false)');
+    expect(values).toEqual([42, HEALTH_METRIC_REMINDER_TYPES]);
   });
   test('mark-all-read preserves the unread state of temporarily hidden history', async () => {
     const pool = { query: jest.fn().mockResolvedValue({ rows: [{ id: 1 }] }) };
@@ -151,8 +151,7 @@ describe('temporarily hidden health measurement notifications', () => {
       query: jest
         .fn()
         .mockResolvedValueOnce({ rows: [] })
-        .mockResolvedValueOnce({ rows: [{ count: 0 }] })
-        .mockResolvedValueOnce({ rows: [{ count: 0 }] }),
+        .mockResolvedValueOnce({ rows: [{ total: 0, unread_count: 0 }] }),
     };
     await expect(getNotifications(pool, 42)).resolves.toMatchObject({ ok: true });
     expect(pool.query.mock.calls[0][1]).toEqual([42, 20, 0, []]);

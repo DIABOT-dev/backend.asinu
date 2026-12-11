@@ -74,13 +74,9 @@ async function getNotifications(pool, userId, options = {}) {
       [userId, limit, offset, hiddenTypes]
     );
 
-    const countResult = await pool.query(
-      'SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND NOT (type = ANY($2::text[]))',
-      [userId, hiddenTypes]
-    );
-
-    const unreadResult = await pool.query(
-      'SELECT COUNT(*) FROM notifications WHERE user_id = $1 AND is_read = false AND NOT (type = ANY($2::text[]))',
+    const { rows: [counts] } = await pool.query(
+      `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_read = false) AS unread_count
+       FROM notifications WHERE user_id = $1 AND NOT (type = ANY($2::text[]))`,
       [userId, hiddenTypes]
     );
 
@@ -90,8 +86,8 @@ async function getNotifications(pool, userId, options = {}) {
       pagination: {
         page,
         limit,
-        total: parseInt(countResult.rows[0].count),
-        unreadCount: parseInt(unreadResult.rows[0].count),
+        total: Number(counts.total),
+        unreadCount: Number(counts.unread_count),
       },
     };
   } catch (err) {
