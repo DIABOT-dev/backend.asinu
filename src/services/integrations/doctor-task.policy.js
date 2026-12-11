@@ -199,6 +199,11 @@ const doctorMessageQuerySchema = doctorMessageIdentitySchema.extend({
   message: 'An earlier message page requires a limit and a single cursor.',
 });
 
+const doctorMessagePreviewsSchema = doctorMessageIdentitySchema.pick({ tenant_id: true }).extend({
+  viewer_ref: z.string().trim().min(1).max(160),
+  tasks: z.array(doctorMessageIdentitySchema.pick({ task_id: true, app_user_id: true })).min(1).max(50),
+});
+
 const presenceFields = {
   session_id: z.string().uuid(),
   revision: z.number().int().positive(),
@@ -533,6 +538,7 @@ module.exports = {
   patientMessageRequestSchema,
   messageActionSchema,
   doctorMessageQuerySchema,
+  doctorMessagePreviewsSchema,
   doctorPresenceSchema,
   doctorPortalPresenceSchema,
   doctorMessageSendSchema,

@@ -13,6 +13,7 @@ jest.mock('../../src/services/integrations/doctor-lifecycle.service', () => ({
 }));
 jest.mock('../../src/services/integrations/doctor-messaging.service', () => ({
   queryDoctorMessages: jest.fn(),
+  queryDoctorMessagePreviews: jest.fn(),
   setDoctorChatPresence: jest.fn(),
   setDoctorPortalPresence: jest.fn(),
   sendDoctorMessage: jest.fn(),
@@ -50,6 +51,13 @@ const signedCases = [
     schema: policy.doctorMessageQuerySchema,
     errorKey: 'error.invalid_message_query',
     input: base,
+  },
+  {
+    path: '/messages/previews',
+    operation: messaging.queryDoctorMessagePreviews,
+    schema: policy.doctorMessagePreviewsSchema,
+    errorKey: 'error.invalid_message_query',
+    input: { tenant_id: base.tenant_id, viewer_ref: ' doctor-1 ', tasks: [{ task_id: base.task_id, app_user_id: base.app_user_id }] },
   },
   {
     path: '/messages/presence',
@@ -139,6 +147,7 @@ test('exposes the expected Doctor integration endpoints and methods', () => {
     'POST /patient-files',
     'POST /lifecycle',
     'POST /messages/query',
+    'POST /messages/previews',
     'POST /messages/presence',
     'POST /portal/presence',
     'POST /messages/send',

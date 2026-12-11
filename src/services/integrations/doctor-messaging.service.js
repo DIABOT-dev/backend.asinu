@@ -1284,6 +1284,67 @@ const queryDoctorMessages = async (pool, req, input) => {
   );
 };
 
+const queryDoctorMessagePreviews = async (pool, req, input) => {
+  verifyDoctorSignature(req);
+  const { tenantId } = assertProfileRequest({ tenant_id: input.tenant_id, ...input.tasks[0] });
+  const { rows } = await pool.query(
+    `WITH requested AS (
+       SELECT DISTINCT task_id, app_user_id FROM jsonb_to_recordset($2::jsonb) AS pair(task_id text, app_user_id text)
+     ), owned AS (
+       SELECT requested.task_id, requested.app_user_id::bigint AS user_id FROM requested
+       JOIN LATERAL (
+         SELECT payload->'payload'->>'app_user_id' AS app_user_id FROM doctor_task_outbox
+         WHERE tenant_id = $1 AND payload->>'event_type' = 'doctor.task.requested'
+           AND payload->'payload'->>'task_id' = requested.task_id
+         ORDER BY created_at ASC LIMIT 1
+       ) owner ON owner.app_user_id = requested.app_user_id
+     )
+     SELECT owned.task_id, latest.id, latest.sender_type, latest.sender_ref, latest.message_type,
+            latest.content, latest.created_at, latest.client_message_id, latest.is_deleted,
+            owned.user_id, session.doctor_id AS ivr_doctor_id, unread.count AS unread_count
+       FROM owned
+       LEFT JOIN LATERAL (
+         SELECT m.id, m.sender_type, m.sender_ref, m.message_type, m.created_at, m.client_message_id,
+                CASE WHEN m.deleted_at IS NULL THEN m.content END AS content,
+                (m.deleted_at IS NOT NULL) AS is_deleted
+           FROM doctor_task_messages m
+          WHERE m.tenant_id = $1 AND m.task_id = owned.task_id AND m.user_id = owned.user_id
+            AND NOT EXISTS (SELECT 1 FROM doctor_task_message_deletions d
+              WHERE d.tenant_id = $1 AND d.task_id = m.task_id AND d.message_id = m.id
+                AND d.viewer_type = 'doctor' AND d.viewer_ref = $3)
+          ORDER BY m.created_at DESC, m.id DESC LIMIT 1
+       ) latest ON TRUE
+       LEFT JOIN doctor_ivr_sessions session ON latest.sender_ref = $4
+        AND session.id = latest.client_message_id AND session.tenant_id = $1
+        AND session.task_id = owned.task_id AND session.user_id = owned.user_id
+       CROSS JOIN LATERAL (
+         SELECT COUNT(*)::int AS count FROM doctor_task_messages m
+          WHERE m.tenant_id = $1 AND m.task_id = owned.task_id AND m.user_id = owned.user_id
+            AND m.sender_type = 'patient' AND m.read_at IS NULL AND m.deleted_at IS NULL
+            AND NOT EXISTS (SELECT 1 FROM doctor_task_message_deletions d
+              WHERE d.tenant_id = $1 AND d.task_id = m.task_id AND d.message_id = m.id
+                AND d.viewer_type = 'doctor' AND d.viewer_ref = $3)
+       ) unread`,
+    [tenantId, JSON.stringify(input.tasks), input.viewer_ref, ivrQuestionSender]
+  );
+  return { items: rows.map(({ task_id, unread_count, user_id, ...latest }) => {
+    if (!latest.id) return { task_id, latest_message: null, unread_count };
+    const { content } = decryptMessage({ content: latest.content, user_id });
+    const mediaPrefix = ['[ASINU_ATTACHMENT]', '[ASINU_VOICE]'].find((prefix) => content?.startsWith(prefix));
+    return {
+      task_id,
+      unread_count,
+      latest_message: {
+        ...latest,
+        task_id,
+        sender_ref: latest.sender_type === 'patient' ? null : latest.sender_ref,
+        sender_type: latest.sender_ref === ivrCompletionSender ? 'system' : latest.sender_type,
+        content: mediaPrefix ? `${mediaPrefix}{}` : content,
+      },
+    };
+  }) };
+};
+
 const setDoctorChatPresence = async (pool, req, input) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(input);
@@ -1516,6 +1577,7 @@ module.exports = {
   sendPatientVoice,
   messageAction,
   queryDoctorMessages,
+  queryDoctorMessagePreviews,
   setDoctorChatPresence,
   setDoctorPortalPresence,
   sendDoctorMessage,
