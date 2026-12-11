@@ -180,7 +180,9 @@ function createDoctorIvrController(pool) {
       const input = z
         .object({ tenant_id: z.string().min(1), task_id: z.string().min(1) })
         .parse(req.query);
-      return json(res, await ivr.patientList(pool, req.user.id, input.tenant_id, input.task_id));
+      return json(res, await ivr.patientList(pool, req.user.id, input.tenant_id, input.task_id, {
+        summary: req.query.view === 'summary',
+      }));
     }),
     getSession: handle(async (req, res) =>
       json(res, await ivr.patientGet(pool, req.user.id, uuid(req.params.id)))

@@ -1,6 +1,7 @@
 process.env.JWT_SECRET = 'ivr-http-fixture-secret';
 jest.mock('../src/services/doctor-ivr/ivr.service', () => ({
   patientAction: jest.fn(),
+  patientList: jest.fn(),
   replyAudio: jest.fn(),
   enabled: jest.fn(() => true),
 }));
@@ -106,6 +107,20 @@ describe('patient IVR HTTP contract with actual authentication and input validat
     const result = await request(app).get('/api/doctor/ivr/config').auth(token, { type: 'bearer' });
     expect(result.status).toBe(200);
     expect(result.body.capabilities).toEqual({ app: true, call: false });
+  });
+
+  test('session summary uses the authenticated patient and disables response caching', async () => {
+    const path = '/api/doctor/ivr/sessions?tenant_id=clinic&task_id=case-a';
+    const summary = { enabled: true, sessions: [{ id, task_id: 'case-a', status: 'sent', has_reply: false }] };
+    ivr.patientList.mockResolvedValue(summary);
+    await request(app).get(`${path}&view=summary`).expect(401);
+    expect(ivr.patientList).not.toHaveBeenCalled();
+    const result = await request(app).get(`${path}&view=summary`).auth(token, { type: 'bearer' }).expect(200);
+    expect(result.body.data).toEqual(summary);
+    expect(result.headers['cache-control']).toBe('no-store');
+    expect(ivr.patientList).toHaveBeenLastCalledWith(pool, 1, 'clinic', 'case-a', { summary: true });
+    await request(app).get(path).auth(token, { type: 'bearer' }).expect(200);
+    expect(ivr.patientList).toHaveBeenLastCalledWith(pool, 1, 'clinic', 'case-a', { summary: false });
   });
 
   test('reply narration requires an authenticated patient and disables HTTP caching', async () => {

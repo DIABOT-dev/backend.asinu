@@ -1,6 +1,8 @@
 'use strict';
 
 const { randomBytes } = require('node:crypto');
+const { readFileSync } = require('node:fs');
+const path = require('node:path');
 const { Pool } = require('pg');
 const { databaseOptions } = require('../../src/lib/database-options');
 jest.mock('../../src/lib/redis', () => ({ cacheDel: jest.fn(async () => {}) }));
@@ -41,6 +43,7 @@ describeDb('subscription expiry on isolated PostgreSQL tables', () => {
       CREATE TABLE consultation_credit_ledger (household_id bigint, delta integer);
       CREATE TABLE user_connections (requester_id integer, addressee_id integer, status text);
     `);
+    await pool.query(readFileSync(path.join(__dirname, '../../db/migrations/133_doctor_credit_reservations.sql'), 'utf8'));
   });
 
   afterAll(async () => {

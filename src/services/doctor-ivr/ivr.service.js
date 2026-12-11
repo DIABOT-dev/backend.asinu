@@ -160,10 +160,12 @@ async function audit(db, s, actor, type, detail = {}, sessionId = null) {
   );
   return eventId;
 }
+const sessionWithQuestionSet = `SELECT s.*,q.content_enc,q.version,q.source,q.created_by
+  FROM doctor_ivr_sessions s JOIN doctor_ivr_question_sets q ON q.id=s.question_set_id`;
 async function getSession(db, id, user, lock = false) {
   const row = (
     await db.query(
-      `SELECT s.*,q.content_enc,q.version,q.source,q.created_by FROM doctor_ivr_sessions s JOIN doctor_ivr_question_sets q ON q.id=s.question_set_id WHERE s.id=$1 AND s.user_id=$2 ${lock ? 'FOR UPDATE OF s' : ''}`,
+      `${sessionWithQuestionSet} WHERE s.id=$1 AND s.user_id=$2 ${lock ? 'FOR UPDATE OF s' : ''}`,
       [id, user]
     )
   ).rows[0];
@@ -215,9 +217,10 @@ async function serialize(db, s, { doctor = false, actor = String(s.user_id), tas
   const content = reveal(s.user_id, 'question-set', s.content_enc);
   const reply = reveal(s.user_id, 'reply', s.reply_enc);
   const answers = await loadActiveAnswers(db, s, actor);
-  const report = (await db.query('SELECT * FROM doctor_ivr_reports WHERE session_id=$1', [s.id]))
-    .rows[0];
-  const reportValue = doctor && report ? reveal(s.user_id, 'report', report.report_enc) : null;
+  const report = doctor
+    ? (await db.query('SELECT * FROM doctor_ivr_reports WHERE session_id=$1', [s.id])).rows[0]
+    : null;
+  const reportValue = report ? reveal(s.user_id, 'report', report.report_enc) : null;
   if (reportValue) {
     const history = (
       await db.query(
@@ -1247,19 +1250,34 @@ async function doctorOperation(pool, input) {
   }
   throw error('IVR_INVALID_OPERATION', 'Thao tác không hợp lệ.', 400);
 }
-async function patientList(pool, user, tenant, taskId) {
+async function patientList(pool, user, tenant, taskId, { summary = false } = {}) {
+  if (summary && !enabled()) return { enabled: false, sessions: [] };
   await scope(pool, { tenant_id: tenant, task_id: taskId, app_user_id: user });
+  if (summary) {
+    const { rows } = await pool.query(
+      `SELECT id, task_id, status, reply_enc FROM doctor_ivr_sessions
+        WHERE user_id=$1 AND tenant_id=$2 AND task_id=$3 ORDER BY created_at DESC LIMIT 10`,
+      [user, tenant, taskId]
+    );
+    return {
+      enabled: true,
+      sessions: rows.map(({ id, task_id, status, reply_enc }) => {
+        const reply = reveal(user, 'reply', reply_enc);
+        const has_reply_video = Boolean(reply?.public_id);
+        return { id, task_id, status, has_reply: Boolean(replyText(reply)) || has_reply_video, has_reply_video };
+      }),
+    };
+  }
   const rows = (
     await pool.query(
-      'SELECT id FROM doctor_ivr_sessions WHERE user_id=$1 AND tenant_id=$2 AND task_id=$3 ORDER BY created_at DESC LIMIT 10',
+      `${sessionWithQuestionSet}
+       WHERE s.user_id=$1 AND s.tenant_id=$2 AND s.task_id=$3 ORDER BY s.created_at DESC LIMIT 10`,
       [user, tenant, taskId]
     )
   ).rows;
   return {
     enabled: true,
-    sessions: await Promise.all(
-      rows.map(async (row) => serialize(pool, await getSession(pool, row.id, user)))
-    ),
+    sessions: await Promise.all(rows.map((row) => serialize(pool, row))),
   };
 }
 async function patientGet(pool, user, id) {
