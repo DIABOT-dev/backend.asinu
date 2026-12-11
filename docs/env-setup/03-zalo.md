@@ -182,3 +182,18 @@ Backend log nên có:
 - Zalo App ID **public** (xuất hiện trong URL scheme), không cần giấu
 - Zalo Secret Key **bí mật**, không bao giờ commit / share qua chat
 - Mỗi App ID có giới hạn call rate, dashboard hiển thị usage real-time
+
+## Gửi thử một tin từ OA qua ZBS
+
+OA doanh nghiệp cần được xác thực, có gói hỗ trợ gửi ZBS qua OpenAPI và được liên kết với tài khoản ZBS. Trong các gói OA hiện hành, **Tăng trưởng** và **Toàn diện** hỗ trợ tính năng này. Uỷ quyền Zalo App cho OA để lấy OA access token. [Quyền lợi các gói OA](https://zalo.solutions/oa/pricing)
+
+API cần ID mẫu đã duyệt và số điện thoại Zalo của người nhận. Có thể dùng **Gửi thử mẫu ZBS** bên dưới khung xem trước để kiểm tra bản nháp ngay trong ZBS. [Tạo mẫu ZBS](https://zalo.solutions/business-message/guidelines/huong-dan-tao-mau-thong-bao-zns)
+
+Khai báo các biến sau trong tệp `.env` cục bộ của backend.
+
+- `ZALO_OA_ACCESS_TOKEN` là token của OA từ API Explorer.
+- `ZALO_ZBS_TEST_PHONE` là số Zalo Việt Nam của người nhận thử.
+- `ZALO_ZBS_TEST_TEMPLATE_ID` là ID mẫu đã duyệt.
+- `ZALO_ZBS_TEST_TEMPLATE_DATA` là đối tượng JSON với các tham số của mẫu và giá trị giả lập. Dùng `{}` nếu mẫu không có tham số.
+
+Chạy `npm run zalo:send-test` để kiểm tra cấu hình. Lệnh `npm run zalo:send-test -- --send` gửi một request và in mã đối soát cùng mã tin khi Zalo chấp nhận. Đối chiếu trên Zalo của người nhận để xác nhận tin đã đến. [API gửi tin ZBS](https://zalo.solutions/business-message/guidelines/en/gui-api)
