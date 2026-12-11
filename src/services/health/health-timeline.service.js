@@ -77,19 +77,30 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
               bp.systolic, bp.diastolic, bp.pulse,
               glucose.value AS glucose_value, glucose.unit AS glucose_unit,
               medication.med_name, medication.dose_text, medication.frequency_text,
-
               water.volume_ml,
               meal.calories_kcal, meal.carbs_g, meal.protein_g, meal.fat_g, meal.meal_text,
               insulin.insulin_type, insulin.dose_units, insulin.unit AS insulin_unit,
               insulin.timing, insulin.injection_site
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
-         LEFT JOIN blood_pressure_logs bp ON bp.log_id = common.id
-         LEFT JOIN glucose_logs glucose ON glucose.log_id = common.id
-         LEFT JOIN medication_logs medication ON medication.log_id = common.id
-
-         LEFT JOIN water_logs water ON water.log_id = common.id
-         LEFT JOIN meal_logs meal ON meal.log_id = common.id
-         LEFT JOIN insulin_logs insulin ON insulin.log_id = common.id
+         -- Each detail has one row per log. Keep the lookups scoped to the selected log IDs.
+         LEFT JOIN LATERAL (
+           SELECT systolic, diastolic, pulse FROM blood_pressure_logs WHERE log_id = common.id LIMIT 1
+         ) bp ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT value, unit FROM glucose_logs WHERE log_id = common.id LIMIT 1
+         ) glucose ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT med_name, dose_text, frequency_text FROM medication_logs WHERE log_id = common.id LIMIT 1
+         ) medication ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT volume_ml FROM water_logs WHERE log_id = common.id LIMIT 1
+         ) water ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT calories_kcal, carbs_g, protein_g, fat_g, meal_text FROM meal_logs WHERE log_id = common.id LIMIT 1
+         ) meal ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT insulin_type, dose_units, unit, timing, injection_site FROM insulin_logs WHERE log_id = common.id LIMIT 1
+         ) insulin ON TRUE
         WHERE common.user_id = $1
           AND (NOT $2::boolean OR common.log_type IN ('bp', 'blood_pressure', 'glucose', 'medication', 'water', 'meal', 'insulin'))
         ORDER BY common.occurred_at ASC, common.id ASC`,

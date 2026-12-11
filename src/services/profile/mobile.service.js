@@ -362,6 +362,35 @@ async function createLog(pool, userId, payload, { requestKey } = {}) {
   }
 }
 
+async function attachLogDetails(pool, userId, logs) {
+  const idsByType = new Map();
+  for (const log of logs) {
+    if (!Object.hasOwn(DETAIL_TABLES, log.log_type)) continue;
+    const ids = idsByType.get(log.log_type) ?? [];
+    ids.push(log.id);
+    idsByType.set(log.log_type, ids);
+  }
+
+  const detailsById = new Map();
+  await Promise.all(
+    Array.from(idsByType, async ([type, ids]) => {
+      const { table, columns } = DETAIL_TABLES[type];
+      const { rows } = await pool.query(
+        `SELECT log_id, ${columns.join(', ')} FROM ${table} WHERE log_id = ANY($1::uuid[])`,
+        [ids]
+      );
+      for (const { log_id: id, ...detail } of rows) {
+        if (type === 'medication') {
+          detail.med_name = decryptHealthField(userId, 'medication_logs.med_name', detail.med_name);
+        }
+        detailsById.set(id, detail);
+      }
+    })
+  );
+
+  return logs.map((log) => ({ ...log, detail: detailsById.get(log.id) ?? {} }));
+}
+
 /**
  * Get recent logs for a user
  * @param {Object} pool - Database pool
@@ -391,31 +420,7 @@ async function getRecentLogs(pool, userId, options = {}) {
         fetchAll ? [userId] : [userId, limit]
       );
 
-      // Fetch details for each log type
-      const logs = await Promise.all(
-        commonResult.rows.map(async (commonLog) => {
-          const detailData = {};
-          const detail = DETAIL_TABLES[commonLog.log_type];
-
-          if (detail) {
-            const detailResult = await pool.query(
-              `SELECT ${detail.columns.join(', ')} FROM ${detail.table} WHERE log_id = $1`,
-              [commonLog.id]
-            );
-
-            if (detailResult.rows.length > 0) {
-              detail.columns.forEach((col) => {
-                detailData[col] = col === 'med_name' ? decryptHealthField(userId, 'medication_logs.med_name', detailResult.rows[0][col]) : detailResult.rows[0][col];
-              });
-            }
-          }
-
-          return {
-            ...commonLog,
-            detail: detailData,
-          };
-        })
-      );
+      const logs = await attachLogDetails(pool, userId, commonResult.rows);
 
       return { ok: true, logs };
     }
@@ -460,7 +465,8 @@ async function getTodayLogs(pool, userId, options = {}) {
   }
 
   try {
-    const todayCondition = "DATE(occurred_at AT TIME ZONE 'Asia/Ho_Chi_Minh') = CURRENT_DATE";
+    const todayCondition = `occurred_at >= (CURRENT_DATE::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')
+      AND occurred_at < ((CURRENT_DATE + 1)::timestamp AT TIME ZONE 'Asia/Ho_Chi_Minh')`;
 
     if (!type) {
       // Lấy tất cả logs hôm nay
@@ -473,31 +479,7 @@ async function getTodayLogs(pool, userId, options = {}) {
         [userId]
       );
 
-      // Lấy chi tiết cho từng log
-      const logs = await Promise.all(
-        commonResult.rows.map(async (commonLog) => {
-          const detailData = {};
-          const detail = DETAIL_TABLES[commonLog.log_type];
-
-          if (detail) {
-            const detailResult = await pool.query(
-              `SELECT ${detail.columns.join(', ')} FROM ${detail.table} WHERE log_id = $1`,
-              [commonLog.id]
-            );
-
-            if (detailResult.rows.length > 0) {
-              detail.columns.forEach((col) => {
-                detailData[col] = col === 'med_name' ? decryptHealthField(userId, 'medication_logs.med_name', detailResult.rows[0][col]) : detailResult.rows[0][col];
-              });
-            }
-          }
-
-          return {
-            ...commonLog,
-            detail: detailData,
-          };
-        })
-      );
+      const logs = await attachLogDetails(pool, userId, commonResult.rows);
 
       // Thống kê theo loại
       const typeCount = {};

@@ -229,19 +229,30 @@ async function inputSnapshot(pool, userId) {
       `SELECT c.id, c.log_type, c.occurred_at, c.source, c.note, c.metadata,
               g.value AS glucose_value, g.unit AS glucose_unit,
               bp.systolic, bp.diastolic, bp.pulse,
-
               wa.volume_ml,
               ml.med_name, ml.dose_text, ml.dose_value, ml.dose_unit,
               meal.calories_kcal, meal.carbs_g, meal.protein_g, meal.fat_g, meal.meal_text,
               insulin.insulin_type, insulin.dose_units, insulin.unit AS insulin_unit
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
-         LEFT JOIN glucose_logs g ON g.log_id = c.id
-         LEFT JOIN blood_pressure_logs bp ON bp.log_id = c.id
-
-         LEFT JOIN water_logs wa ON wa.log_id = c.id
-         LEFT JOIN medication_logs ml ON ml.log_id = c.id
-         LEFT JOIN meal_logs meal ON meal.log_id = c.id
-         LEFT JOIN insulin_logs insulin ON insulin.log_id = c.id
+         -- Each detail has one row per log. Keep the lookups scoped to the selected log IDs.
+         LEFT JOIN LATERAL (
+           SELECT value, unit FROM glucose_logs WHERE log_id = c.id LIMIT 1
+         ) g ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT systolic, diastolic, pulse FROM blood_pressure_logs WHERE log_id = c.id LIMIT 1
+         ) bp ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT volume_ml FROM water_logs WHERE log_id = c.id LIMIT 1
+         ) wa ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT med_name, dose_text, dose_value, dose_unit FROM medication_logs WHERE log_id = c.id LIMIT 1
+         ) ml ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT calories_kcal, carbs_g, protein_g, fat_g, meal_text FROM meal_logs WHERE log_id = c.id LIMIT 1
+         ) meal ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT insulin_type, dose_units, unit FROM insulin_logs WHERE log_id = c.id LIMIT 1
+         ) insulin ON TRUE
         WHERE c.user_id = $1 AND c.occurred_at >= NOW() - INTERVAL '30 days'
         ORDER BY c.occurred_at DESC`,
       [userId]
