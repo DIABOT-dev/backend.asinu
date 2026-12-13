@@ -1,5 +1,13 @@
 # 06 · SePay (Cổng thanh toán)
 
+## Ca tư vấn lẻ
+
+Migration `147_doctor_consultation_sepay.sql` gắn đơn SePay với ID ca tư vấn. Giá ca lẻ là **100.000 ₫**. Yêu cầu mới ưu tiên lượt tư vấn từ gói năm nếu có. Luồng duyệt hồ sơ check-in dùng chính sách riêng.
+
+Cấu hình `DOCTOR_CONSULTATION_SEPAY_ENABLED=true` sau khi bản app có màn thanh toán đã được phân phối và webhook đã được kiểm tra bằng Test Mode của SePay. Webhook dùng chung `POST /api/payments/webhook` với xác thực API Key. Nếu cấu hình bộ lọc trên SePay, webhook cần nhận giao dịch có nội dung chứa mã `ASINUDR`.
+
+App tạo và lưu mã thanh toán gắn với yêu cầu tư vấn. Khi bệnh nhân bấm kiểm tra, app gửi lại yêu cầu với cùng ID. Backend chỉ đưa ca vào hàng đợi khi đã nhận giao dịch khớp mã, số tiền và tài khoản nhận. Chuyển sai số tiền hoặc chuyển thêm được lưu để đối soát thủ công trong `doctor_consultation_payment_receipts`; luồng này chưa tự hoàn tiền. Tắt cờ tạo đơn mới vẫn cho phép tiếp tục các đơn đã phát hành.
+
 **Cần lấy 3 biến:**
 - `SEPAY_ACCOUNT_NUMBER`
 - `SEPAY_BANK_CODE`

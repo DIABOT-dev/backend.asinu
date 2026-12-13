@@ -12,6 +12,7 @@ const subscriptionService = require('./subscription.service');
 const { t } = require('../../i18n');
 const { sendAndSave } = require('../notification/basic.notification.service');
 const { emitCrmEventAsync } = require('../integrations/crm-event.service');
+const { consultationOrderCode, recordConsultationTransfer } = require('./consultation-sepay.service');
 
 const WEBHOOK_MAX_AGE_MS = 15 * 60 * 1000; // 15 minutes — reject older webhooks
 
@@ -102,7 +103,7 @@ async function createQR(pool, userId, amount) {
 async function handleWebhook(pool, req) {
   // 1. Xác thực API key (timing-safe)
   const authHeader = req.headers['authorization'] || '';
-  const incoming = authHeader.replace(/^Apikey\s+/i, '').trim();
+  const incoming = /^Apikey\s+(\S+)\s*$/i.exec(authHeader)?.[1];
   if (!SEPAY_API_KEY || !safeEqual(incoming, SEPAY_API_KEY)) {
     return { ok: false, statusCode: 401, message: t('error.unauthorized') };
   }
@@ -116,6 +117,9 @@ async function handleWebhook(pool, req) {
   if (!Number.isSafeInteger(transferAmount) || transferAmount <= 0) {
     return { ok: false, statusCode: 400, message: t('error.payment_amount_mismatch') };
   }
+  const consultationCode = consultationOrderCode(body);
+  if (consultationCode !== null)
+    return recordConsultationTransfer(pool, body, consultationCode, transferAmount, hashPayload(body));
 
   // 2. Timestamp check — reject webhooks older than WEBHOOK_MAX_AGE_MS
   const rawDate = body.transactionDate || body.transaction_date;
@@ -187,6 +191,7 @@ async function handleWebhook(pool, req) {
     const { rows } = await db.query(
       `SELECT * FROM payments
      WHERE order_code = $1 AND user_id = $2 AND status = 'pending' AND expires_at > NOW()
+       AND consultation_task_id IS NULL
      FOR UPDATE`,
       [orderCode, userId]
     );
@@ -305,13 +310,13 @@ async function getHistory(pool, userId, { page = 1, limit = 20 } = {}) {
   const { rows } = await pool.query(
     `SELECT id, order_code, amount, status, qr_url, expires_at, created_at, completed_at
      FROM payments
-     WHERE user_id = $1
+     WHERE user_id = $1 AND consultation_task_id IS NULL
      ORDER BY created_at DESC
      LIMIT $2 OFFSET $3`,
     [userId, limit, offset]
   );
 
-  const { rows: countRows } = await pool.query(`SELECT COUNT(*) FROM payments WHERE user_id = $1`, [
+  const { rows: countRows } = await pool.query(`SELECT COUNT(*) FROM payments WHERE user_id = $1 AND consultation_task_id IS NULL`, [
     userId,
   ]);
 

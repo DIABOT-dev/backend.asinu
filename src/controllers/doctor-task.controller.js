@@ -103,6 +103,10 @@ const requestDoctorTask = async (pool, req, res) => {
       code: outcome.kind, data: outcome.screening,
     });
   }
+  if (outcome.kind === 'PAYMENT_REQUIRED') {
+    res.set('Cache-Control', 'no-store');
+    return res.status(202).json({ ok: true, data: { payment: outcome.payment } });
+  }
   return res.status(202).json({ ok: true, data: outcome.result });
 };
 

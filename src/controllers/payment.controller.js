@@ -35,7 +35,7 @@ async function createQR(pool, req, res) {
 async function handleWebhook(pool, req, res) {
   try {
     const result = await paymentService.handleWebhook(pool, req);
-    return res.status(result.statusCode || 200).json({ ok: result.ok, message: result.message });
+    return res.status(result.statusCode || (result.ok ? 201 : 400)).json({ ok: result.ok, success: result.ok, message: result.message });
   } catch (err) {
     return res.status(500).json({ ok: false, error: t('error.server', getLang(req)) });
   }

@@ -9,7 +9,13 @@ jest.mock('../../src/services/integrations/doctor-task.policy', () => ({
   normalizeSpecialty: jest.fn((value) => value),
 }));
 jest.mock('../../src/services/integrations/doctor-task.service', () => ({
+  assertDoctorTaskConfig: jest.fn(),
+  assertTenantAllowed: jest.fn(),
   enqueueDoctorTask: jest.fn(async () => ({ task_id: 'task-1' })),
+}));
+jest.mock('../../src/services/payment/consultation-sepay.service', () => ({
+  checkoutEnabled: jest.fn(() => false),
+  prepareConsultationCheckout: jest.fn(async () => null),
 }));
 jest.mock('../../src/services/integrations/crm-event.service', () => ({
   enqueueCrmEvent: jest.fn(async () => {}),
@@ -18,6 +24,7 @@ jest.mock('../../src/services/integrations/crm-event.service', () => ({
 const policy = require('../../src/services/integrations/doctor-task.policy');
 const doctorTask = require('../../src/services/integrations/doctor-task.service');
 const crm = require('../../src/services/integrations/crm-event.service');
+const sepay = require('../../src/services/payment/consultation-sepay.service');
 const {
   requestDoctorTask,
 } = require('../../src/services/integrations/doctor-task-request.service');
@@ -89,6 +96,28 @@ test('persists versioned consent and queues both CRM events before returning the
       screening_result: expect.objectContaining({ screening_version: 'consultation-v2' }),
     }),
   });
+});
+
+test('requires confirmation of the existing SePay order before queueing a paid consultation', async () => {
+  const pool = database([{ id: 7, consent_accepted_at: new Date(), consent_version: 'v2' }]);
+  const query = pool.query.getMockImplementation();
+  pool.query.mockImplementation((sql, ...args) =>
+    sql.includes('FROM doctor_task_outbox') ? Promise.resolve({ rows: [], rowCount: 0 }) : query(sql, ...args)
+  );
+  const input = { ...screenedInput(), task_id: 'new-task', tenant_id: 'clinic-demo' };
+  sepay.checkoutEnabled.mockReturnValueOnce(true);
+  sepay.prepareConsultationCheckout.mockResolvedValueOnce(null).mockResolvedValueOnce({ paid: false, amount: 100000 });
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toEqual({
+    kind: 'PAYMENT_REQUIRED', payment: { paid: false, amount: 100000 },
+  });
+  expect(doctorTask.enqueueDoctorTask).not.toHaveBeenCalled();
+  expect(crm.enqueueCrmEvent).not.toHaveBeenCalled();
+  expect(sepay.prepareConsultationCheckout).toHaveBeenLastCalledWith(pool, 7, 'clinic-demo', 'new-task', true);
+
+  sepay.prepareConsultationCheckout.mockResolvedValueOnce({ paid: true, amount: 100000 });
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({ kind: 'CREATED' });
+  expect(sepay.prepareConsultationCheckout).toHaveBeenLastCalledWith(pool, 7, 'clinic-demo', 'new-task', false);
+  expect(doctorTask.enqueueDoctorTask).toHaveBeenCalledTimes(1);
 });
 
 test.each([undefined, screeningAnswers.slice(0, 3)])(
