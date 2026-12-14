@@ -45,6 +45,7 @@ function t(key, lang = 'vi', params = {}) {
     'checkin.conclusion.disclaimer',
     'checkin.conclusion.ai_notice',
     'notification.doctor_ivr_request_title',
+    'doctor_chat.search_question',
     'notification.doctor_consultation_accepted_title',
     'notification.doctor_consultation_accepted_body',
   ].includes(key)) {

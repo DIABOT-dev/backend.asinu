@@ -347,7 +347,7 @@ const listMessages = async (
   viewerType = 'patient',
   viewerRef = String(userId),
   viewerActive = false,
-  { limit, before, message_id: messageId } = {}
+  { limit, before, around, message_id: messageId } = {}
 ) => {
   assertTenantAllowed(tenantId);
   const task = await loadOwnedTask(pool, tenantId, taskId, userId, viewerType === 'patient');
@@ -360,27 +360,53 @@ const listMessages = async (
   }
   const join = messageViewerJoin(viewerType, viewerRef);
   const paged = limit !== undefined && !messageId;
-  const latestPage = paged && !before;
+  const latestPage = paged && !before && !around;
   const scope = 'm.tenant_id = $1 AND m.task_id = $2 AND m.user_id = $3';
   const parameters = [tenantId, taskId, userId, ...join.params];
+  const cursorRow = `(
+    SELECT anchor.created_at, anchor.id FROM doctor_task_messages anchor
+    WHERE anchor.id = $6::uuid AND anchor.tenant_id = $1 AND anchor.task_id = $2 AND anchor.user_id = $3
+  )`;
+  const queryPage = (filter, order, values) =>
+    pool.query(
+      `SELECT ${messageProjection}
+         FROM doctor_task_messages m
+         ${join.sql}
+        WHERE ${scope} ${filter}
+        ${order}`,
+      values
+    );
   const pageFilter = messageId
     ? 'AND m.id = $6::uuid'
     : paged
-      ? `AND ($6::uuid IS NULL OR (m.created_at, m.id) < (
-          SELECT anchor.created_at, anchor.id FROM doctor_task_messages anchor
-          WHERE anchor.id = $6::uuid AND anchor.tenant_id = $1 AND anchor.task_id = $2 AND anchor.user_id = $3
-        ))`
+      ? `AND ($6::uuid IS NULL OR (m.created_at, m.id) < ${cursorRow})`
       : '';
-  const result = await pool.query(
-    `SELECT ${messageProjection}
-       FROM doctor_task_messages m
-       ${join.sql}
-      WHERE ${scope} ${pageFilter}
-      ${paged ? 'ORDER BY m.created_at DESC, m.id DESC LIMIT $7' : 'ORDER BY m.created_at ASC, m.id ASC LIMIT 500'}`,
-    messageId ? [...parameters, messageId] : paged ? [...parameters, before ?? null, limit + 1] : parameters
-  );
-  const hasOlder = paged && result.rows.length > limit;
-  const rows = paged ? result.rows.slice(0, limit).reverse() : result.rows;
+  let rows, hasOlder;
+  if (around) {
+    const olderLimit = Math.floor(limit / 2) + 1;
+    const [older, newer] = await Promise.all([
+      queryPage(
+        `AND (m.created_at, m.id) <= ${cursorRow}`,
+        'ORDER BY m.created_at DESC, m.id DESC LIMIT $7',
+        [...parameters, around, olderLimit + 1]
+      ),
+      queryPage(
+        `AND (m.created_at, m.id) > ${cursorRow}`,
+        'ORDER BY m.created_at ASC, m.id ASC LIMIT $7',
+        [...parameters, around, limit - olderLimit]
+      ),
+    ]);
+    hasOlder = older.rows.length > olderLimit;
+    rows = [...older.rows.slice(0, olderLimit).reverse(), ...newer.rows];
+  } else {
+    const page = await queryPage(
+      pageFilter,
+      paged ? 'ORDER BY m.created_at DESC, m.id DESC LIMIT $7' : 'ORDER BY m.created_at ASC, m.id ASC LIMIT 500',
+      messageId ? [...parameters, messageId] : paged ? [...parameters, before ?? null, limit + 1] : parameters
+    );
+    hasOlder = paged && page.rows.length > limit;
+    rows = paged ? page.rows.slice(0, limit).reverse() : page.rows;
+  }
   let messages = rows.map((row) => {
     const message = projectMessage(row);
     return (viewerType === 'patient' || message.sender_ref === ivrCompletionSender) &&
@@ -456,7 +482,7 @@ const listMessages = async (
     ...(paged && { next_before: hasOlder ? rows[0].id : null }),
     ...(latestPage && { unread_count: unreadCount }),
     pinned_message: pinnedMessage || null,
-    typing: before || messageId ? null : await listTyping(pool, tenantId, taskId, viewerType, viewerRef),
+    typing: before || around || messageId ? null : await listTyping(pool, tenantId, taskId, viewerType, viewerRef),
     // This is based only on the authenticated task-scoped chat transport.
     // Do not substitute recent messages or typing for patient presence.
     patient_presence: chatPresence(tenantId, taskId),
@@ -1280,8 +1306,97 @@ const queryDoctorMessages = async (pool, req, input) => {
     'doctor',
     input.viewer_ref || input.sender_ref || 'doctor',
     input.viewer_active === true && Boolean(input.viewer_ref),
-    { limit: input.limit, before: input.before, message_id: input.message_id }
+    { limit: input.limit, before: input.before, around: input.around, message_id: input.message_id }
   );
+};
+
+const searchBatchSize = 200;
+const searchResultLimit = 20;
+const snippetPadding = 54;
+
+const foldMessageText = (text) =>
+  text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/đ/gu, 'd');
+
+const searchSnippet = (text, query) => {
+  const content = text.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  const hitAt = foldMessageText(content).indexOf(query);
+  if (hitAt < 0) return null;
+
+  // Match offsets refer to folded text. Map them back to visible characters.
+  const characters = Array.from(content);
+  let offset = 0;
+  let start = -1;
+  let end = -1;
+  for (const [index, character] of characters.entries()) {
+    offset += foldMessageText(character).length;
+    if (start < 0 && offset > hitAt) start = index;
+    if (offset >= hitAt + query.length) {
+      end = index + 1;
+      break;
+    }
+  }
+  if (start < 0 || end < 0) return null;
+  return {
+    before: (start > snippetPadding ? '…' : '') +
+      characters.slice(Math.max(0, start - snippetPadding), start).join(''),
+    match: characters.slice(start, end).join(''),
+    after: characters.slice(end, end + snippetPadding).join('') +
+      (end + snippetPadding < characters.length ? '…' : ''),
+  };
+};
+
+const searchDoctorMessages = async (pool, req, input) => {
+  verifyDoctorSignature(req);
+  const { tenantId, appUserId, taskId } = assertProfileRequest(input);
+  assertTenantAllowed(tenantId);
+  await loadOwnedTask(pool, tenantId, taskId, appUserId);
+  const query = foldMessageText(input.query.replace(/\s+/gu, ' '));
+  if (!query) return { task_id: taskId, results: [], next_before: null };
+
+  // Match encrypted chat text only after selecting rows visible to this doctor.
+  const { rows } = await pool.query(
+    `SELECT m.id, m.sender_type, m.sender_ref, m.user_id, m.created_at, m.content,
+            session.doctor_id AS ivr_doctor_id
+       FROM doctor_task_messages m
+       LEFT JOIN doctor_ivr_sessions session ON m.sender_ref = $7
+        AND session.id = m.client_message_id AND session.tenant_id = m.tenant_id
+        AND session.task_id = m.task_id AND session.user_id = m.user_id
+      WHERE m.tenant_id = $1 AND m.task_id = $2 AND m.user_id = $3
+        AND m.deleted_at IS NULL
+        AND NOT EXISTS (
+          SELECT 1 FROM doctor_task_message_deletions d
+           WHERE d.tenant_id = m.tenant_id AND d.task_id = m.task_id AND d.message_id = m.id
+             AND d.viewer_type = 'doctor' AND d.viewer_ref = $4
+        )
+        AND ($5::uuid IS NULL OR (m.created_at, m.id) < (
+          SELECT anchor.created_at, anchor.id FROM doctor_task_messages anchor
+           WHERE anchor.id = $5::uuid AND anchor.tenant_id = $1 AND anchor.task_id = $2 AND anchor.user_id = $3
+        ))
+      ORDER BY m.created_at DESC, m.id DESC LIMIT $6`,
+    [tenantId, taskId, appUserId, input.viewer_ref, input.before ?? null, searchBatchSize + 1, ivrQuestionSender]
+  );
+  const results = [];
+  let scanned = 0;
+  for (const row of rows.slice(0, searchBatchSize)) {
+    scanned += 1;
+    const isQuestion = row.sender_type === 'doctor' && row.sender_ref === ivrQuestionSender;
+    let content;
+    if (isQuestion) {
+      const author = row.ivr_doctor_id ?? (input.legacy_ivr_owned_by_viewer ? input.viewer_ref : null);
+      const key = author === input.viewer_ref ? 'doctor_chat.search_own_question' : 'doctor_chat.search_question';
+      content = t(key, input.locale);
+    } else {
+      content = decryptMessage(row).content;
+    }
+    if (typeof content !== 'string' || /^\[ASINU_(ATTACHMENT|VOICE)\]/u.test(content)) continue;
+    const snippet = searchSnippet(content, query);
+    if (snippet) {
+      const senderType = !isQuestion && isSystemSender(row.sender_ref) ? 'system' : row.sender_type;
+      results.push({ id: row.id, sender_type: senderType, created_at: row.created_at, snippet });
+      if (results.length === searchResultLimit) break;
+    }
+  }
+  return { task_id: taskId, results, next_before: scanned < rows.length ? rows[scanned - 1].id : null };
 };
 
 const queryDoctorMessagePreviews = async (pool, req, input) => {
@@ -1577,6 +1692,7 @@ module.exports = {
   sendPatientVoice,
   messageAction,
   queryDoctorMessages,
+  searchDoctorMessages,
   queryDoctorMessagePreviews,
   setDoctorChatPresence,
   setDoctorPortalPresence,

@@ -1,5 +1,6 @@
 const {
   doctorMessageQuerySchema,
+  doctorMessageSearchSchema,
   doctorMessagePreviewsSchema,
   doctorPresenceSchema,
   doctorPortalPresenceSchema,
@@ -10,6 +11,7 @@ const {
 } = require('./doctor-task.policy');
 const {
   queryDoctorMessages,
+  searchDoctorMessages,
   queryDoctorMessagePreviews,
   setDoctorChatPresence,
   setDoctorPortalPresence,
@@ -34,6 +36,11 @@ const queryDoctorMessagesRequest = validatedDoctorRequest(
   doctorMessageQuerySchema,
   'error.invalid_message_query',
   queryDoctorMessages
+);
+const searchDoctorMessagesRequest = validatedDoctorRequest(
+  doctorMessageSearchSchema,
+  'error.invalid_message_query',
+  searchDoctorMessages
 );
 const queryDoctorMessagePreviewsRequest = validatedDoctorRequest(
   doctorMessagePreviewsSchema,
@@ -78,6 +85,7 @@ const getDoctorAiContextVersionRequest = validatedDoctorRequest(
 
 module.exports = {
   queryDoctorMessagesRequest,
+  searchDoctorMessagesRequest,
   queryDoctorMessagePreviewsRequest,
   setDoctorChatPresenceRequest,
   setDoctorPortalPresenceRequest,

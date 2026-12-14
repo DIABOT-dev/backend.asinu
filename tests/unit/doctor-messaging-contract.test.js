@@ -7,6 +7,7 @@ const {
 const {
   isDoctorTaskMessageable,
   listMessages,
+  searchDoctorMessages,
 } = require('../../src/services/integrations/doctor-messaging.service');
 const { listPatientConversation } = require('../../src/services/integrations/doctor-patient-conversation.service');
 const { requestDoctorTaskStatus } = require('../../src/services/integrations/doctor-task.service');
@@ -105,6 +106,112 @@ jest.mock('../../src/services/integrations/doctor-task.service', () => ({
   assertTenantAllowed: jest.fn(),
   requestDoctorTaskStatus: jest.fn(),
 }));
+
+jest.mock('../../src/services/integrations/doctor-profile.service', () => ({
+  ...jest.requireActual('../../src/services/integrations/doctor-profile.service'),
+  verifyDoctorSignature: jest.fn(),
+}));
+
+test('Doctor message search reaches older text and only returns marked visible snippets', async () => {
+  const base = { tenant_id: 'clinic-demo', task_id: 'task-1', app_user_id: '42', viewer_ref: 'doctor-1', query: 'dau dau' };
+  const row = { user_id: 42, sender_type: 'patient', created_at: new Date('2026-05-03T10:00:00Z') };
+  const fillers = Array.from({ length: 200 }, (_, index) => ({
+    ...row, id: `filler-${index}`, content: 'Một tin nhắn bất kỳ',
+  }));
+  const match = { ...row, id: 'older', content: 'Tôi đau đầu từ sáng.' };
+  const pool = {
+    query: jest.fn()
+      .mockResolvedValueOnce({ rows: [{ app_user_id: '42' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [...fillers, match] })
+      .mockResolvedValueOnce({ rows: [{ app_user_id: '42' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [
+        { ...row, id: 'system', sender_type: 'doctor', sender_ref: 'doctor-sla-worker', content: 'Đau đầu' },
+        { ...row, id: 'attachment', content: '[ASINU_ATTACHMENT]{"name":"Đau đầu"}' },
+        match,
+      ] }),
+  };
+  await expect(searchDoctorMessages(pool, {}, base)).resolves.toEqual({
+    task_id: 'task-1', results: [], next_before: 'filler-199',
+  });
+  await expect(searchDoctorMessages(pool, {}, { ...base, before: 'filler-199' })).resolves.toEqual({
+    task_id: 'task-1',
+    next_before: null,
+    results: [
+      {
+        id: 'system',
+        sender_type: 'system',
+        created_at: row.created_at,
+        snippet: { before: '', match: 'Đau đầu', after: '' },
+      },
+      {
+        id: 'older',
+        sender_type: 'patient',
+        created_at: row.created_at,
+        snippet: { before: 'Tôi ', match: 'đau đầu', after: ' từ sáng.' },
+      },
+    ],
+  });
+  const [sql, parameters] = pool.query.mock.calls[5];
+  expect(sql).toMatch(/m\.tenant_id = \$1 AND m\.task_id = \$2 AND m\.user_id = \$3/);
+  expect(sql).toMatch(/m\.deleted_at IS NULL/);
+  expect(sql).toMatch(/d\.viewer_type = 'doctor' AND d\.viewer_ref = \$4/);
+  expect(parameters).toEqual(['clinic-demo', 'task-1', '42', 'doctor-1', 'filler-199', 201, 'doctor-ivr-worker']);
+});
+
+test('Doctor message search matches the visible localized question invitation', async () => {
+  const base = { tenant_id: 'clinic-demo', task_id: 'task-1', app_user_id: '42', viewer_ref: 'doctor-1' };
+  const invitation = {
+    sender_type: 'doctor',
+    sender_ref: 'doctor-ivr-worker',
+    user_id: 42,
+    created_at: new Date('2026-05-03T10:00:00Z'),
+    content: 'Internal question payload',
+  };
+  const pool = {
+    query: jest.fn(async (sql) => {
+      if (sql.includes('FROM doctor_task_messages m')) return { rows: [
+        { ...invitation, id: 'own', ivr_doctor_id: 'doctor-1' },
+        { ...invitation, id: 'previous', ivr_doctor_id: 'doctor-2' },
+        { ...invitation, id: 'legacy', ivr_doctor_id: null },
+      ] };
+      if (sql.includes('doctor_task_outbox')) return { rows: [{ app_user_id: '42' }] };
+      return { rows: [] };
+    }),
+  };
+  const owned = await searchDoctorMessages(pool, {}, { ...base, query: 'ban da gui', legacy_ivr_owned_by_viewer: true });
+  expect(owned.results.map(({ id, sender_type, snippet }) => [id, sender_type, snippet])).toEqual([
+    ['own', 'doctor', { before: '', match: 'Bạn đã gửi', after: ' câu hỏi' }],
+    ['legacy', 'doctor', { before: '', match: 'Bạn đã gửi', after: ' câu hỏi' }],
+  ]);
+  const other = await searchDoctorMessages(pool, {}, { ...base, query: 'the doctor sent', locale: 'en' });
+  expect(other.results.map(({ id }) => id)).toEqual(['previous', 'legacy']);
+  const internal = await searchDoctorMessages(pool, {}, { ...base, query: 'internal' });
+  expect(internal.results).toEqual([]);
+});
+
+test('Doctor context lookup returns a bounded older and newer window without activity changes', async () => {
+  const around = '11111111-1111-4111-8111-111111111111';
+  const row = { task_id: 'task-1', user_id: 42, sender_type: 'patient', content: 'Synthetic text' };
+  const pool = {
+    query: jest.fn()
+      .mockResolvedValueOnce({ rows: [{ app_user_id: '42' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [
+        { ...row, id: around }, { ...row, id: 'older' }, { ...row, id: 'first' },
+      ] })
+      .mockResolvedValueOnce({ rows: [{ ...row, id: 'newer' }] }),
+  };
+  const result = await listMessages(
+    pool, 'clinic-demo', 'task-1', '42', 'doctor', 'doctor-1', false, { limit: 3, around },
+  );
+  expect(result.messages.map(({ id }) => id)).toEqual(['older', around, 'newer']);
+  expect(result.next_before).toBe('older');
+  expect(result.typing).toBeNull();
+  expect(pool.query.mock.calls[2][1]).toEqual(['clinic-demo', 'task-1', '42', 'doctor', 'doctor-1', around, 3]);
+  expect(pool.query.mock.calls[3][1]).toEqual(['clinic-demo', 'task-1', '42', 'doctor', 'doctor-1', around, 1]);
+});
 
 jest.mock('../../src/services/media/private-media.service', () => ({
   ...jest.requireActual('../../src/services/media/private-media.service'),

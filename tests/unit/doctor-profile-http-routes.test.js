@@ -13,6 +13,7 @@ jest.mock('../../src/services/integrations/doctor-lifecycle.service', () => ({
 }));
 jest.mock('../../src/services/integrations/doctor-messaging.service', () => ({
   queryDoctorMessages: jest.fn(),
+  searchDoctorMessages: jest.fn(),
   queryDoctorMessagePreviews: jest.fn(),
   setDoctorChatPresence: jest.fn(),
   setDoctorPortalPresence: jest.fn(),
@@ -51,6 +52,13 @@ const signedCases = [
     schema: policy.doctorMessageQuerySchema,
     errorKey: 'error.invalid_message_query',
     input: base,
+  },
+  {
+    path: '/messages/search',
+    operation: messaging.searchDoctorMessages,
+    schema: policy.doctorMessageSearchSchema,
+    errorKey: 'error.invalid_message_query',
+    input: { ...base, viewer_ref: ' doctor-1 ', query: ' tim tin ', before: messageId },
   },
   {
     path: '/messages/previews',
@@ -147,6 +155,7 @@ test('exposes the expected Doctor integration endpoints and methods', () => {
     'POST /patient-files',
     'POST /lifecycle',
     'POST /messages/query',
+    'POST /messages/search',
     'POST /messages/previews',
     'POST /messages/presence',
     'POST /portal/presence',

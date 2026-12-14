@@ -194,9 +194,21 @@ const doctorMessageQuerySchema = doctorMessageIdentitySchema.extend({
   viewer_active: z.boolean().optional(),
   limit: z.number().int().min(1).max(100).optional(),
   before: z.uuid().optional(),
+  around: z.uuid().optional(),
   message_id: z.uuid().optional(),
-}).refine((input) => !input.before || (input.limit && !input.message_id), {
-  message: 'An earlier message page requires a limit and a single cursor.',
+}).refine((input) => {
+  const cursors = [input.before, input.around, input.message_id].filter(Boolean);
+  return cursors.length <= 1 && (!(input.before || input.around) || input.limit);
+}, {
+  message: 'A message page requires a limit and a single cursor.',
+});
+
+const doctorMessageSearchSchema = doctorMessageIdentitySchema.extend({
+  viewer_ref: z.string().trim().min(1).max(160),
+  query: z.string().trim().min(1).max(100),
+  before: z.uuid().optional(),
+  locale: z.enum(['vi', 'en']).optional(),
+  legacy_ivr_owned_by_viewer: z.boolean().optional(),
 });
 
 const doctorMessagePreviewsSchema = doctorMessageIdentitySchema.pick({ tenant_id: true }).extend({
@@ -538,6 +550,7 @@ module.exports = {
   patientMessageRequestSchema,
   messageActionSchema,
   doctorMessageQuerySchema,
+  doctorMessageSearchSchema,
   doctorMessagePreviewsSchema,
   doctorPresenceSchema,
   doctorPortalPresenceSchema,

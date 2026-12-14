@@ -37,6 +37,7 @@ function doctorRequestHandler(requestService, createsResource = false) {
 }
 
 const queryDoctorMessages = doctorRequestHandler(requests.queryDoctorMessagesRequest);
+const searchDoctorMessages = doctorRequestHandler(requests.searchDoctorMessagesRequest);
 const queryDoctorMessagePreviews = doctorRequestHandler(requests.queryDoctorMessagePreviewsRequest);
 const setDoctorChatPresence = doctorRequestHandler(requests.setDoctorChatPresenceRequest);
 const setDoctorPortalPresence = doctorRequestHandler(requests.setDoctorPortalPresenceRequest);
@@ -51,6 +52,7 @@ module.exports = {
   createDoctorPatientFile,
   ingestDoctorPatientLifecycle,
   queryDoctorMessages,
+  searchDoctorMessages,
   queryDoctorMessagePreviews,
   setDoctorChatPresence,
   setDoctorPortalPresence,
