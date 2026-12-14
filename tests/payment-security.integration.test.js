@@ -13,6 +13,8 @@ if (databaseUrl) {
 }
 const describeDatabase = databaseUrl ? describe : describe.skip;
 process.env.SEPAY_API_KEY = 'local-payment-test-key';
+process.env.SEPAY_ACCOUNT_NUMBER = '12345';
+process.env.SEPAY_BANK_CODE = 'VCB';
 jest.mock('../src/lib/redis', () => ({
   cacheDel: jest.fn(),
   cacheGet: jest.fn(),
@@ -27,9 +29,11 @@ jest.mock('../src/services/integrations/crm-event.service', () => ({
 }));
 
 const { Pool } = require('pg');
-const { randomUUID } = require('crypto');
+const { randomBytes, randomUUID } = require('crypto');
 const fs = require('fs');
 const paymentService = require('../src/services/payment/payment.service');
+const paymentController = require('../src/controllers/payment.controller');
+const { prepareConsultationCheckout } = require('../src/services/payment/consultation-sepay.service');
 const subscriptionService = require('../src/services/payment/subscription.service');
 const entitlement = require('../src/services/payment/entitlement.service');
 const { assertNotRevoked } = require('../src/services/payment/iap-revocation.service');
@@ -72,6 +76,50 @@ describeDatabase('payment security on PostgreSQL', () => {
   });
   afterAll(async () => {
     await pool.end();
+  });
+
+  test('consultation payment is bound to its case and never credits the wallet', async () => {
+    const taskId = randomUUID();
+    const transferBase = randomBytes(8).readBigUInt64BE() * 10n;
+    const transferId = (sequence) => String(transferBase + BigInt(sequence));
+    const checkout = await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, true);
+    expect(checkout).toMatchObject({ amount: 100000, paid: false });
+    expect(await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, true)).toEqual(checkout);
+    await expect(prepareConsultationCheckout(pool, userId, 'tenant-b', taskId, true))
+      .rejects.toMatchObject({ code: 'DOCTOR_PAYMENT_SCOPE_CONFLICT' });
+    const transfer = (id, overrides = {}) => req({
+      id, accountNumber: '12345', content: `Bank: ${checkout.order_code}`,
+      transferAmount: 100000, transactionDate: new Date().toISOString(), ...overrides,
+    });
+    expect(await paymentService.handleWebhook(pool, transfer(transferId(1), { accountNumber: '999' })))
+      .toMatchObject({ ok: false, statusCode: 400 });
+    expect(await paymentService.handleWebhook(pool, transfer(transferId(2), { transferAmount: 99999 })))
+      .toMatchObject({ ok: true, message: 'amount_mismatch' });
+    expect(await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, false)).toMatchObject({ paid: false });
+    const captured = await Promise.all([
+      paymentService.handleWebhook(pool, transfer(transferId(3))),
+      paymentService.handleWebhook(pool, transfer(transferId(3))),
+    ]);
+    expect(captured.map(({ message }) => message).sort()).toEqual(['duplicate_ignored', 'matched']);
+    const response = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    await paymentController.handleWebhook(pool, transfer(transferId(3)), response);
+    expect(response.status).toHaveBeenCalledWith(201);
+    expect(response.json).toHaveBeenCalledWith({ ok: true, success: true, message: 'duplicate_ignored' });
+    expect(await paymentService.handleWebhook(pool, transfer(transferId(4)))).toMatchObject({ message: 'extra_transfer' });
+    expect(await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, false)).toMatchObject({ paid: true });
+    expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 0 });
+    expect(await paymentService.getHistory(pool, userId)).toMatchObject({ total: 1 });
+    const rows = await pool.query(
+      `SELECT receipt.state, receipt.received_vnd FROM doctor_consultation_payment_receipts receipt
+        JOIN payments payment ON payment.id=receipt.payment_id WHERE payment.consultation_task_id=$1
+        ORDER BY receipt.transaction_id`,
+      [taskId]
+    );
+    expect(rows.rows).toEqual([
+      { state: 'amount_mismatch', received_vnd: '99999' },
+      { state: 'matched', received_vnd: '100000' },
+      { state: 'extra_transfer', received_vnd: '100000' },
+    ]);
   });
 
   test('credit failure rolls back the payment and webhook marker, so a retry credits exactly once', async () => {

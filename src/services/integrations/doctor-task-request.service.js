@@ -1,7 +1,7 @@
 'use strict';
 
 const { screenRemoteCareSuitability, normalizeSpecialty } = require('./doctor-task.policy');
-const { enqueueDoctorTask } = require('./doctor-task.service');
+const { enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed } = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
 const { buildHealthTimeline } = require('../health/health-timeline.service');
@@ -12,6 +12,7 @@ const {
 } = require('./doctor-checkin-attachment.service');
 const { t } = require('../../i18n');
 const { reserveConsultationCredit } = require('../payment/consultation-credit.service');
+const { checkoutEnabled, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
 
 async function loadPatientProjection(pool, userId) {
   const { rows } = await pool.query(
@@ -85,11 +86,16 @@ async function requestDoctorTask(pool, userId, input) {
     if (!screened.input) return screened;
     input = screened.input;
   }
+  const paidConsultations = !input.checkin && checkoutEnabled();
+  if (paidConsultations) {
+    assertDoctorTaskConfig();
+    assertTenantAllowed(input.tenant_id);
+  }
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
     const activePatient = await db.query(
-      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin ? 'UPDATE' : 'SHARE'}`,
+      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin || paidConsultations ? 'UPDATE' : 'SHARE'}`,
       [userId]
     );
     if (!activePatient.rows[0]) {
@@ -200,6 +206,23 @@ async function requestDoctorTask(pool, userId, input) {
     }
 
     const credit = await reserveConsultationCredit(db, userId, input.tenant_id, input.task_id);
+    if (!input.checkin && credit.state === 'none') {
+      let checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, false);
+      if (!checkout && paidConsultations) {
+        const existing = await db.query(
+          `SELECT 1 FROM doctor_task_outbox WHERE event_id=$1 AND tenant_id=$2
+              AND payload->'payload'->>'app_user_id'=$3`,
+          [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId)]
+        );
+        if (!existing.rowCount) {
+          checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, true);
+        }
+      }
+      if (checkout && !checkout.paid) {
+        await db.query('COMMIT');
+        return { kind: 'PAYMENT_REQUIRED', payment: checkout };
+      }
+    }
     if (['consumed', 'released'].includes(credit.state)) {
       const original = await db.query(
         `SELECT 1 FROM doctor_task_outbox WHERE tenant_id=$1
