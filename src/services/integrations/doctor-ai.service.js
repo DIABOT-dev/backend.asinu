@@ -46,7 +46,7 @@ const {
 } = require('./doctor-dialogue');
 
 const PROMPT_VERSION = 'doctor-copilot-2026-11-16.11';
-const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-12-04.1';
+const PATIENT_SUMMARY_PROMPT_VERSION = 'doctor-patient-summary-2026-12-13.1';
 const PATIENT_SUMMARY_TIMEOUT_MS = 120_000;
 const patientSummarySkill = readFileSync(
   join(__dirname, 'doctor-skills', 'patient-summary', 'SKILL.md'),
@@ -414,7 +414,10 @@ const buildOutput = ({ raw, input, context, ruleFindings }) => {
       'DOCTOR_AI_INVALID_RESPONSE',
       'The AI summary asserts undocumented patient facts.'
     );
-    error.retryInstruction = unsupported.join(' ');
+    error.retryInstruction =
+      input.touchpoint === 'patient_summary'
+        ? `Remove the unsupported claims from clinical_summary and all other fields. Use a shorter summary based on explicit patient reports. Do not replace removed claims with inferred details. ${unsupported.join(' ')}`
+        : unsupported.join(' ');
     throw error;
   }
   const internalText = [normalized.clinical_summary, ...Object.values(normalized.soap_note)];
