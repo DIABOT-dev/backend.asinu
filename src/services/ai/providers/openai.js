@@ -243,6 +243,7 @@ async function getWhisperTranscription(
   const model = options.detailed ? process.env.DOCTOR_IVR_STT_MODEL || 'whisper-1' : 'whisper-1';
   formData.append('model', model);
   if (options.detailed || options.forceLanguage) formData.append('language', language);
+  if (options.prompt) formData.append('prompt', options.prompt);
   if (options.detailed) {
     formData.append('response_format', model === 'whisper-1' ? 'verbose_json' : 'json');
     if (model !== 'whisper-1') formData.append('include[]', 'logprobs');

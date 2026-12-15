@@ -585,7 +585,12 @@ async function doctorOperation(pool, input) {
     let transcript;
     try {
       transcript = await withAiUser(pool, s.user, () =>
-        getWhisperTranscription(bytes, fileName, language, { forceLanguage: true })
+        getWhisperTranscription(bytes, fileName, language, {
+          forceLanguage: true,
+          ...(language === 'vi' && {
+            prompt: 'Bác sĩ, người bệnh, triệu chứng, vị trí đau, thời điểm khởi phát, huyết áp, đường huyết, thuốc đang dùng.',
+          }),
+        })
       );
     } catch (cause) {
       if (cause.code === 'AI_CONSENT_REQUIRED') throw cause;

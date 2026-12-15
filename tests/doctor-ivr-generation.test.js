@@ -1587,7 +1587,9 @@ test('dictation turns clinician audio into editable text without saving or sendi
   };
   getWhisperTranscription.mockResolvedValueOnce('  Hỏi vị trí đau. ');
   await expect(doctorOperation(pool, input)).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
-  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', 'vi', { forceLanguage: true });
+  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', 'vi', {
+    forceLanguage: true, prompt: expect.stringContaining('huyết áp'),
+  });
   expect(pool.query.mock.calls.some(([sql]) => /^INSERT/iu.test(sql))).toBe(false);
   expect(callTextAi).not.toHaveBeenCalled();
 
