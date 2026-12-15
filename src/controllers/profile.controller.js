@@ -148,6 +148,9 @@ async function deleteAccount(pool, req, res) {
 
   const result = await profileService.deleteAccount(pool, req.user.id);
 
+  if (result.code === 'WALLET_BALANCE_OUTSTANDING') {
+    return res.status(409).json({ ...result, error: t('error.wallet_balance_outstanding', getLang(req)) });
+  }
   if (!result.ok) {
     return res.status(500).json(result);
   }

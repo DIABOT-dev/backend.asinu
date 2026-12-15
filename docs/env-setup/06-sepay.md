@@ -4,9 +4,17 @@
 
 Migration `147_doctor_consultation_sepay.sql` gắn đơn SePay với ID ca tư vấn. Giá ca lẻ là **100.000 ₫**. Yêu cầu mới ưu tiên lượt tư vấn từ gói năm nếu có. Luồng duyệt hồ sơ check-in dùng chính sách riêng.
 
-Cấu hình `DOCTOR_CONSULTATION_SEPAY_ENABLED=true` sau khi bản app có màn thanh toán đã được phân phối và webhook đã được kiểm tra bằng Test Mode của SePay. Webhook dùng chung `POST /api/payments/webhook` với xác thực API Key. Nếu cấu hình bộ lọc trên SePay, webhook cần nhận giao dịch có nội dung chứa mã `ASINUDR`.
+Cấu hình `DOCTOR_CONSULTATION_SEPAY_ENABLED=true` sau khi bản app có màn thanh toán đã được phân phối và webhook đã được kiểm tra bằng Test Mode của SePay. Webhook dùng chung `POST /api/payments/webhook`. Nếu cấu hình bộ lọc trên SePay, webhook cần nhận giao dịch có nội dung chứa mã `ASINUDR`.
 
-App tạo và lưu mã thanh toán gắn với yêu cầu tư vấn. Khi bệnh nhân bấm kiểm tra, app gửi lại yêu cầu với cùng ID. Backend chỉ đưa ca vào hàng đợi khi đã nhận giao dịch khớp mã, số tiền và tài khoản nhận. Chuyển sai số tiền hoặc chuyển thêm được lưu để đối soát thủ công trong `doctor_consultation_payment_receipts`; luồng này chưa tự hoàn tiền. Tắt cờ tạo đơn mới vẫn cho phép tiếp tục các đơn đã phát hành.
+Khi chuyển webhook sang **HMAC-SHA256** trên SePay, cấu hình `SEPAY_WEBHOOK_SECRET` với khóa ký tương ứng. Backend xác minh chữ ký trên dữ liệu gốc và chấp nhận timestamp ký lệch tối đa 5 phút. Khi biến này có giá trị, API Key không còn xác thực được webhook. Môi trường chưa chuyển đổi dùng `SEPAY_API_KEY`.
+
+App tạo và lưu mã thanh toán gắn với yêu cầu tư vấn. Với đơn mới, backend giữ nội dung yêu cầu đã xác nhận và tự đưa ca vào hàng đợi sau khi nhận giao dịch khớp. Bệnh nhân vẫn có thể gửi lại yêu cầu cùng ID để xem kết quả, kể cả với đơn cũ. Chuyển sai số tiền hoặc chuyển thêm nằm trong `doctor_consultation_payment_receipts` để đối soát thủ công. Tắt cờ tạo đơn mới vẫn cho phép tiếp tục các đơn đã phát hành.
+
+## Nạp ví và đối soát
+
+- App gửi `Idempotency-Key` khi mở QR. Retry cùng key và cùng số tiền trả về đơn gốc, kể cả khi đơn đã đổi trạng thái. Đổi số tiền trên cùng key trả HTTP `409`.
+- Hạn QR được so với giờ ghi nhận ở ngân hàng. Backend kiểm tra ngân hàng nhận, tài khoản nhận, số tiền nguyên VND và duy nhất một mã đơn. Tiền vào tài khoản hợp lệ mà ngoài hạn, sai số tiền, chuyển thêm hoặc mã đơn bị mơ hồ được giữ trong `sepay_transfer_receipts` hoặc `doctor_consultation_payment_receipts`. Bút toán nhận tiền nằm ở tài khoản trung gian cho đến khi có căn cứ phân bổ. Tiền nạp khớp được phân bổ vào ví, cập nhật đơn và ghi sự kiện CRM trong cùng transaction.
+- Dùng JSON danh sách giao dịch từ API SePay để đối chiếu ID, tiền, ngân hàng, tài khoản và giờ ghi nhận với biên nhận và sổ VND. Chạy `node scripts/reconcile-sepay.js statement.json` với `DATABASE_URL` dành cho đối soát. Mã thoát `2` báo có dòng cần kiểm tra hoặc số dư lệch. Báo cáo kiểm tra các giao dịch liên quan có trong tệp, nên cần lấy đủ trang và đúng khoảng thời gian. Báo cáo cũng phân biệt ca đã thu nhưng đang chờ gửi và ca có lỗi gửi. Ở mốc chuyển đổi, số dư trước đó được ghi là số dư đầu kỳ. Giao dịch cũ thiếu thông tin xác minh ngân hàng cần tra lại từ sao kê.
 
 **Cần lấy 3 biến:**
 - `SEPAY_ACCOUNT_NUMBER`

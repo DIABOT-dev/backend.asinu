@@ -5,6 +5,11 @@
 
 const { t, getLang } = require('../i18n');
 const paymentService = require('../services/payment/payment.service');
+const qrErrors = {
+  INVALID_PAYMENT_AMOUNT: 'error.payment_amount_invalid',
+  INVALID_PAYMENT_IDEMPOTENCY_KEY: 'error.payment_key_invalid',
+  PAYMENT_IDEMPOTENCY_CONFLICT: 'error.payment_key_conflict',
+};
 
 /**
  * POST /api/payments/qr
@@ -12,19 +17,13 @@ const paymentService = require('../services/payment/payment.service');
  */
 async function createQR(pool, req, res) {
   const userId = req.user?.id;
-  const amount = Number(req.body?.amount);
-
-  if (!Number.isSafeInteger(amount) || amount < 1000) {
-    return res.status(400).json({ ok: false, error: t('error.min_amount', getLang(req)) });
-  }
-
   try {
-    const result = await paymentService.createQR(pool, userId, amount);
+    const result = await paymentService.createQR(pool, userId, req.body?.amount, req.headers?.['idempotency-key'] ?? null);
     return res.status(200).json({ ok: true, ...result });
   } catch (err) {
     return res
       .status(err.statusCode || 500)
-      .json({ ok: false, error: t('error.server', getLang(req)) });
+      .json({ ok: false, error: t(qrErrors[err.code] || 'error.server', getLang(req)), ...(err.code && err.statusCode && { code: err.code }) });
   }
 }
 
@@ -35,7 +34,8 @@ async function createQR(pool, req, res) {
 async function handleWebhook(pool, req, res) {
   try {
     const result = await paymentService.handleWebhook(pool, req);
-    return res.status(result.statusCode || (result.ok ? 201 : 400)).json({ ok: result.ok, success: result.ok, message: result.message });
+    if (result.ok) return res.status(200).json({ success: true });
+    return res.status(result.statusCode || 400).json({ ok: false, success: false, message: result.message });
   } catch (err) {
     return res.status(500).json({ ok: false, error: t('error.server', getLang(req)) });
   }

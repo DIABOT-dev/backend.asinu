@@ -1,4 +1,6 @@
 const { randomBytes } = require('node:crypto');
+const { withSePayTransfer, storeTransferReceipt, postBankReceipt, allocateReceipt } = require('./sepay-receipt');
+const { sepayConfiguration, paymentQrPayee, samePayee, beforeOrder, bankTimeInFuture } = require('./sepay-input');
 
 const consultationPrice = 100_000;
 const checkoutEnabled = () => process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED === 'true';
@@ -6,16 +8,15 @@ const paymentError = (message, code, statusCode) => Object.assign(new Error(mess
 
 async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNew = checkoutEnabled()) {
   const read = () => db.query(
-    `SELECT user_id, consultation_tenant_id, order_code, status, amount, qr_url
+    `SELECT id, user_id, consultation_tenant_id, order_code, status, amount, qr_url
        FROM payments WHERE consultation_task_id = $1 FOR UPDATE`,
     [taskId]
   );
   let payment = (await read()).rows[0];
   if (!payment) {
     if (!allowNew) return null;
-    const account = process.env.SEPAY_ACCOUNT_NUMBER?.trim();
-    const bank = process.env.SEPAY_BANK_CODE?.trim();
-    if (!account || !bank || !process.env.SEPAY_API_KEY)
+    const { account, bank, recipient, apiKey, signingSecret } = sepayConfiguration();
+    if (!recipient || (!apiKey && !signingSecret))
       throw paymentError('Consultation payments are unavailable.', 'DOCTOR_PAYMENT_UNAVAILABLE', 503);
     const code = `ASINUDR${randomBytes(10).toString('hex').toUpperCase()}`;
     const url = new URL('https://qr.sepay.vn/img');
@@ -24,13 +25,14 @@ async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNe
       `INSERT INTO payments (order_code, user_id, amount, qr_url, consultation_task_id, consultation_tenant_id)
        VALUES ($1, $2, $3, $4, $5, $6)
        ON CONFLICT (consultation_task_id) DO NOTHING
-       RETURNING user_id, consultation_tenant_id, order_code, status, amount, qr_url`,
+       RETURNING id, user_id, consultation_tenant_id, order_code, status, amount, qr_url`,
       [code, userId, consultationPrice, url.href, taskId, tenantId]
     )).rows[0] || (await read()).rows[0];
   }
   if (String(payment.user_id) !== String(userId) || payment.consultation_tenant_id !== tenantId)
     throw paymentError('Consultation payment does not match this request.', 'DOCTOR_PAYMENT_SCOPE_CONFLICT', 409);
   return {
+    paymentId: payment.id,
     paid: payment.status === 'completed',
     order_code: payment.order_code,
     amount: Number(payment.amount),
@@ -38,79 +40,50 @@ async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNe
   };
 }
 
-function consultationOrderCode(body) {
-  const found = new Set();
-  for (const value of [body.code, body.content]) {
-    for (const match of String(value || '').matchAll(/(?:^|[^A-Z0-9])(ASINUDR[A-F0-9]{20})(?![A-Z0-9])/gi))
-      found.add(match[1].toUpperCase());
-  }
-  return found.size === 1 ? found.values().next().value : found.size === 0 ? null : '';
-}
-
-function sepayBankedAt(value) {
-  if (typeof value !== 'string') return null;
-  const local = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/;
-  const raw = local.test(value) ? `${value.replace(' ', 'T')}+07:00` : value;
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.test(raw))
-    return null;
-  const instant = Date.parse(raw);
-  return Number.isFinite(instant) ? new Date(instant) : null;
-}
-
-// Called only after the main payment webhook's provider authentication.
-async function recordConsultationTransfer(pool, body, orderCode, amount, payloadHash) {
-  const transactionId = String(body.id ?? '');
-  const bankedAt = sepayBankedAt(body.transactionDate || body.transaction_date);
-  const account = String(body.accountNumber ?? '').trim();
-  if (
-    !orderCode || !/^\d{1,24}$/.test(transactionId) ||
-    (typeof body.id === 'number' && !Number.isSafeInteger(body.id)) || !bankedAt ||
-    !account || body.transferType !== 'in'
-  ) return { ok: false, statusCode: 400, message: 'invalid_consultation_transfer' };
-
-  const db = await pool.connect();
-  try {
-    await db.query('BEGIN');
-    const claim = await db.query(
-      `INSERT INTO processed_webhooks (webhook_id, provider, payload_hash) VALUES ($1, 'sepay', $2)
-       ON CONFLICT (webhook_id) DO NOTHING RETURNING webhook_id`,
-      [transactionId, payloadHash]
-    );
-    if (!claim.rowCount) {
-      await db.query('COMMIT');
-      return { ok: true, message: 'duplicate_ignored' };
-    }
-    const payment = (await db.query(
-      `SELECT id, amount, status, created_at, qr_url FROM payments
+async function recordConsultationTransfer(pool, transfer, orderCode, configuredPayee) {
+  return withSePayTransfer(pool, transfer, async (db) => {
+    const { amount } = transfer;
+    const { rows: [payment] } = await db.query(
+      `SELECT id, user_id, amount, status, created_at, qr_url FROM payments
         WHERE order_code = $1 AND consultation_task_id IS NOT NULL FOR UPDATE`,
       [orderCode]
-    )).rows[0];
-    if (!payment || bankedAt.getTime() < Math.floor(new Date(payment.created_at).getTime() / 1000) * 1000) {
-      await db.query('ROLLBACK');
-      return { ok: false, statusCode: 404, message: 'consultation_order_not_found' };
-    }
-    if (new URL(payment.qr_url).searchParams.get('acc') !== account) {
-      await db.query('ROLLBACK');
-      return { ok: false, statusCode: 400, message: 'invalid_consultation_transfer' };
-    }
-    const state = Number(payment.amount) !== amount ? 'amount_mismatch'
-      : payment.status === 'completed' ? 'extra_transfer' : 'matched';
-    const receipt = await db.query(
-      `INSERT INTO doctor_consultation_payment_receipts (transaction_id, payment_id, received_vnd, banked_at, state)
-       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (transaction_id) DO NOTHING RETURNING transaction_id`,
-      [transactionId, payment.id, amount, bankedAt, state]
     );
-    if (receipt.rowCount && state === 'matched') {
-      await db.query("UPDATE payments SET status = 'completed', completed_at = $2 WHERE id = $1", [payment.id, bankedAt]);
+    const matchesOrder = payment && samePayee(paymentQrPayee(payment.qr_url), transfer.recipient);
+    if (!matchesOrder) {
+      if (!samePayee(configuredPayee, transfer.recipient))
+        return { ok: false, statusCode: 400, message: 'invalid_consultation_transfer' };
+      if (!payment) {
+        await storeTransferReceipt(db, transfer, { scope: 'consultation', state: 'payment_not_found' });
+        return { ok: true, message: 'payment_not_found' };
+      }
     }
-    await db.query('COMMIT');
-    return { ok: true, message: receipt.rowCount ? state : 'duplicate_ignored' };
-  } catch (error) {
-    await db.query('ROLLBACK');
-    throw error;
-  } finally {
-    db.release();
-  }
+    let state = 'matched';
+    if (!matchesOrder) state = 'recipient_mismatch';
+    else if (beforeOrder(transfer.bankedAt, payment.created_at) || bankTimeInFuture(transfer.bankedAt))
+      state = 'outside_payment_window';
+    else if (payment.status === 'completed') state = 'extra_transfer';
+    else if (!payment.user_id || payment.status !== 'pending') state = 'unavailable_checkout';
+    else if (Number(payment.amount) !== amount) state = 'amount_mismatch';
+    if (state === 'matched') {
+      const { rows: [draft] } = await db.query(
+        'SELECT cancelled_at FROM doctor_paid_checkout_drafts WHERE payment_id = $1 FOR UPDATE', [payment.id]
+      );
+      if (draft?.cancelled_at) state = 'unavailable_checkout';
+    }
+
+    await db.query(
+      `INSERT INTO doctor_consultation_payment_receipts
+        (transaction_id, payment_id, received_vnd, banked_at, state, bank_reference)
+       VALUES ($1,$2,$3,$4,$5,$6)`,
+      [transfer.id, payment.id, amount, transfer.bankedAt, state, transfer.reference]
+    );
+    await postBankReceipt(db, transfer, payment.id);
+    if (state === 'matched') {
+      await allocateReceipt(db, transfer, payment.id);
+      await db.query("UPDATE payments SET status = 'completed', completed_at = $2, sepay_transaction_id = $3 WHERE id = $1", [payment.id, transfer.bankedAt, transfer.id]);
+    }
+    return { ok: true, message: state };
+  });
 }
 
-module.exports = { checkoutEnabled, prepareConsultationCheckout, consultationOrderCode, recordConsultationTransfer };
+module.exports = { checkoutEnabled, prepareConsultationCheckout, recordConsultationTransfer };

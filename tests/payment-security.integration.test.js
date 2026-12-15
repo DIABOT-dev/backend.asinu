@@ -15,6 +15,9 @@ const describeDatabase = databaseUrl ? describe : describe.skip;
 process.env.SEPAY_API_KEY = 'local-payment-test-key';
 process.env.SEPAY_ACCOUNT_NUMBER = '12345';
 process.env.SEPAY_BANK_CODE = 'VCB';
+process.env.JWT_SECRET = 'local-payment-test-jwt-secret';
+process.env.DOCTOR_TASKS_URL = 'https://doctor.example.test/v1/integrations/asinu/tasks';
+process.env.DOCTOR_ASINU_INTEGRATION_SECRET = 'local-payment-test-doctor-key';
 jest.mock('../src/lib/redis', () => ({
   cacheDel: jest.fn(),
   cacheGet: jest.fn(),
@@ -29,16 +32,24 @@ jest.mock('../src/services/integrations/crm-event.service', () => ({
 }));
 
 const { Pool } = require('pg');
-const { randomBytes, randomUUID } = require('crypto');
+const { createHmac, randomBytes, randomUUID } = require('crypto');
+const express = require('express');
 const fs = require('fs');
+const os = require('node:os');
+const path = require('node:path');
 const paymentService = require('../src/services/payment/payment.service');
 const paymentController = require('../src/controllers/payment.controller');
+const { webhookBodyParsers } = require('../src/routes/payment.routes');
 const { prepareConsultationCheckout } = require('../src/services/payment/consultation-sepay.service');
 const subscriptionService = require('../src/services/payment/subscription.service');
 const entitlement = require('../src/services/payment/entitlement.service');
 const { assertNotRevoked } = require('../src/services/payment/iap-revocation.service');
 const { cacheDel } = require('../src/lib/redis');
 const { sendAndSave } = require('../src/services/notification/basic.notification.service');
+const { requestDoctorTask, flushPaidConsultationDrafts } = require('../src/services/integrations/doctor-task-request.service');
+const { deleteAccount } = require('../src/services/profile/profile.service');
+const { reconcileSePay } = require('../scripts/reconcile-sepay');
+const nextSePayId = () => randomBytes(8).readBigUInt64BE().toString();
 
 describeDatabase('payment security on PostgreSQL', () => {
   let pool;
@@ -50,6 +61,9 @@ describeDatabase('payment security on PostgreSQL', () => {
     headers: { authorization: 'Apikey local-payment-test-key' },
     body: {
       id: webhookId,
+      gateway: 'Vietcombank',
+      accountNumber: '12345',
+      transactionDate: new Date().toISOString(),
       transferType: 'in',
       transferAmount: 10000,
       content: `asinupay${userId}order${orderCode}`,
@@ -68,9 +82,9 @@ describeDatabase('payment security on PostgreSQL', () => {
       ])
     ).rows[0].id;
     orderCode = randomUUID().replace(/-/g, '');
-    webhookId = randomUUID();
+    webhookId = nextSePayId();
     await pool.query(
-      "INSERT INTO payments (user_id, order_code, amount, qr_url, expires_at) VALUES ($1,$2,10000,'test', NOW() + INTERVAL '5 minutes')",
+      "INSERT INTO payments (user_id, order_code, amount, qr_url, expires_at) VALUES ($1,$2,10000,'https://qr.sepay.vn/img?acc=12345&bank=VCB', NOW() + INTERVAL '5 minutes')",
       [userId, orderCode]
     );
   });
@@ -87,9 +101,10 @@ describeDatabase('payment security on PostgreSQL', () => {
     expect(await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, true)).toEqual(checkout);
     await expect(prepareConsultationCheckout(pool, userId, 'tenant-b', taskId, true))
       .rejects.toMatchObject({ code: 'DOCTOR_PAYMENT_SCOPE_CONFLICT' });
+    const bankedAt = new Date().toISOString();
     const transfer = (id, overrides = {}) => req({
       id, accountNumber: '12345', content: `Bank: ${checkout.order_code}`,
-      transferAmount: 100000, transactionDate: new Date().toISOString(), ...overrides,
+      transferAmount: 100000, transactionDate: bankedAt, ...overrides,
     });
     expect(await paymentService.handleWebhook(pool, transfer(transferId(1), { accountNumber: '999' })))
       .toMatchObject({ ok: false, statusCode: 400 });
@@ -103,8 +118,8 @@ describeDatabase('payment security on PostgreSQL', () => {
     expect(captured.map(({ message }) => message).sort()).toEqual(['duplicate_ignored', 'matched']);
     const response = { status: jest.fn().mockReturnThis(), json: jest.fn() };
     await paymentController.handleWebhook(pool, transfer(transferId(3)), response);
-    expect(response.status).toHaveBeenCalledWith(201);
-    expect(response.json).toHaveBeenCalledWith({ ok: true, success: true, message: 'duplicate_ignored' });
+    expect(response.status).toHaveBeenCalledWith(200);
+    expect(response.json).toHaveBeenCalledWith({ success: true });
     expect(await paymentService.handleWebhook(pool, transfer(transferId(4)))).toMatchObject({ message: 'extra_transfer' });
     expect(await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, false)).toMatchObject({ paid: true });
     expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 0 });
@@ -122,7 +137,231 @@ describeDatabase('payment security on PostgreSQL', () => {
     ]);
   });
 
+  test('two concurrent QR requests replay the pending order and amount changes are rejected', async () => {
+    const key = randomUUID();
+    const create = () => paymentService.createQR(pool, userId, 48000, key);
+    const [first, retry] = await Promise.all([create(), create()]);
+    expect(first).toEqual(retry);
+    expect(first.status).toBe('pending');
+    await expect(paymentService.createQR(pool, userId, 48001, key)).rejects.toMatchObject({ statusCode: 409 });
+    expect((await pool.query('SELECT 1 FROM payments WHERE payer_id=$1 AND idempotency_key=$2', [userId, key])).rowCount).toBe(1);
+  });
+
+  test('requires the configured HMAC over the original bytes and a fresh signature timestamp', async () => {
+    const key = 'local-fixture-hmac-sepay-secret';
+    const previous = process.env.SEPAY_WEBHOOK_SECRET;
+    process.env.SEPAY_WEBHOOK_SECRET = key;
+    const incoming = req();
+    try {
+      expect(await paymentService.handleWebhook(pool, incoming)).toMatchObject({ statusCode: 401 });
+      const rawBody = Buffer.from(JSON.stringify(incoming.body, null, 2));
+      const signed = (timestamp) => ({
+        ...incoming,
+        rawBody,
+        headers: {
+          'x-sepay-timestamp': String(timestamp),
+          'x-sepay-signature': 'sha256=' + createHmac('sha256', key).update(`${timestamp}.`).update(rawBody).digest('hex'),
+        },
+      });
+      const now = Math.floor(Date.now() / 1000);
+      expect(await paymentService.handleWebhook(pool, signed(now - 301))).toMatchObject({ statusCode: 401 });
+      expect(await paymentService.handleWebhook(pool, signed(now + 301))).toMatchObject({ statusCode: 401 });
+      const changedBytes = Buffer.from(JSON.stringify(incoming.body));
+      expect(await paymentService.handleWebhook(pool, { ...signed(now), rawBody: changedBytes }))
+        .toMatchObject({ statusCode: 401 });
+      expect(await paymentService.handleWebhook(pool, signed(now))).toMatchObject({ ok: true, message: 'completed' });
+      expect(await paymentService.handleWebhook(pool, signed(now))).toMatchObject({ ok: true, message: 'duplicate_ignored' });
+    } finally {
+      if (previous === undefined) delete process.env.SEPAY_WEBHOOK_SECRET;
+      else process.env.SEPAY_WEBHOOK_SECRET = previous;
+    }
+  });
+
+  test('HTTP webhook parses signed JSON bytes and rejects oversized requests before posting', async () => {
+    const secret = 'local-http-fixture-hmac-sepay-key';
+    const previous = process.env.SEPAY_WEBHOOK_SECRET;
+    process.env.SEPAY_WEBHOOK_SECRET = secret;
+    const app = express();
+    app.post('/api/payments/webhook', ...webhookBodyParsers);
+    app.use(express.json());
+    app.post('/api/payments/webhook', (request, response) => paymentController.handleWebhook(pool, request, response));
+    app.use((error, _request, response, _next) => response.sendStatus(error.statusCode || 500));
+    const server = await new Promise((resolve) => {
+      const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
+    });
+    try {
+      const url = `http://127.0.0.1:${server.address().port}/api/payments/webhook`;
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const send = (body) => fetch(url, {
+        method: 'POST', body, headers: {
+          'content-type': 'application/json', 'x-sepay-timestamp': timestamp,
+          'x-sepay-signature': 'sha256=' + createHmac('sha256', secret).update(`${timestamp}.`).update(body).digest('hex'),
+        },
+      });
+      const incoming = req().body;
+      const tooLarge = await send(JSON.stringify({ ...incoming, description: 'x'.repeat(34_000) }));
+      expect(tooLarge.status).toBe(413);
+      await tooLarge.text();
+      expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 0 });
+      const accepted = await send(JSON.stringify(incoming, null, 2));
+      expect(accepted.status).toBe(200);
+      expect(await accepted.json()).toEqual({ success: true });
+    } finally {
+      const closed = new Promise((resolve) => server.close(resolve));
+      server.closeAllConnections();
+      await closed;
+      if (previous === undefined) delete process.env.SEPAY_WEBHOOK_SECRET;
+      else process.env.SEPAY_WEBHOOK_SECRET = previous;
+    }
+  });
+
+  test.each([
+    { id: 0 }, { id: ['1'] }, { transferType: undefined }, { transferAmount: [10000] },
+    { transferAmount: '1e4' }, { accountNumber: 12345 }, { gateway: undefined },
+    { transactionDate: '2026-02-30 10:30:00' }, { transactionDate: '2026-12-15 10:75:00' },
+    { gateway: 'MBBank' }, { code: ['unexpected'] },
+  ])('invalid or mismatched provider data never allocates a payment (%j)', async (patch) => {
+    expect(await paymentService.handleWebhook(pool, req(patch))).toMatchObject({ ok: false, statusCode: 400 });
+    expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 0 });
+    expect((await pool.query('SELECT 1 FROM processed_webhooks WHERE webhook_id=$1', [webhookId])).rowCount).toBe(0);
+  });
+
+  test('conflicting payment references go to clearing without selecting either order', async () => {
+    const checkout = await prepareConsultationCheckout(pool, userId, 'tenant-a', randomUUID(), true);
+    const incoming = req({ code: checkout.order_code });
+    expect(await paymentService.handleWebhook(pool, incoming))
+      .toMatchObject({ ok: true, message: 'ambiguous_reference' });
+    expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 0 });
+    expect((await pool.query('SELECT kind FROM vnd_payment_journal WHERE transaction_id=$1', [webhookId])).rows)
+      .toEqual([{ kind: 'bank_receipt' }]);
+  });
+
+  test('database rejects completion or payout evidence without its matching receipt and journal', async () => {
+    await expect(pool.query('UPDATE payments SET amount=1 WHERE order_code=$1', [orderCode]))
+      .rejects.toMatchObject({ code: '23514' });
+    await expect(pool.query("UPDATE payments SET status='completed',completed_at=NOW() WHERE order_code=$1", [orderCode]))
+      .rejects.toMatchObject({ code: '23514' });
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      await db.query(
+        `INSERT INTO processed_webhooks (webhook_id,transfer_fingerprint,sepay_gateway,sepay_account)
+         VALUES ($1,$2,'VIETCOMBANK','12345')`, [webhookId, 'a'.repeat(64)]
+      );
+      await db.query(
+        `INSERT INTO sepay_transfer_receipts (transaction_id,received_vnd,banked_at,state,scope)
+         VALUES ($1,10000,NOW(),'ambiguous_reference','unknown')`, [webhookId]
+      );
+      await expect(db.query('COMMIT')).rejects.toMatchObject({ code: '23514' });
+    } finally {
+      await db.query('ROLLBACK');
+      db.release();
+    }
+    expect(await paymentService.handleWebhook(pool, req())).toMatchObject({ ok: true, message: 'completed' });
+    await expect(pool.query('DELETE FROM users WHERE id=$1', [userId])).rejects.toMatchObject({ code: '23514' });
+  });
+
+  test('credits an in-window bank transfer after QR expiration and preserves other money for reconciliation', async () => {
+    orderCode = randomUUID().replace(/-/g, '');
+    const { rows: [window] } = await pool.query(
+      `INSERT INTO payments (user_id,order_code,amount,qr_url,created_at,expires_at)
+       VALUES ($1,$2,10000,'https://qr.sepay.vn/img?acc=12345&bank=VCB',NOW()-INTERVAL '1 hour',NOW()-INTERVAL '55 minutes')
+       RETURNING created_at, expires_at`, [userId, orderCode]
+    );
+    const bankedAt = new Date(window.created_at.getTime() + 60_000).toISOString();
+    const late = req({ transactionDate: new Date(window.expires_at.getTime() + 1).toISOString() });
+    const wrong = req({ id: nextSePayId(), transactionDate: bankedAt, transferAmount: 9999 });
+    const exact = req({ id: nextSePayId(), transactionDate: bankedAt });
+    expect(await paymentService.handleWebhook(pool, late)).toMatchObject({ ok: true, message: 'outside_payment_window' });
+    expect(await paymentService.handleWebhook(pool, wrong)).toMatchObject({ ok: true, message: 'amount_mismatch' });
+    expect(await paymentService.handleWebhook(pool, exact)).toMatchObject({ ok: true, message: 'completed' });
+    expect(await paymentService.handleWebhook(pool, exact)).toMatchObject({ ok: true, message: 'duplicate_ignored' });
+    expect(await paymentService.handleWebhook(pool, { ...exact, body: { ...exact.body, transferAmount: 9999 } }))
+      .toMatchObject({ ok: false, statusCode: 409 });
+    expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 10000 });
+    await expect(pool.query('UPDATE users SET wallet_balance=1 WHERE id=$1', [userId]))
+      .rejects.toMatchObject({ code: '23514' });
+    const { rows } = await pool.query(
+      `SELECT kind, COALESCE(SUM(amount_vnd),0)::text AS amount FROM vnd_payment_journal
+       WHERE transaction_id = ANY($1) GROUP BY kind ORDER BY kind`,
+      [[late.body.id, wrong.body.id, exact.body.id]]
+    );
+    expect(rows).toEqual([{ kind: 'bank_receipt', amount: '29999' }, { kind: 'wallet_credit', amount: '10000' }]);
+    const reportClient = await pool.connect();
+    try {
+      const reported = [exact, wrong, { body: { ...exact.body, id: nextSePayId() } }];
+      const transactions = reported.map(({ body }) => ({
+        id: body.id, amount_in: `${body.transferAmount}.00`, transaction_content: body.content,
+        account_number: body.accountNumber, bank_brand_name: body.gateway, transaction_date: body.transactionDate,
+      }));
+      expect(await reconcileSePay(reportClient, { transactions })).toEqual({
+        statementTransfers: 3, matching: 1, pendingConsultations: 0, mismatched_wallets: 0,
+        differences: [
+          { transactionId: wrong.body.id, bankVnd: '9999', receiptVnd: '9999', journalVnd: '9999', state: 'amount_mismatch' },
+          { transactionId: reported[2].body.id, bankVnd: '10000', receiptVnd: null, journalVnd: null, state: 'receipt_missing' },
+        ],
+      });
+    } finally {
+      reportClient.release();
+    }
+    await expect(pool.query('UPDATE vnd_payment_journal SET amount_vnd=1 WHERE transaction_id=$1', [exact.body.id]))
+      .rejects.toThrow('append-only');
+  });
+
+  test('dispatches one paid consultation after the app exits and keeps the receipt on account closure', async () => {
+    const previous = process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED;
+    const previousEncryption = process.env.HEALTH_FIELD_ENCRYPTION_ENABLED;
+    const previousDirectory = process.env.HEALTH_FIELD_KEY_DIRECTORY;
+    const keyDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'asinu-paid-consultation-test-'));
+    process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED = 'true';
+    process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = 'true';
+    process.env.HEALTH_FIELD_KEY_DIRECTORY = keyDirectory;
+    try {
+      const taskId = randomUUID();
+      const input = {
+        task_id: taskId, tenant_id: 'tenant-a', service_code: 'consult', source_channel: 'app',
+        specialty: 'general', service_flow: 'clinical', consent_version: 'v2', summary: 'Tôi bị đau đầu',
+        clinical_intake: { screening_answers: [
+          ['red_flags', 'none'], ['associated', 'none'], ['onset', 'today'], ['progression', 'stable'], ['impact', 'mild'],
+        ].map(([step, value]) => ({ step, values: [value], text: '' })) },
+      };
+      const pending = await requestDoctorTask(pool, userId, input);
+      expect(pending).toMatchObject({ kind: 'PAYMENT_REQUIRED', payment: { paid: false } });
+      const { rows: [draft] } = await pool.query('SELECT sealed_request FROM doctor_paid_checkout_drafts WHERE user_id=$1', [userId]);
+      expect(draft.sealed_request).toMatch(/^asinu:enc:v1:/);
+      await expect(requestDoctorTask(pool, userId, { ...input, summary: 'Tôi bị đau bụng' }))
+        .rejects.toMatchObject({ statusCode: 409 });
+      const callback = req({ transferAmount: 100000, content: pending.payment.order_code });
+      expect(await paymentService.handleWebhook(pool, callback)).toMatchObject({ ok: true, message: 'matched' });
+      await Promise.all([flushPaidConsultationDrafts(pool), flushPaidConsultationDrafts(pool)]);
+      const eventId = `doctor.task.requested:${taskId}`;
+      expect((await pool.query('SELECT 1 FROM doctor_task_outbox WHERE event_id=$1', [eventId])).rowCount).toBe(1);
+      expect((await pool.query('SELECT sealed_request FROM doctor_paid_checkout_drafts WHERE user_id=$1', [userId])).rows[0].sealed_request).toBeNull();
+      expect(await requestDoctorTask(pool, userId, input)).toMatchObject({ kind: 'CREATED' });
+      expect(await deleteAccount(pool, userId)).toMatchObject({ ok: true });
+      expect((await pool.query(
+        `SELECT p.user_id, p.payer_id, r.state FROM payments p JOIN doctor_consultation_payment_receipts r ON r.payment_id=p.id
+         WHERE r.transaction_id=$1`, [callback.body.id]
+      )).rows).toEqual([{ user_id: null, payer_id: userId, state: 'matched' }]);
+    } finally {
+      if (previous === undefined) delete process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED;
+      else process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED = previous;
+      if (previousEncryption === undefined) delete process.env.HEALTH_FIELD_ENCRYPTION_ENABLED;
+      else process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = previousEncryption;
+      if (previousDirectory === undefined) delete process.env.HEALTH_FIELD_KEY_DIRECTORY;
+      else process.env.HEALTH_FIELD_KEY_DIRECTORY = previousDirectory;
+      fs.rmSync(keyDirectory, { recursive: true, force: true });
+    }
+  });
+
+  test('account closure preserves an outstanding wallet liability', async () => {
+    expect(await paymentService.handleWebhook(pool, req())).toMatchObject({ ok: true, message: 'completed' });
+    await expect(deleteAccount(pool, userId)).resolves.toMatchObject({ ok: false, code: 'WALLET_BALANCE_OUTSTANDING' });
+    expect(await paymentService.getBalance(pool, userId)).toEqual({ balance: 10000 });
+  });
+
   test('credit failure rolls back the payment and webhook marker, so a retry credits exactly once', async () => {
+    const incoming = req();
     const failedPool = {
       query: pool.query.bind(pool),
       connect: async () => {
@@ -137,7 +376,7 @@ describeDatabase('payment security on PostgreSQL', () => {
         };
       },
     };
-    await expect(paymentService.handleWebhook(failedPool, req())).rejects.toThrow(
+    await expect(paymentService.handleWebhook(failedPool, incoming)).rejects.toThrow(
       'injected failure'
     );
     expect(
@@ -152,12 +391,13 @@ describeDatabase('payment security on PostgreSQL', () => {
       (await pool.query('SELECT 1 FROM processed_webhooks WHERE webhook_id=$1', [webhookId]))
         .rowCount
     ).toBe(0);
+    expect((await pool.query('SELECT 1 FROM vnd_payment_journal WHERE transaction_id=$1', [webhookId])).rowCount).toBe(0);
     expect(sendAndSave).not.toHaveBeenCalled();
-    expect(await paymentService.handleWebhook(pool, req())).toMatchObject({
+    expect(await paymentService.handleWebhook(pool, incoming)).toMatchObject({
       ok: true,
       message: 'completed',
     });
-    expect(await paymentService.handleWebhook(pool, req())).toMatchObject({
+    expect(await paymentService.handleWebhook(pool, incoming)).toMatchObject({
       ok: true,
       message: 'duplicate_ignored',
     });
@@ -169,10 +409,11 @@ describeDatabase('payment security on PostgreSQL', () => {
   });
 
   test('concurrent retries with different webhook IDs cannot credit the same order twice', async () => {
-    await Promise.all([
+    const results = await Promise.all([
       paymentService.handleWebhook(pool, req()),
-      paymentService.handleWebhook(pool, req({ id: randomUUID() })),
+      paymentService.handleWebhook(pool, req({ id: nextSePayId() })),
     ]);
+    expect(results.map(({ message }) => message).sort()).toEqual(['completed', 'extra_transfer']);
     expect(
       (await pool.query('SELECT wallet_balance FROM users WHERE id=$1', [userId])).rows[0]
         .wallet_balance
@@ -186,7 +427,7 @@ describeDatabase('payment security on PostgreSQL', () => {
       pool,
       req({ content: `asinupay${otherId}order${orderCode}` })
     );
-    expect(result).toMatchObject({ ok: false, statusCode: 404 });
+    expect(result).toMatchObject({ ok: true, message: 'payment_not_found' });
     expect(
       (
         await pool.query('SELECT wallet_balance FROM users WHERE id=ANY($1)', [[userId, otherId]])
@@ -234,20 +475,18 @@ describeDatabase('payment security on PostgreSQL', () => {
 
   test('legacy subscription transfers verify the amount and share webhook transaction boundaries', async () => {
     await pool.query(
-      "INSERT INTO subscriptions (user_id, order_code, amount, qr_url) VALUES ($1,$2,149000,'test')",
+      "INSERT INTO subscriptions (user_id, order_code, amount, qr_url) VALUES ($1,$2,149000,'https://qr.sepay.vn/img?acc=12345&bank=VCB')",
       [userId, orderCode]
     );
     const content = `asinusub${userId}order${orderCode}`;
-    expect(
-      await paymentService.handleWebhook(pool, req({ content, transferAmount: 1000 }))
-    ).toMatchObject({ ok: false });
-    expect(
-      (await pool.query('SELECT 1 FROM processed_webhooks WHERE webhook_id=$1', [webhookId]))
-        .rowCount
-    ).toBe(0);
-    expect(
-      await paymentService.handleWebhook(pool, req({ content, transferAmount: 149000 }))
-    ).toMatchObject({ ok: true });
+    const incorrect = req({ content, transferAmount: 1000 });
+    expect(await paymentService.handleWebhook(pool, incorrect)).toMatchObject({ ok: true, message: 'amount_mismatch' });
+    expect(await paymentService.handleWebhook(pool, { ...incorrect, body: { ...incorrect.body, transferAmount: 149000 } }))
+      .toMatchObject({ ok: false, statusCode: 409 });
+    const correct = req({ id: nextSePayId(), content, transferAmount: 149000 });
+    expect(await paymentService.handleWebhook(pool, correct)).toMatchObject({ ok: true, message: 'subscription_activated' });
+    expect((await pool.query('SELECT kind FROM vnd_payment_journal WHERE transaction_id=$1 ORDER BY kind', [correct.body.id])).rows)
+      .toEqual([{ kind: 'bank_receipt' }, { kind: 'subscription_advance' }]);
     expect((await entitlement.getEntitlement(pool, userId)).planCode).toBe('antam_2');
   });
 

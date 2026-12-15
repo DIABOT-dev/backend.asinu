@@ -107,6 +107,7 @@ function startScheduler(pool) {
   });
 
   safeCron('*/5 * * * * *', 'doctor_task_webhooks', async () => {
+    await require('../services/integrations/doctor-task-request.service').flushPaidConsultationDrafts(pool);
     const stats = await flushDoctorTaskOutbox(pool, 20);
     if (stats.sent > 0 || stats.failed > 0) {
       logger.info('cron.doctor_task_webhooks.stats', stats);

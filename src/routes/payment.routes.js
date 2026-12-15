@@ -8,6 +8,12 @@ const {
   getHistory,
 } = require('../controllers/payment.controller');
 
+const saveSePayBody = (req, _res, bytes) => { req.rawBody = Buffer.from(bytes); };
+const webhookBodyParsers = [
+  express.json({ limit: '32kb', verify: saveSePayBody }),
+  express.urlencoded({ limit: '32kb', extended: false, parameterLimit: 30, verify: saveSePayBody }),
+];
+
 function paymentRoutes(pool) {
   const router = express.Router();
 
@@ -20,3 +26,4 @@ function paymentRoutes(pool) {
 }
 
 module.exports = paymentRoutes;
+module.exports.webhookBodyParsers = webhookBodyParsers;

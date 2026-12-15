@@ -8,6 +8,7 @@ jest.mock('../../src/services/integrations/doctor-task.policy', () => ({
   normalizeSpecialty: jest.fn((value) => value),
 }));
 jest.mock('../../src/services/integrations/doctor-task.service', () => ({
+  stableJson: (input) => input,
   assertDoctorTaskConfig: jest.fn(),
   assertTenantAllowed: jest.fn(),
   enqueueDoctorTask: jest.fn(async () => ({ task_id: 'task-1' })),
@@ -89,7 +90,8 @@ test('requires confirmation of the existing SePay order before queueing a paid c
   const pool = database([{ id: 7, consent_accepted_at: new Date(), consent_version: 'v2' }]);
   const query = pool.query.getMockImplementation();
   pool.query.mockImplementation((sql, ...args) =>
-    sql.includes('FROM doctor_task_outbox') ? Promise.resolve({ rows: [], rowCount: 0 }) : query(sql, ...args)
+    /FROM (doctor_task_outbox|doctor_paid_checkout_drafts)/.test(sql)
+      ? Promise.resolve({ rows: [], rowCount: 0 }) : query(sql, ...args)
   );
   const input = { ...screenedInput(), task_id: 'new-task', tenant_id: 'clinic-demo' };
   sepay.checkoutEnabled.mockReturnValueOnce(true);

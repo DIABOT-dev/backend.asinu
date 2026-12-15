@@ -377,6 +377,15 @@ async function deleteAccount(pool, userId) {
     // Bắt đầu transaction
     await client.query('BEGIN');
 
+    const { rows: [account] } = await client.query(
+      'SELECT wallet_balance <> 0 AS has_balance FROM users WHERE id = $1 FOR UPDATE',
+      [userId]
+    );
+    if (account?.has_balance) {
+      await client.query('ROLLBACK');
+      return { ok: false, code: 'WALLET_BALANCE_OUTSTANDING' };
+    }
+
     // Xóa các bảng liên quan theo thứ tự (child tables trước)
     // 1. Health & Wellness logs
     await client.query(

@@ -161,6 +161,12 @@ const submitPrivacyRequest = async (pool, { userId, input }) => {
   const envelope = buildPrivacyRequestEnvelope({ userId, input });
   const response = await deliverDoctorRequest('privacy', envelope, envelope.idempotency_key);
   if (['withdraw_consent', 'anonymize', 'delete'].includes(input.action)) {
+    await pool.query(
+      `UPDATE doctor_paid_checkout_drafts draft SET cancelled_at = NOW(), sealed_request = NULL
+       FROM payments payment WHERE payment.id = draft.payment_id AND draft.user_id = $1
+       AND payment.consultation_tenant_id = $2 AND draft.dispatched_at IS NULL AND draft.cancelled_at IS NULL`,
+      [userId, input.tenant_id]
+    );
     const { settlePrivacyCredits } = require('./doctor-privacy-credit.service');
     await settlePrivacyCredits(
       pool,
@@ -695,6 +701,7 @@ const flushDoctorTaskOutbox = async (pool, limit = 20) => {
 };
 
 module.exports = {
+  stableJson,
   configuredTenantIds,
   assertDoctorTaskConfig,
   assertTenantAllowed,

@@ -1,7 +1,10 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
+const { encryptHealthField, decryptHealthField } = require('../../security/health-field-encryption');
+const logger = require('../../lib/logger');
 const { normalizeSpecialty } = require('./doctor-task.policy');
-const { enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed } = require('./doctor-task.service');
+const { enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed, stableJson } = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
 const { buildHealthTimeline } = require('../health/health-timeline.service');
@@ -74,10 +77,127 @@ function screenManualRequest(patient, input) {
   };
 }
 
+async function enqueueConsultation(db, patient, input, newAttachment) {
+  const result = await enqueueDoctorTask(db, { user: patient, input });
+  if (newAttachment) {
+    const saved = await db.query(
+      'UPDATE doctor_task_outbox SET checkin_attachment=$2 WHERE event_id=$1 AND checkin_attachment IS NULL',
+      [result.event_id, newAttachment]
+    );
+    if (saved.rowCount !== 1) throw new Error('Could not attach the consented check-in');
+  }
+  // Queue the CRM service-order projection beside the Doctor task.
+  await enqueueCrmEvent(
+    db,
+    'service.requested',
+    {
+      user_id: String(patient.id),
+      app_user_id: String(patient.id),
+      app_order_id: result.task_id,
+      tenant_id: input.tenant_id,
+      service_code: input.service_code,
+      source_channel: input.source_channel,
+      specialty: normalizeSpecialty(input.specialty),
+      service_flow: input.service_flow,
+      priority: input.priority,
+      dispatch_owner: 'app',
+      credit_state: input.credit_state,
+      previous_task_id: input.previous_task_id || null,
+      consent_status: 'accepted',
+      consent_version: input.consent_version,
+      profile_version: patient.profile_version
+        ? new Date(patient.profile_version).toISOString()
+        : null,
+      doctor_ref: input.preferred_doctor_id || null,
+      medical_record_ref: input.medical_record_ref || null,
+      expires_at: null,
+    },
+    { event_id: `service.requested:${result.task_id}`, correlation_id: result.task_id }
+  );
+  return result;
+}
+
+const draftField = 'doctor_paid_checkout_drafts.sealed_request';
+
+async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
+  const { rows: [draft] } = await db.query(
+    `SELECT request_fingerprint, sealed_request, dispatched_at, cancelled_at
+     FROM doctor_paid_checkout_drafts WHERE payment_id = $1 FOR UPDATE`, [checkout.paymentId]
+  );
+  if (draft) {
+    if (draft.request_fingerprint !== fingerprint || draft.cancelled_at) {
+      throw Object.assign(new Error('The payment already belongs to a different or closed request.'), {
+        code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT', statusCode: 409,
+      });
+    }
+    return draft;
+  }
+  if (checkout.paid) return null;
+  const sealed = encryptHealthField(patient.id, draftField, JSON.stringify({ patient, input }));
+  await db.query(
+    `INSERT INTO doctor_paid_checkout_drafts (payment_id, user_id, sealed_request, request_fingerprint)
+     VALUES ($1,$2,$3,$4)`,
+    [checkout.paymentId, patient.id, sealed, fingerprint]
+  );
+  return { sealed_request: sealed };
+}
+
+async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
+  if (draft.dispatched_at)
+    return { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId };
+  const { patient, input } = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
+  const result = await enqueueConsultation(db, patient, input);
+  await db.query(
+    `UPDATE doctor_paid_checkout_drafts SET dispatched_at = NOW(), sealed_request = NULL WHERE payment_id = $1`,
+    [paymentId]
+  );
+  return result;
+}
+
+async function flushPaidConsultationDrafts(pool, limit = 20) {
+  for (let index = 0; index < limit; index++) {
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      const { rows: [draft] } = await db.query(
+        `SELECT d.payment_id, d.user_id, d.sealed_request, p.consultation_task_id
+         FROM doctor_paid_checkout_drafts d JOIN payments p ON p.id = d.payment_id
+         JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
+         WHERE p.status = 'completed' AND d.sealed_request IS NOT NULL AND d.next_attempt_at <= NOW()
+         ORDER BY d.next_attempt_at, d.payment_id LIMIT 1 FOR UPDATE OF p,d SKIP LOCKED`
+      );
+      if (!draft) {
+        await db.query('COMMIT');
+        return;
+      }
+      await db.query('SAVEPOINT doctor_dispatch');
+      try {
+        await dispatchPaidDraft(db, draft.payment_id, draft.user_id, draft, draft.consultation_task_id);
+      } catch (error) {
+        await db.query('ROLLBACK TO SAVEPOINT doctor_dispatch');
+        await db.query(
+          `UPDATE doctor_paid_checkout_drafts SET next_attempt_at = NOW() + INTERVAL '5 minutes' WHERE payment_id = $1`,
+          [draft.payment_id]
+        );
+        logger.warn('doctor_paid_checkout_dispatch_failed', { payment_id: draft.payment_id, code: error.code });
+      }
+      await db.query('COMMIT');
+    } catch (error) {
+      await db.query('ROLLBACK');
+      throw error;
+    } finally {
+      db.release();
+    }
+  }
+}
+
 async function requestDoctorTask(pool, userId, input) {
   const patient = await loadPatientProjection(pool, userId);
   if (!patient) return { kind: 'PATIENT_NOT_FOUND' };
 
+  const fingerprint = !input.checkin
+    ? createHash('sha256').update(JSON.stringify(stableJson(input))).digest('hex')
+    : null;
   if (!input.checkin) {
     const screened = screenManualRequest(patient, input);
     if (!screened.input) return screened;
@@ -215,9 +335,20 @@ async function requestDoctorTask(pool, userId, input) {
           checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, true);
         }
       }
-      if (checkout && !checkout.paid) {
-        await db.query('COMMIT');
-        return { kind: 'PAYMENT_REQUIRED', payment: checkout };
+      if (checkout) {
+        const { paymentId, ...payment } = checkout;
+        const draft = await reserveCheckoutDraft(
+          db, checkout, patient, { ...input, credit_state: 'none' }, fingerprint
+        );
+        if (!checkout.paid) {
+          await db.query('COMMIT');
+          return { kind: 'PAYMENT_REQUIRED', payment };
+        }
+        if (draft) {
+          const result = await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
+          await db.query('COMMIT');
+          return { kind: 'CREATED', result: { ...result, credit } };
+        }
       }
     }
     if (['consumed', 'released'].includes(credit.state)) {
@@ -235,42 +366,7 @@ async function requestDoctorTask(pool, userId, input) {
         );
     }
     input = { ...input, credit_state: credit.state === 'none' ? 'none' : 'reserved' };
-    const result = await enqueueDoctorTask(db, { user: patient, input });
-    if (newAttachment) {
-      const saved = await db.query(
-        'UPDATE doctor_task_outbox SET checkin_attachment=$2 WHERE event_id=$1 AND checkin_attachment IS NULL',
-        [result.event_id, newAttachment]
-      );
-      if (saved.rowCount !== 1) throw new Error('Could not attach the consented check-in');
-    }
-    // Queue the CRM service-order projection beside the Doctor task.
-    await enqueueCrmEvent(
-      db,
-      'service.requested',
-      {
-        user_id: String(patient.id),
-        app_user_id: String(patient.id),
-        app_order_id: result.task_id,
-        tenant_id: input.tenant_id,
-        service_code: input.service_code,
-        source_channel: input.source_channel,
-        specialty: normalizeSpecialty(input.specialty),
-        service_flow: input.service_flow,
-        priority: input.priority,
-        dispatch_owner: 'app',
-        credit_state: input.credit_state,
-        previous_task_id: input.previous_task_id || null,
-        consent_status: 'accepted',
-        consent_version: input.consent_version,
-        profile_version: patient.profile_version
-          ? new Date(patient.profile_version).toISOString()
-          : null,
-        doctor_ref: input.preferred_doctor_id || null,
-        medical_record_ref: input.medical_record_ref || null,
-        expires_at: null,
-      },
-      { event_id: `service.requested:${result.task_id}`, correlation_id: result.task_id }
-    );
+    const result = await enqueueConsultation(db, patient, input, newAttachment);
     if (credit.householdId)
       await require('./crm-domain-events.service').enqueueHouseholdEntitlements(
         db,
@@ -290,4 +386,4 @@ async function requestDoctorTask(pool, userId, input) {
   }
 }
 
-module.exports = { requestDoctorTask, loadPatientProjection };
+module.exports = { requestDoctorTask, loadPatientProjection, flushPaidConsultationDrafts };

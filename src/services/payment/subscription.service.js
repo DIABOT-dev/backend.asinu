@@ -373,83 +373,46 @@ async function getHistory(pool, userId, { page = 1, limit = 20 } = {}) {
 
 // Migration compatibility for bank transfers created before V2. New clients
 // cannot create these orders; a still-pending order is converted to An Tam 2.
-function parseSubDescription(content) {
-  const user = String(content || '').match(/asinusub(\d+)/);
-  const order = String(content || '').match(/order([a-zA-Z0-9]+)/);
-  return user && order ? { userId: Number(user[1]), orderCode: order[1] } : null;
-}
-
-async function activateSubscription(pool, userId, orderCode, options = {}) {
-  const ownsTransaction = typeof pool.release !== 'function';
-  const db = ownsTransaction ? await pool.connect() : pool;
-  let household;
-  let expiresAt;
-  try {
-    if (ownsTransaction) await db.query('BEGIN');
-    const pending = await db.query(
-      `SELECT * FROM subscriptions
-        WHERE order_code = $1 AND user_id = $2 AND status = 'pending'
-          AND qr_expires_at > NOW() FOR UPDATE`,
-      [orderCode, userId]
-    );
-    if (!pending.rowCount) {
-      if (ownsTransaction) await db.query('ROLLBACK');
-      return { ok: false, message: 'Không tìm thấy giao dịch còn hiệu lực.' };
-    }
-    if (
-      options.transferAmount !== undefined &&
-      Number(pending.rows[0].amount) !== options.transferAmount
-    ) {
-      if (ownsTransaction) await db.query('ROLLBACK');
-      return { ok: false, message: t('error.payment_amount_mismatch') };
-    }
-    const months = Number(pending.rows[0].plan_months || 1);
-    const current = await entitlementService.householdOwnedBy(db, userId);
-    const base =
-      current.current_period_end && new Date(current.current_period_end) > new Date()
-        ? new Date(current.current_period_end)
-        : new Date();
-    expiresAt = new Date(base);
-    expiresAt.setMonth(expiresAt.getMonth() + months);
-    household = await entitlementService.activateHouseholdPlan(db, userId, {
-      planCode: 'antam_2',
-      billingPeriod: months >= 12 ? 'yearly' : 'monthly',
-      platform: 'legacy',
-      productId: 'legacy.bank-transfer',
-      originalTransactionId: orderCode,
-      startsAt: new Date(),
-      expiresAt,
-    });
-    await db.query(
-      `UPDATE subscriptions SET status = 'completed', subscription_start = NOW(),
-              subscription_end = $2, completed_at = NOW() WHERE order_code = $1`,
-      [orderCode, expiresAt]
-    );
-    await emitSubscriptionEvent(db, 'subscription.activated', {
-      userId,
-      planCode: 'antam_2',
-      productId: 'legacy.bank-transfer',
-      transactionId: orderCode,
-      platform: 'legacy',
-      expiresAt,
-      status: 'active',
-      amountMinor: Number(pending.rows[0].amount),
-      currency: 'VND',
-    });
-    await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(
-      db,
-      household.id
-    );
-    if (ownsTransaction) await db.query('COMMIT');
-  } catch (error) {
-    if (ownsTransaction) await db.query('ROLLBACK');
-    throw error;
-  } finally {
-    if (ownsTransaction) db.release();
-  }
-  const result = { ok: true, planCode: 'antam_2', expiresAt, householdId: household.id };
-  if (!options.deferEffects) await notifyLegacyActivated(pool, userId, orderCode, result);
-  return result;
+async function activateSubscription(db, userId, subscription, transfer) {
+  const months = Number(subscription.plan_months || 1);
+  const current = await entitlementService.householdOwnedBy(db, userId);
+  const currentEnd = new Date(current.current_period_end || 0);
+  const base = currentEnd > new Date() ? currentEnd : new Date();
+  const expiresAt = new Date(base);
+  expiresAt.setMonth(expiresAt.getMonth() + months);
+  const household = await entitlementService.activateHouseholdPlan(db, userId, {
+    planCode: 'antam_2',
+    billingPeriod: months >= 12 ? 'yearly' : 'monthly',
+    platform: 'legacy',
+    productId: 'legacy.bank-transfer',
+    originalTransactionId: subscription.order_code,
+    startsAt: new Date(),
+    expiresAt,
+  });
+  await db.query(
+    `INSERT INTO vnd_payment_journal
+       (transaction_id, legacy_subscription_id, kind, debit_account, credit_account, amount_vnd)
+     VALUES ($1,$2,'subscription_advance','sepay_clearing','subscription_advances',$3)`,
+    [transfer.id, subscription.id, transfer.amount]
+  );
+  await db.query(
+    `UPDATE subscriptions SET status = 'completed', subscription_start = NOW(),
+            subscription_end = $2, completed_at = $3, sepay_transaction_id = $4 WHERE id = $1`,
+    [subscription.id, expiresAt, transfer.bankedAt, transfer.id]
+  );
+  await emitSubscriptionEvent(db, 'subscription.activated', {
+    userId,
+    planCode: 'antam_2',
+    productId: 'legacy.bank-transfer',
+    transactionId: subscription.order_code,
+    platform: 'legacy',
+    expiresAt,
+    status: 'active',
+    amountMinor: transfer.amount,
+    currency: 'VND',
+  });
+  await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(db, household.id);
+  return { ok: true, planCode: 'antam_2', expiresAt, householdId: household.id };
 }
 
 async function notifyLegacyActivated(pool, userId, orderCode, result) {
@@ -465,7 +428,6 @@ module.exports = {
   activateFromIap,
   applyIapWebhookEvent,
   getHistory,
-  parseSubDescription,
   activateSubscription,
   notifyLegacyActivated,
 };

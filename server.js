@@ -56,6 +56,8 @@ assertIapRuntimeConfig();
 // Observe error responses without collecting HTTP request payloads.
 app.use(sentryRequestHandler());
 
+app.post('/api/payments/webhook', ...paymentRoutes.webhookBodyParsers);
+
 app.use(
   express.json({
     limit: '15mb',
