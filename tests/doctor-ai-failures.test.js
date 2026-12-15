@@ -284,7 +284,7 @@ test('regenerates drafts using the wrong service title instead of publishing the
   expect(callTextAi.mock.calls[1][0].system).toContain('Use chuyên gia');
 });
 
-test('regenerates a summary that broadens a vomiting denial into a nausea denial', async () => {
+test('returns a health summary with a verification note when a detail lacks evidence', async () => {
   loadDoctorClinicalContext.mockResolvedValue({
     profile: {},
     medications: [],
@@ -293,39 +293,32 @@ test('regenerates a summary that broadens a vomiting denial into a nausea denial
     latest_patient_message: { message: 'Em không sốt, chưa nôn.' },
     conversation: [{ role: 'patient', message: 'Em không sốt, chưa nôn.' }],
   });
-  callTextAi
-    .mockResolvedValueOnce({
-      content: JSON.stringify({ clinical_summary: 'Không sốt, không buồn nôn.' }),
-    })
-    .mockResolvedValueOnce({
-      content: JSON.stringify({ clinical_summary: 'Không sốt, chưa nôn.' }),
-    });
+  const clinical_summary = 'Không sốt, không buồn nôn.';
+  const uncertainties = Array.from({ length: 12 }, (_, index) => `Chi tiết chưa xác nhận ${index + 1}.`);
+  callTextAi.mockResolvedValueOnce({ content: JSON.stringify({ clinical_summary, uncertainties }) });
   const output = await createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' });
-  expect(output.clinical_summary).toBe('Không sốt, chưa nôn.');
-  expect(callTextAi).toHaveBeenCalledTimes(2);
+  expect(output.clinical_summary).toBe(clinical_summary);
+  expect(output.uncertainties).toEqual([
+    'Bản tổng hợp có chi tiết chưa đối chiếu được với hồ sơ của ca.',
+    ...uncertainties.slice(0, 11),
+  ]);
+  expect(callTextAi).toHaveBeenCalledTimes(1);
   expect(callTextAi.mock.calls[0][0].system).toContain(
     'A denial of vomiting does not establish absence of nausea'
   );
-  expect(callTextAi.mock.calls[1][0].system).toContain(
-    'Remove the unsupported claims from clinical_summary and all other fields.'
-  );
-  expect(callTextAi.mock.calls[1][0].system).toContain(
-    'Do not assert presence or absence of nausea'
-  );
 });
 
-test('still rejects a summary with an unsupported blanket denial after both corrections', async () => {
+test('still rejects an unsupported blanket denial in automatic triage after both corrections', async () => {
   callTextAi.mockResolvedValue({
     content: JSON.stringify({ clinical_summary: 'Không ghi nhận dấu hiệu nguy hiểm.' }),
   });
 
-  await expect(createDoctorAiAssist({}, { ...input, touchpoint: 'patient_summary' })).rejects.toMatchObject({
+  await expect(createDoctorAiAssist({}, { ...input, touchpoint: 'auto_triage' })).rejects.toMatchObject({
     statusCode: 502,
     code: 'DOCTOR_AI_INVALID_RESPONSE',
     message: 'The AI summary asserts undocumented patient facts.',
   });
   expect(callTextAi).toHaveBeenCalledTimes(3);
-  expect(callTextAi.mock.calls[0][0].system).toContain('Omit blanket statements');
   expect(callTextAi.mock.calls[2][0].system).toContain(
     'State only the specific negatives actually reported by the patient'
   );

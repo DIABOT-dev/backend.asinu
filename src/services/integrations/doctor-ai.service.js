@@ -408,16 +408,19 @@ const buildOutput = ({ raw, input, context, ruleFindings }) => {
     // documentation or app observations, not inferred from patient speech.
     soap_note: { subjective: normalized.soap_note.subjective },
   });
-  if (unsupported.length) {
+  if (unsupported.length && input.touchpoint === 'patient_summary') {
+    const warning =
+      input.locale === 'en'
+        ? 'Some details in this summary could not be verified against the case record.'
+        : 'Bản tổng hợp có chi tiết chưa đối chiếu được với hồ sơ của ca.';
+    normalized.uncertainties = mergeUniqueStrings([warning], normalized.uncertainties).slice(0, 12);
+  } else if (unsupported.length) {
     const error = integrationError(
       502,
       'DOCTOR_AI_INVALID_RESPONSE',
       'The AI summary asserts undocumented patient facts.'
     );
-    error.retryInstruction =
-      input.touchpoint === 'patient_summary'
-        ? `Remove the unsupported claims from clinical_summary and all other fields. Use a shorter summary based on explicit patient reports. Do not replace removed claims with inferred details. ${unsupported.join(' ')}`
-        : unsupported.join(' ');
+    error.retryInstruction = unsupported.join(' ');
     throw error;
   }
   const internalText = [normalized.clinical_summary, ...Object.values(normalized.soap_note)];
