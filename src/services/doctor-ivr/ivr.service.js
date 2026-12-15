@@ -567,9 +567,9 @@ async function doctorOperation(pool, input) {
     if (!(await mayProcessAi(pool, s.user)))
       throw error('AI_CONSENT_REQUIRED', 'Người bệnh chưa đồng ý xử lý AI.', 403);
     const audio = data.audio_base64;
-    const language = data.language ?? 'vi';
+    const language = data.language ?? 'auto';
     if (
-      !['vi', 'en'].includes(language) ||
+      !['auto', 'vi', 'en'].includes(language) ||
       !['audio/webm', 'audio/mp4'].includes(data.mime_type) ||
       typeof audio !== 'string' ||
       !audio.length ||
@@ -585,8 +585,8 @@ async function doctorOperation(pool, input) {
     let transcript;
     try {
       transcript = await withAiUser(pool, s.user, () =>
-        getWhisperTranscription(bytes, fileName, language, {
-          forceLanguage: true,
+        getWhisperTranscription(bytes, fileName, language === 'auto' ? undefined : language, {
+          forceLanguage: language !== 'auto',
           ...(language === 'vi' && {
             prompt: 'Bác sĩ, người bệnh, triệu chứng, vị trí đau, thời điểm khởi phát, huyết áp, đường huyết, thuốc đang dùng.',
           }),

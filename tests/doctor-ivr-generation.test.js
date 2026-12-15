@@ -1587,8 +1587,8 @@ test('dictation turns clinician audio into editable text without saving or sendi
   };
   getWhisperTranscription.mockResolvedValueOnce('  Hỏi vị trí đau. ');
   await expect(doctorOperation(pool, input)).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
-  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', 'vi', {
-    forceLanguage: true, prompt: expect.stringContaining('huyết áp'),
+  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', undefined, {
+    forceLanguage: false,
   });
   expect(pool.query.mock.calls.some(([sql]) => /^INSERT/iu.test(sql))).toBe(false);
   expect(callTextAi).not.toHaveBeenCalled();
@@ -1604,6 +1604,13 @@ test('dictation turns clinician audio into editable text without saving or sendi
     ...input, data: { ...input.data, language: 'en', preview: true },
   })).resolves.toEqual({ text: 'Check when the pain started.' });
   expect(getWhisperTranscription).toHaveBeenLastCalledWith(bytes, 'dictation.webm', 'en', { forceLanguage: true });
+  getWhisperTranscription.mockResolvedValueOnce('Hỏi vị trí đau.');
+  await expect(doctorOperation(pool, {
+    ...input, data: { ...input.data, language: 'vi' },
+  })).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
+  expect(getWhisperTranscription).toHaveBeenLastCalledWith(bytes, 'dictation.webm', 'vi', {
+    forceLanguage: true, prompt: expect.stringContaining('huyết áp'),
+  });
 });
 
 test('repairs multiple compound questions by index while preserving the order, choices and final question', async () => {
