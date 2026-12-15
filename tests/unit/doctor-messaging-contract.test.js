@@ -8,6 +8,7 @@ const {
   isDoctorTaskMessageable,
   listMessages,
   searchDoctorMessages,
+  setDoctorChatPresence,
 } = require('../../src/services/integrations/doctor-messaging.service');
 const { listPatientConversation } = require('../../src/services/integrations/doctor-patient-conversation.service');
 const { requestDoctorTaskStatus } = require('../../src/services/integrations/doctor-task.service');
@@ -315,6 +316,18 @@ test('the patient sees foreground presence for the expert currently assigned by 
     await readAsDoctor('expert-1', false);
     await readAsDoctor('other-expert', true);
     expect((await patientMessages()).doctor_presence).toEqual({ doctor_ref: 'expert-1', status: 'offline', expires_at: null });
+    const messagesOnly = () => listMessages(pool, 'clinic-demo', 'presence-task', '42');
+    expect((await messagesOnly()).doctor_presence).toBeUndefined();
+    const pulse = {
+      ...profile, viewer_ref: 'expert-1', doctor_lifecycle_ref: 'legacy-external-reference',
+      session_id: '11111111-1111-4111-8111-111111111111', revision: 1, active: true,
+    };
+    await setDoctorChatPresence(pool, {}, pulse);
+    expect((await messagesOnly()).doctor_presence).toEqual({
+      doctor_ref: 'expert-1', status: 'online', expires_at: new Date(Date.now() + 25_000).toISOString(),
+    });
+    await setDoctorChatPresence(pool, {}, { ...pulse, revision: 2, active: false });
+    expect((await messagesOnly()).doctor_presence).toEqual({ doctor_ref: 'expert-1', status: 'offline', expires_at: null });
     await readAsDoctor('expert-1', true);
     expect((await patientMessages()).doctor_presence).toEqual({
       doctor_ref: 'expert-1', status: 'online', expires_at: new Date(Date.now() + 25_000).toISOString(),

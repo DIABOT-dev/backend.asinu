@@ -14,6 +14,7 @@ const DOCTOR_PORTAL_PRESENCE_TTL_MS = 45_000;
 
 const connections = new Map();
 const doctorPresence = new Map();
+const presenceByLifecycleRef = new Map();
 let webSocketServer = null;
 
 const taskKey = (tenantId, taskId) => `${tenantId}:${taskId}`;
@@ -79,11 +80,25 @@ const readDoctorPresence = (tenantId, taskId, doctorRef) => {
     : { doctor_ref: doctorRef, status: 'offline', expires_at: null };
 };
 
+const readDoctorLifecyclePresence = (tenantId, taskId, lifecycleRef) => {
+  if (!lifecycleRef) return null;
+  for (const scope of [taskId, null]) {
+    const key = doctorPresenceKey(tenantId, scope, lifecycleRef);
+    const alias = presenceByLifecycleRef.get(key);
+    if (alias || doctorPresence.has(key)) {
+      return readDoctorPresence(tenantId, taskId, alias?.doctorRef ?? lifecycleRef);
+    }
+  }
+  // An older lifecycle event may only have an external reference. Keep the
+  // patient's last authoritative presence snapshot until a known ID is available.
+  return null;
+};
+
 const updatePresence = (
   tenantId,
   taskId,
   doctorRef,
-  { sessionId, revision, active },
+  { sessionId, revision, active, lifecycleRef },
   ttl,
   publish
 ) => {
@@ -91,12 +106,21 @@ const updatePresence = (
   const sessions = doctorPresence.get(key) ?? new Map();
   const previous = sessions.get(sessionId);
   if (previous && revision <= previous.revision) return;
+  const alias = lifecycleRef !== doctorRef ? lifecycleRef : undefined;
+  const removeUnusedAlias = (reference) => {
+    if (!reference || [...sessions.values()].some((session) => session.alias === reference)) return;
+    const aliasKey = doctorPresenceKey(tenantId, taskId, reference);
+    if (presenceByLifecycleRef.get(aliasKey)?.sessions === sessions) {
+      presenceByLifecycleRef.delete(aliasKey);
+    }
+  };
   const before = readDoctorPresence(tenantId, taskId, doctorRef);
   if (previous) clearTimeout(previous.timer);
   // Keep the final offline revision long enough to reject a delayed online request.
   const retention = active ? ttl : ttl * 2;
   const timer = setTimeout(() => {
     sessions.delete(sessionId);
+    removeUnusedAlias(alias);
     if (!sessions.size) doctorPresence.delete(key);
     const current = readDoctorPresence(tenantId, taskId, doctorRef);
     if (active && current.status === 'offline') publish(current);
@@ -105,9 +129,14 @@ const updatePresence = (
   sessions.set(sessionId, {
     revision,
     timer,
+    alias,
     expiresAt: active ? Date.now() + ttl : 0,
   });
   doctorPresence.set(key, sessions);
+  if (alias) {
+    presenceByLifecycleRef.set(doctorPresenceKey(tenantId, taskId, alias), { doctorRef, sessions });
+  }
+  if (previous?.alias !== alias) removeUnusedAlias(previous?.alias);
   const after = readDoctorPresence(tenantId, taskId, doctorRef);
   if (before.expires_at !== after.expires_at) publish(after);
 };
@@ -120,7 +149,7 @@ const updateDoctorPresence = (tenantId, taskId, doctorRef, pulse) =>
     publishDoctorPresence(tenantId, taskId, data)
   );
 
-async function publishDoctorPortalPresence(pool, tenantId, doctorRef) {
+async function publishDoctorPortalPresence(pool, tenantId, doctorRef, lifecycleRef) {
   // A portal connection is account-wide. Fan it out only to open chats
   // whose latest lifecycle entry assigns this doctor in the same tenant.
   const taskIds = [];
@@ -135,8 +164,8 @@ async function publishDoctorPortalPresence(pool, tenantId, doctorRef) {
          FROM doctor_task_lifecycle_events
         WHERE tenant_id = $1 AND task_id = ANY($2::text[])
         ORDER BY task_id, occurred_at DESC, created_at DESC
-     ) AS assignment WHERE doctor_ref = $3`,
-    [tenantId, taskIds, doctorRef]
+     ) AS assignment WHERE doctor_ref = ANY($3::text[])`,
+    [tenantId, taskIds, [doctorRef, lifecycleRef].filter(Boolean)]
   );
   for (const { task_id: taskId } of rows) {
     publishDoctorPresence(tenantId, taskId, readDoctorPresence(tenantId, taskId, doctorRef));
@@ -145,7 +174,7 @@ async function publishDoctorPortalPresence(pool, tenantId, doctorRef) {
 
 const updateDoctorPortalPresence = (pool, tenantId, doctorRef, pulse) =>
   updatePresence(tenantId, null, doctorRef, pulse, DOCTOR_PORTAL_PRESENCE_TTL_MS, () => {
-    void publishDoctorPortalPresence(pool, tenantId, doctorRef).catch((error) =>
+    void publishDoctorPortalPresence(pool, tenantId, doctorRef, pulse.lifecycleRef).catch((error) =>
       logger.warn('doctor.portal_presence_delivery_failed', { code: error.code })
     );
   });
@@ -361,6 +390,7 @@ module.exports = {
   broadcastIvrInvitationChange,
   chatPresence,
   readDoctorPresence,
+  readDoctorLifecyclePresence,
   recordDoctorPresence,
   updateDoctorPresence,
   updateDoctorPortalPresence,

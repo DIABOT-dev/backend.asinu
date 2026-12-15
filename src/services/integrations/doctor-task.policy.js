@@ -220,6 +220,7 @@ const presenceFields = {
   session_id: z.string().uuid(),
   revision: z.number().int().positive(),
   active: z.boolean(),
+  doctor_lifecycle_ref: z.string().min(1).max(160).optional(),
 };
 
 const doctorPresenceSchema = doctorMessageIdentitySchema.extend({

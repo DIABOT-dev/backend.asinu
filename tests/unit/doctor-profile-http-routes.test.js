@@ -72,14 +72,14 @@ const signedCases = [
     operation: messaging.setDoctorChatPresence,
     schema: policy.doctorPresenceSchema,
     errorKey: 'error.invalid_doctor_action',
-    input: { ...base, viewer_ref: ' doctor-1 ', session_id: messageId, revision: 2, active: false },
+    input: { ...base, viewer_ref: ' doctor-1 ', doctor_lifecycle_ref: 'external-doctor', session_id: messageId, revision: 2, active: false },
   },
   {
     path: '/portal/presence',
     operation: messaging.setDoctorPortalPresence,
     schema: policy.doctorPortalPresenceSchema,
     errorKey: 'error.invalid_doctor_action',
-    input: { tenant_id: base.tenant_id, doctor_ref: messageId, session_id: messageId, revision: 1, active: true },
+    input: { tenant_id: base.tenant_id, doctor_ref: messageId, doctor_lifecycle_ref: 'external-doctor', session_id: messageId, revision: 1, active: true },
   },
   {
     path: '/messages/send',

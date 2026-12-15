@@ -18,7 +18,7 @@ const { isAudioBuffer } = require('../../middleware/upload.middleware');
 const {
   broadcastChatEvent,
   chatPresence,
-  readDoctorPresence,
+  readDoctorLifecyclePresence,
   recordDoctorPresence,
   updateDoctorPresence,
   updateDoctorPortalPresence,
@@ -469,11 +469,14 @@ const listMessages = async (
     pinnedMessage = pinnedRow && (messages.find((message) => message.id === pinnedRow.id) ?? projectMessage(pinnedRow));
     unreadCount = unreadResult.rows[0].unread_count;
   }
+  const doctorPresence = viewerType === 'patient'
+    ? readDoctorLifecyclePresence(tenantId, taskId, task.doctor_ref)
+    : null;
   return {
     task_id: taskId,
     ...(viewerType === 'patient' && {
       task_revision: JSON.stringify([task.delivery_status, task.lifecycle_event_id]),
-      ...(task.doctor_ref && { doctor_presence: readDoctorPresence(tenantId, taskId, task.doctor_ref) }),
+      ...(doctorPresence && { doctor_presence: doctorPresence }),
     }),
     summary: task.summary || null,
     initial_request: readConsultationInitialRequest(task.summary) ||
@@ -1472,6 +1475,7 @@ const setDoctorChatPresence = async (pool, req, input) => {
     sessionId: input.session_id,
     revision: input.revision,
     active,
+    lifecycleRef: input.doctor_lifecycle_ref,
   });
   return { accepted: true };
 };
@@ -1483,6 +1487,7 @@ const setDoctorPortalPresence = (pool, req, input) => {
     sessionId: input.session_id,
     revision: input.revision,
     active: input.active,
+    lifecycleRef: input.doctor_lifecycle_ref,
   });
   return { accepted: true };
 };

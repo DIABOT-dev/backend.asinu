@@ -16,6 +16,7 @@ const {
   broadcastChatEvent,
   chatPresence,
   readDoctorPresence,
+  readDoctorLifecyclePresence,
   recordDoctorPresence,
   updateDoctorPresence,
   updateDoctorPortalPresence,
@@ -170,11 +171,17 @@ test('the authorized task socket receives the expert presence pulse for its cons
 test('a portal connection reports the assigned expert online without opening the patient chat', async () => {
   const originalQuery = pool.query.getMockImplementation();
   const doctorRef = 'portal-doctor';
+  const lifecycleRef = 'external-portal-doctor';
   pool.query.mockImplementation(async (sql, params) => {
     if (!sql.includes('DISTINCT ON (task_id)')) return originalQuery(sql, params);
     expect(params[0]).toBe('security-chat');
     expect(params[1]).toEqual(expect.arrayContaining(['task-7', 'other-task']));
-    return { rows: params[2] === doctorRef ? [{ task_id: 'task-7' }] : [] };
+    expect(params[2]).toEqual([doctorRef, lifecycleRef]);
+    const assignments = [
+      { task_id: 'task-7', doctor_ref: lifecycleRef },
+      { task_id: 'other-task', doctor_ref: 'another-expert' },
+    ];
+    return { rows: assignments.filter((assignment) => params[2].includes(assignment.doctor_ref)) };
   });
   const assigned = connect();
   const other = connect('other-task');
@@ -182,11 +189,13 @@ test('a portal connection reports the assigned expert online without opening the
   const unrelated = [];
   other.on('message', (data) => unrelated.push(data));
   const update = (sessionId, revision, active) =>
-    updateDoctorPortalPresence(pool, 'security-chat', doctorRef, { sessionId, revision, active });
+    updateDoctorPortalPresence(pool, 'security-chat', doctorRef, { sessionId, revision, active, lifecycleRef });
   let next = once(assigned, 'message');
   update('dashboard', 1, true);
   expect(JSON.parse((await next)[0].toString()).data).toMatchObject({ doctor_ref: doctorRef, status: 'online' });
   expect(readDoctorPresence('security-chat', 'task-7', doctorRef).status).toBe('online');
+  expect(readDoctorLifecyclePresence('security-chat', 'task-7', lifecycleRef)).toMatchObject({ doctor_ref: doctorRef, status: 'online' });
+  expect(readDoctorLifecyclePresence('other-clinic', 'task-7', lifecycleRef)).toBeNull();
   expect(readDoctorPresence('other-clinic', 'task-7', doctorRef).status).toBe('offline');
   next = once(assigned, 'message');
   update('dashboard', 2, false);
