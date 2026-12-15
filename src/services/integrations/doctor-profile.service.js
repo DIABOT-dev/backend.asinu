@@ -1,6 +1,6 @@
 const { decryptHealthRows } = require('../../security/health-field-encryption');
 const crypto = require('crypto');
-const { loadSharedCheckin } = require('./doctor-checkin-attachment.service');
+const { loadSharedCheckin, openSharedCheckin } = require('./doctor-checkin-attachment.service');
 const {
   authenticatedAssetUrl,
   isSupportedPatientFile,
@@ -105,6 +105,12 @@ const patientAvatarUrl = (value) => {
 const loadPatientProfile = async (pool, req) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(req.body);
+  const requestedHistory = req.body.history_task_ids;
+  if (requestedHistory !== undefined && (!Array.isArray(requestedHistory) || requestedHistory.length > 50 ||
+      requestedHistory.some((id) => typeof id !== 'string' || !id.trim() || id.length > 160))) {
+    throw integrationError(400, 'INVALID_DOCTOR_PROFILE_REQUEST', 'Invalid consultation history scope.');
+  }
+  const historyTaskIds = requestedHistory ? [...new Set([taskId, ...requestedHistory])] : null;
   const task = await pool.query(
     `SELECT payload->'payload'->>'app_user_id' AS app_user_id, checkin_attachment
        FROM doctor_task_outbox
@@ -123,13 +129,21 @@ const loadPatientProfile = async (pool, req) => {
 
   const result = await pool.query(
     `SELECT u.id, u.avatar_url,
-            p.gender, p.age, p.birth_year, p.date_of_birth,
+            p.gender, p.age, p.birth_year, p.date_of_birth, p.height_cm,
+            COALESCE(latest_weight.weight_kg, p.weight_kg) AS weight_kg,
+            latest_weight.occurred_at AS weight_measured_at,
             COALESCE(p.medical_conditions, '[]'::jsonb) AS medical_conditions,
             COALESCE(p.chronic_symptoms, '[]'::jsonb) AS chronic_symptoms,
             COALESCE(p.raw_profile, '{}'::jsonb) AS raw_profile,
             COALESCE(p.updated_at, u.updated_at, u.created_at) AS profile_version
        FROM users u
        LEFT JOIN user_onboarding_profiles p ON p.user_id = u.id
+       LEFT JOIN LATERAL (
+         SELECT w.weight_kg, l.occurred_at
+           FROM logs_common l JOIN weight_logs w ON w.log_id = l.id
+          WHERE l.user_id = u.id AND l.log_type = 'weight'
+          ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1
+       ) latest_weight ON TRUE
       WHERE u.id = $1 AND u.deleted_at IS NULL`,
     [appUserId]
   );
@@ -164,8 +178,9 @@ const loadPatientProfile = async (pool, req) => {
     `SELECT id, record_type, title, diagnosis, summary, treatment, notes,
             doctor_ref, source_task_id, recorded_at, created_at, updated_at
        FROM doctor_patient_medical_records
-      WHERE user_id = $1 ORDER BY recorded_at DESC LIMIT 100`,
-    [appUserId]
+      WHERE user_id = $1 AND ($2::text[] IS NULL OR source_task_id IS NULL OR source_task_id = ANY($2::text[]))
+      ORDER BY recorded_at DESC LIMIT 100`,
+    [appUserId, historyTaskIds]
   );
   records.rows = decryptHealthRows(appUserId, 'doctor_patient_medical_records', ['title', 'diagnosis', 'summary', 'treatment', 'notes'], records.rows);
   const files = await pool.query(
@@ -176,7 +191,7 @@ const loadPatientProfile = async (pool, req) => {
       ORDER BY created_at DESC, id DESC LIMIT 100`,
     [appUserId, taskId]
   );
-  const consultationHistory = await pool.query(
+  const consultationHistory = historyTaskIds ? { rows: [] } : await pool.query(
     `WITH request_history AS (
       SELECT event_id,
              payload->>'event_type' AS event_type,
@@ -212,7 +227,7 @@ const loadPatientProfile = async (pool, req) => {
     ORDER BY date DESC LIMIT 100`,
     [tenantId, appUserId]
   );
-  const [bloodPressure, glucose, medications, symptoms] = await Promise.all([
+  const [bloodPressure, glucose, medications, symptoms, historicalCheckins] = await Promise.all([
     pool.query(
       `SELECT common.occurred_at, logs.systolic, logs.diastolic, logs.pulse, logs.unit
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
@@ -244,6 +259,16 @@ const loadPatientProfile = async (pool, req) => {
         ORDER BY occurred_date DESC, id DESC LIMIT 50`,
       [appUserId]
     ),
+    historyTaskIds && historyTaskIds.length > 1 ? pool.query(
+      `SELECT payload->'payload'->>'task_id' AS task_id, checkin_attachment
+         FROM doctor_task_outbox
+        WHERE tenant_id = $1 AND payload->>'event_type' = 'doctor.task.requested'
+          AND payload->'payload'->>'app_user_id' = $2
+          AND payload->'payload'->>'task_id' = ANY($3::text[])
+          AND checkin_attachment IS NOT NULL
+        ORDER BY created_at DESC LIMIT 20`,
+      [tenantId, appUserId, historyTaskIds.filter((id) => id !== taskId)]
+    ) : { rows: [] },
   ]);
 
   const rawProfile =
@@ -254,9 +279,20 @@ const loadPatientProfile = async (pool, req) => {
 
   return {
     shared_checkin: await loadSharedCheckin(pool, appUserId, task.rows[0].checkin_attachment),
+    history_checkins: historicalCheckins.rows.flatMap(({ task_id, checkin_attachment }) => {
+      try {
+        const snapshot = openSharedCheckin(appUserId, checkin_attachment, false);
+        return snapshot ? [{ ...snapshot, task_id }] : [];
+      } catch {
+        return [];
+      }
+    }),
     avatar_url: patientAvatarUrl(patient.avatar_url),
     gender: patient.gender || null,
     age,
+    height_cm: patient.height_cm ?? null,
+    weight_kg: patient.weight_kg ?? null,
+    weight_measured_at: patient.weight_measured_at ?? null,
     consultation_history: consultationHistory.rows,
     medical_records: records.rows,
     medical_conditions: Array.isArray(patient.medical_conditions) ? patient.medical_conditions : [],

@@ -70,3 +70,34 @@ test('doctor patient profile includes the assigned patient avatar from the profi
   await expect(loadPatientProfile(pool, req)).resolves.toMatchObject({ avatar_url: avatarUrl });
   expect(pool.query).toHaveBeenNthCalledWith(2, expect.stringContaining('u.avatar_url'), ['42']);
 });
+
+test('profile history fetches only shared check-ins from the signed consultation scope', async () => {
+  const body = { tenant_id: 'clinic-demo', app_user_id: '42', task_id: 'task-1', history_task_ids: ['task-1', 'task-2'] };
+  const rawBody = Buffer.from(JSON.stringify(body));
+  const timestamp = String(Math.floor(Date.now() / 1000));
+  const signature = crypto.createHmac('sha256', process.env.DOCTOR_ASINU_INTEGRATION_SECRET)
+    .update(`${timestamp}.${rawBody.toString('utf8')}`).digest('hex');
+  const snapshot = {
+    checkin_id: 8, completed_at: '2026-11-30T08:00:00Z', body_locations: [],
+    answers: [{ question: 'Fixture question', answer: 'Fixture symptom' }],
+    baseline_answers: [], health_timeline: 'Separate private snapshot',
+  };
+  const pool = {
+    query: jest.fn(async (sql, args) => {
+      if (sql.includes('AS app_user_id, checkin_attachment')) return { rows: [{ app_user_id: '42' }] };
+      if (sql.includes('u.avatar_url')) return { rows: [{ id: 42, height_cm: '170.00', weight_kg: '65.00' }] };
+      if (sql.includes('doctor_patient_medical_records')) expect(args).toEqual(['42', ['task-1', 'task-2']]);
+      if (sql.includes('AND checkin_attachment IS NOT NULL')) {
+        expect(args).toEqual(['clinic-demo', '42', ['task-2']]);
+        return { rows: [{ task_id: 'task-2', checkin_attachment: JSON.stringify(snapshot) }] };
+      }
+      return { rows: [] };
+    }),
+  };
+  const profile = await loadPatientProfile(pool, {
+    body, rawBody, headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
+  });
+  expect(profile).toMatchObject({ height_cm: '170.00', weight_kg: '65.00' });
+  expect(profile.history_checkins).toEqual([expect.objectContaining({ task_id: 'task-2', answers: snapshot.answers })]);
+  expect(profile.history_checkins[0]).not.toHaveProperty('health_timeline');
+});

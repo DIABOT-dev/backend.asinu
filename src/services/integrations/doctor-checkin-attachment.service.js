@@ -15,7 +15,7 @@ function openAttachment(userId, stored) {
   return stored ? JSON.parse(decryptHealthField(userId, field, stored)) : null;
 }
 
-function openSharedCheckin(userId, stored) {
+function openSharedCheckin(userId, stored, includeHealthTimeline = true) {
   const snapshot = openAttachment(userId, stored);
   if (!snapshot) return null;
   const {
@@ -40,7 +40,7 @@ function openSharedCheckin(userId, stored) {
     answers,
     // Older Doctor pages read the array even when no symptom summary is shared.
     symptoms: [],
-    ...(health_timeline && { health_timeline: stripCheckinAssessments(health_timeline) }),
+    ...(includeHealthTimeline && health_timeline && { health_timeline: stripCheckinAssessments(health_timeline) }),
   };
 }
 
