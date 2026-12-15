@@ -3,6 +3,7 @@ const { settleConsultationCredit } = require('../payment/consultation-credit.ser
 const { encryptHealthField } = require('../../security/health-field-encryption');
 const { z } = require('zod');
 const { assertTenantAllowed } = require('./doctor-task.service');
+const { consultationSummarySchema } = require('./doctor-task.policy');
 const { verifyDoctorSignature } = require('./doctor-profile.service');
 const { rebuildPatientHealthTimeline } = require('../health/health-timeline.service');
 const { broadcastChatEvent } = require('./doctor-chat-realtime');
@@ -34,16 +35,6 @@ async function reserveAcceptanceNotice(pool, event) {
     },
   });
 }
-
-const consultationSummarySchema = z
-  .object({
-    problem_summary: z.string().trim().min(1).max(3000),
-    assessment: z.string().trim().min(1).max(3000),
-    next_steps: z.string().trim().min(1).max(3000),
-    warning_signs: z.string().trim().min(1).max(3000),
-    follow_up_recommendation: z.string().trim().min(1).max(3000),
-  })
-  .strict();
 
 const lifecycleSchema = z
   .object({
@@ -197,28 +188,30 @@ const ingestDoctorLifecycle = async (pool, req) => {
         encryptHealthField(
           Number(appUserId),
           'doctor_patient_medical_records.diagnosis',
-          summary.assessment
+          summary.assessment ?? null
         ),
         encryptHealthField(
           Number(appUserId),
           'doctor_patient_medical_records.summary',
-          summary.problem_summary
+          summary.problem_summary ?? null
         ),
         encryptHealthField(
           Number(appUserId),
           'doctor_patient_medical_records.treatment',
-          summary.next_steps
+          summary.next_steps ?? null
         ),
         encryptHealthField(
           Number(appUserId),
           'doctor_patient_medical_records.notes',
           [
-            `Dấu hiệu cảnh báo: ${summary.warning_signs}`,
-            `Theo dõi/tái tư vấn: ${summary.follow_up_recommendation}`,
+            summary.warning_signs ? `Dấu hiệu cảnh báo: ${summary.warning_signs}` : null,
+            summary.follow_up_recommendation
+              ? `Theo dõi/tái tư vấn: ${summary.follow_up_recommendation}`
+              : null,
             payload.follow_up_until ? `Trao đổi bổ sung đến: ${payload.follow_up_until}` : null,
           ]
             .filter(Boolean)
-            .join('\n')
+            .join('\n') || null
         ),
         payload.doctor_ref || null,
         payload.app_order_id,

@@ -12,6 +12,21 @@ const EMPTY_CLINICAL_SUPPORT = Object.freeze({
   rules: [],
 });
 
+const consultationSummaryField = z.string().trim().max(3000).optional();
+const consultationSummarySchema = z
+  .object({
+    problem_summary: consultationSummaryField,
+    assessment: consultationSummaryField,
+    next_steps: consultationSummaryField,
+    warning_signs: consultationSummaryField,
+    follow_up_recommendation: consultationSummaryField,
+  })
+  .strict()
+  .transform((summary) => {
+    const filled = Object.entries(summary).filter(([, text]) => Boolean(text));
+    return filled.length ? Object.fromEntries(filled) : null;
+  });
+
 const checkinReferenceSchema = z.object({
   checkin_id: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
   phase_id: z.string().trim().min(1).max(160),
@@ -333,17 +348,7 @@ const doctorAiAssistSchema = doctorMessageIdentitySchema
       'auto_triage',
     ]),
     task_summary: z.string().trim().min(1).max(5000),
-    consultation_summary: z
-      .object({
-        problem_summary: z.string().trim().min(1).max(3000),
-        assessment: z.string().trim().min(1).max(3000),
-        next_steps: z.string().trim().min(1).max(3000),
-        warning_signs: z.string().trim().min(1).max(3000),
-        follow_up_recommendation: z.string().trim().min(1).max(3000),
-      })
-      .strict()
-      .nullable()
-      .optional(),
+    consultation_summary: consultationSummarySchema.nullable().optional(),
     locale: z.enum(['vi', 'en']).default('vi'),
     clinical_support: z
       .object({
@@ -525,6 +530,7 @@ const buildPrivacyRequestEnvelope = ({ userId, input }) => {
 
 module.exports = {
   checkinReferenceSchema,
+  consultationSummarySchema,
   doctorTaskRequestSchema,
   patientRatingRequestSchema,
   privacyRequestSchema,

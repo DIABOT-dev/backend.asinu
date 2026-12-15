@@ -177,16 +177,16 @@ test('waits for completed outcome persistence and sends only lifecycle metadata'
   );
   const req = request('completed');
   req.body.payload.consultation_summary = {
-    problem_summary: 'Synthetic problem',
-    assessment: 'Synthetic assessment',
-    next_steps: 'Synthetic next step',
-    warning_signs: 'Synthetic warning',
-    follow_up_recommendation: 'Synthetic recommendation',
+    next_steps: '  Synthetic next step  ',
+    warning_signs: '  ',
   };
-  const result = ingestDoctorLifecycle(database(), req);
+  const pool = database();
+  const result = ingestDoctorLifecycle(pool, req);
   await new Promise(setImmediate);
   expect(finishTimeline).toEqual(expect.any(Function));
   expect(broadcastChatEvent).not.toHaveBeenCalled();
+  const recordInsert = pool.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO doctor_patient_medical_records'));
+  expect(recordInsert?.[1].slice(1, 5)).toEqual([null, null, 'Synthetic next step', null]);
 
   finishTimeline();
   await result;
@@ -196,6 +196,18 @@ test('waits for completed outcome persistence and sends only lifecycle metadata'
     type: 'chat.task.status.changed',
     data: { task_id: 'synthetic-task', status: 'completed' },
   });
+});
+
+test('completes the consultation without writing a timeline summary when all fields are blank', async () => {
+  const pool = database();
+  const req = request('completed');
+  req.body.payload.consultation_summary = { assessment: '   ' };
+  await ingestDoctorLifecycle(pool, req);
+  expect(pool.query.mock.calls.some(([sql]) => sql.includes('INSERT INTO doctor_patient_medical_records'))).toBe(false);
+  expect(rebuildPatientHealthTimeline).not.toHaveBeenCalled();
+  expect(broadcastChatEvent).toHaveBeenCalledWith(expect.objectContaining({
+    data: { task_id: 'synthetic-task', status: 'completed' },
+  }));
 });
 
 test('does not emit if the request fails while persisting a completed outcome', async () => {
