@@ -219,7 +219,7 @@ async function getOpenAIChatReply({ message, userId, context, history = [] }) {
 async function getWhisperTranscription(
   audioBuffer,
   filename = 'audio.m4a',
-  _lang = 'vi',
+  language = 'vi',
   options = {}
 ) {
   await assertAiConsent();
@@ -242,12 +242,11 @@ async function getWhisperTranscription(
   formData.append('file', new Blob([audioBuffer], { type: mime }), filename);
   const model = options.detailed ? process.env.DOCTOR_IVR_STT_MODEL || 'whisper-1' : 'whisper-1';
   formData.append('model', model);
+  if (options.detailed || options.forceLanguage) formData.append('language', language);
   if (options.detailed) {
-    formData.append('language', _lang);
     formData.append('response_format', model === 'whisper-1' ? 'verbose_json' : 'json');
     if (model !== 'whisper-1') formData.append('include[]', 'logprobs');
   }
-  // Không truyền language → Whisper tự detect, tránh lỗi khi UI dùng tiếng Anh nhưng người dùng nói tiếng Việt
 
   const headers = {};
   if (apiKey) {

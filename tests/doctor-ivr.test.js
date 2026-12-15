@@ -184,6 +184,17 @@ describe('physician-reviewed IVR question contract', () => {
     expect(() => validateQuestionSet(extendedSupplement(30), { supplement: true }))
       .toThrow('Nội dung đọc quá dài cho phiên 5 phút');
   });
+  test('sends a long edited question set in the app with a recomputed duration', () => {
+    const value = extendedSupplement(30);
+    value.est_duration_s = 480;
+    value.questions[0].text = 'Gần đây bác thường đi ngủ lúc mấy giờ?';
+    const content = validateQuestionSet(value, { channel: 'app' });
+    expect(content.questions).toHaveLength(31);
+    expect(content.questions[0].text).toBe(value.questions[0].text);
+    expect(content.est_duration_s).toBeGreaterThan(300);
+    expect(() => validateQuestionSet(content, { channel: 'both', supplement: true }))
+      .toThrow('Nội dung đọc quá dài cho phiên 5 phút');
+  });
   test('the first session retains the three-minute limit', () => {
     const value = extendedSupplement(7);
     value.greeting = 'Chào anh. '.repeat(39);
@@ -829,8 +840,12 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     const original = await invoke('approve', { content: content() });
     await worker.runDoctorIvrWorker(pool);
     const originalMessage = (await loadChat()).messages[0];
+    const edited = extendedSupplement(30);
+    edited.questions[0].text = 'Gần đây bác thường đi ngủ lúc mấy giờ?';
+    await invoke('save', { content: edited, replace_session_id: original.session_id });
     const sent = await invoke('approve', {
-      content: content(),
+      channel: 'app',
+      content: edited,
       replace_session_id: original.session_id,
     });
     await worker.runDoctorIvrWorker(pool);
@@ -848,6 +863,9 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(
       ivr.patientAction(pool, 1, sent.session_id, { action: 'start' })
     ).resolves.toMatchObject({ status: 'in_progress' });
+    const replacement = await ivr.patientGet(pool, 1, sent.session_id);
+    expect(replacement.content.questions).toHaveLength(31);
+    expect(replacement.content.questions[0].text).toBe(edited.questions[0].text);
   });
   test('an expired unanswered session stays expired without fabricating a report', async () => {
     await newTask('unanswered-expiry');

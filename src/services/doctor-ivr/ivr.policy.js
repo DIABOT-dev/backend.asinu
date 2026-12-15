@@ -188,7 +188,7 @@ async function adminOperation(db, input) {
       });
     }
     const { validateQuestionSet } = require('./question-set.schema');
-    const content = validateQuestionSet(input.data.content);
+    const content = validateQuestionSet(input.data.content, { channel: 'app' });
     content.greeting = '';
     content.closing = '';
     const name = z.string().trim().min(1).max(120).parse(input.data.name);

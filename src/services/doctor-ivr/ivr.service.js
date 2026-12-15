@@ -567,7 +567,9 @@ async function doctorOperation(pool, input) {
     if (!(await mayProcessAi(pool, s.user)))
       throw error('AI_CONSENT_REQUIRED', 'Người bệnh chưa đồng ý xử lý AI.', 403);
     const audio = data.audio_base64;
+    const language = data.language ?? 'vi';
     if (
+      !['vi', 'en'].includes(language) ||
       !['audio/webm', 'audio/mp4'].includes(data.mime_type) ||
       typeof audio !== 'string' ||
       !audio.length ||
@@ -583,7 +585,7 @@ async function doctorOperation(pool, input) {
     let transcript;
     try {
       transcript = await withAiUser(pool, s.user, () =>
-        getWhisperTranscription(bytes, fileName, 'vi')
+        getWhisperTranscription(bytes, fileName, language, { forceLanguage: true })
       );
     } catch (cause) {
       if (cause.code === 'AI_CONSENT_REQUIRED') throw cause;
@@ -710,7 +712,7 @@ async function doctorOperation(pool, input) {
       (initialRequest ? initialRequestInstruction : '') +
       (revision ? supplementRevisionInstruction : '') +
       questionSetOutputInstruction;
-    const generationTokenBudget = suggestions ? 4800 : data.supplement ? 3600 : 1200;
+    const generationTokenBudget = suggestions ? 8000 : data.supplement ? 3600 : 1200;
     const providerOptions = {
       provider: process.env.DOCTOR_IVR_QUESTION_PROVIDER || 'openai',
       model: process.env.DOCTOR_IVR_QUESTION_MODEL || undefined,
@@ -989,10 +991,11 @@ async function doctorOperation(pool, input) {
         'Người bệnh cần đồng ý xử lý AI trên Asinu trước khi gửi phiên.',
         403
       );
-    const content = validateQuestionSet(data.content, { supplement: !!data.supplement });
     const channel = data.channel === undefined ? 'app' : data.channel;
     if (!['app', 'call', 'both'].includes(channel))
       throw error('IVR_INVALID_CHANNEL', 'Kênh gửi chưa hợp lệ.', 400);
+    const validation = { supplement: !!data.supplement, channel };
+    const content = validateQuestionSet(data.content, validation);
     if (op === 'approve' && channel !== 'app' && process.env.DOCTOR_IVR_CALL_ENABLED !== 'true')
       throw error('IVR_CALL_UNAVAILABLE', 'Kênh gọi chưa được bật trên hệ thống này.', 400);
     if (op === 'approve' && channel !== 'app') {
@@ -1011,7 +1014,7 @@ async function doctorOperation(pool, input) {
         );
       if (!content.greeting.startsWith('Cuộc gọi có thể được ghi âm.'))
         content.greeting = `Cuộc gọi có thể được ghi âm. ${content.greeting}`;
-      Object.assign(content, validateQuestionSet(content, { supplement: !!data.supplement }));
+      Object.assign(content, validateQuestionSet(content, validation));
     }
     const result = await transaction(pool, async (db) => {
       await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [sessionLock]);
@@ -1136,7 +1139,7 @@ async function doctorOperation(pool, input) {
     return result;
   }
   if (op === 'template') {
-    const content = validateQuestionSet(data.content, { supplement: !!data.supplement });
+    const content = validateQuestionSet(data.content, { channel: 'app' });
     // Private templates are encrypted per physician; strip patient-specific introductions.
     content.greeting = '';
     content.closing = '';

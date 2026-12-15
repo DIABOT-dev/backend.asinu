@@ -874,10 +874,10 @@ test('a supplement covers more than seven distinct topics requested by the speci
 });
 
 test.each([
-  { supplement: false, requestField: 'initial_request', durationLimit: 180, count: 2 },
-  { supplement: true, requestField: 'supplement_request', durationLimit: 300, count: 16 },
-])('keeps the complete suggestion list and applies the time limit to the selection (%j)', async ({
-  supplement, requestField, durationLimit, count,
+  { supplement: false, requestField: 'initial_request', count: 2 },
+  { supplement: true, requestField: 'supplement_request', count: 16 },
+])('keeps the complete suggestion list available to send in the app (%j)', async ({
+  supplement, requestField, count,
 }) => {
   const options = [
     { label: 'Lúc vừa lên giường chuẩn bị đi ngủ' },
@@ -907,15 +907,16 @@ test.each([
   expect(callTextAi.mock.calls[0][0].system).toContain('Dùng cách nói tự nhiên như khi trò chuyện');
   expect(JSON.parse(callTextAi.mock.calls[0][0].prompt)).toMatchObject({
     required_content_questions: 'Đủ các ý còn thiếu, ít nhất 1',
-    selected_questions_duration_limit_seconds: durationLimit,
+    max_content_questions: 59,
   });
   expect(result.selection_required).toBe(true);
   expect(result.content.questions).toHaveLength(count + 1);
-  const content = { ...result.content, est_duration_s: durationLimit };
+  const content = result.content;
   if (count > 15) {
     expect(content.questions).toHaveLength(17);
     expect(() => validateQuestionSet(content, { supplement })).toThrow('quá dài');
   }
+  expect(validateQuestionSet(content, { supplement, channel: 'app' }).questions).toHaveLength(count + 1);
   const selected = [content.questions[0], content.questions.at(-1)];
   expect(validateQuestionSet({ ...content, questions: selected }, { supplement }).questions)
     .toEqual(selected);
@@ -1586,7 +1587,7 @@ test('dictation turns clinician audio into editable text without saving or sendi
   };
   getWhisperTranscription.mockResolvedValueOnce('  Hỏi vị trí đau. ');
   await expect(doctorOperation(pool, input)).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
-  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', 'vi');
+  expect(getWhisperTranscription).toHaveBeenCalledWith(bytes, 'dictation.webm', 'vi', { forceLanguage: true });
   expect(pool.query.mock.calls.some(([sql]) => /^INSERT/iu.test(sql))).toBe(false);
   expect(callTextAi).not.toHaveBeenCalled();
 
@@ -1596,6 +1597,11 @@ test('dictation turns clinician audio into editable text without saving or sendi
   hasAiConsent.mockResolvedValueOnce(false);
   await expect(doctorOperation(pool, input)).rejects.toMatchObject({ code: 'AI_CONSENT_REQUIRED' });
   expect(getWhisperTranscription).toHaveBeenCalledTimes(1);
+  getWhisperTranscription.mockResolvedValueOnce('Check when the pain started.');
+  await expect(doctorOperation(pool, {
+    ...input, data: { ...input.data, language: 'en', preview: true },
+  })).resolves.toEqual({ text: 'Check when the pain started.' });
+  expect(getWhisperTranscription).toHaveBeenLastCalledWith(bytes, 'dictation.webm', 'en', { forceLanguage: true });
 });
 
 test('repairs multiple compound questions by index while preserving the order, choices and final question', async () => {

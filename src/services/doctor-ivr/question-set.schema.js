@@ -5,10 +5,7 @@ const MAX_INITIAL_DURATION_SECONDS = 180;
 const MAX_SUPPLEMENT_DURATION_SECONDS = 300;
 const MAX_OPTION_LABEL_WORDS = 16;
 const QUESTION_TRANSITION_SECONDS = 5;
-// A session cannot fit more questions than this even before any text is read.
-const MAX_SESSION_QUESTIONS = Math.floor(
-  MAX_SUPPLEMENT_DURATION_SECONDS / QUESTION_TRANSITION_SECONDS
-);
+const MAX_SESSION_QUESTIONS = 60;
 const maxIvrDurationSeconds = (supplement = false) =>
   supplement ? MAX_SUPPLEMENT_DURATION_SECONDS : MAX_INITIAL_DURATION_SECONDS;
 const identifier = z.string().regex(/^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/);
@@ -54,7 +51,7 @@ const question = z
 const base = z
   .object({
     title: phrase(15),
-    est_duration_s: z.number().int().positive().max(MAX_SUPPLEMENT_DURATION_SECONDS),
+    est_duration_s: z.number().int().positive(),
     greeting: z.string().max(400),
     questions: z.array(question).min(2).max(MAX_SESSION_QUESTIONS),
     closing: z.string().max(400),
@@ -75,7 +72,7 @@ function estimateDuration(content) {
   ].join(' ');
   return Math.ceil(words(spoken) / 2.7 + content.questions.length * QUESTION_TRANSITION_SECONDS);
 }
-function validateQuestionSet(value, { supplement = false, suggestions = false } = {}) {
+function validateQuestionSet(value, { supplement = false, suggestions = false, channel = 'call' } = {}) {
   const content = base.parse(value);
   const fail = (message, reason, questionIndex) => {
     throw Object.assign(new Error(message), {
@@ -179,7 +176,7 @@ function validateQuestionSet(value, { supplement = false, suggestions = false } 
   }
   const duration = estimateDuration(content);
   const durationLimit = maxIvrDurationSeconds(supplement);
-  if (!suggestions && duration > durationLimit)
+  if (!suggestions && channel !== 'app' && duration > durationLimit)
     fail(`Nội dung đọc quá dài cho phiên ${durationLimit / 60} phút.`, 'duration_limit');
   return { ...content, est_duration_s: duration };
 }
