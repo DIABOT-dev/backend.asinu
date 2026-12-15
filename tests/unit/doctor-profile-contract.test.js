@@ -85,7 +85,13 @@ test('profile history fetches only shared check-ins from the signed consultation
   const pool = {
     query: jest.fn(async (sql, args) => {
       if (sql.includes('AS app_user_id, checkin_attachment')) return { rows: [{ app_user_id: '42' }] };
-      if (sql.includes('u.avatar_url')) return { rows: [{ id: 42, height_cm: '170.00', weight_kg: '65.00' }] };
+      if (sql.includes('u.avatar_url')) return {
+        rows: [{
+          id: 42, age: '40-49', height_cm: '170.00', weight_kg: '65.00',
+          declared_weight_kg: '62.50', daily_medication: 'Chỉ thực phẩm chức năng',
+          raw_profile: { medications: ['  Thuốc mẫu ', 'Thuốc mẫu', { name: 'Thuốc mẫu khác', private_note: 'Do not return' }, 12] },
+        }],
+      };
       if (sql.includes('doctor_patient_medical_records')) expect(args).toEqual(['42', ['task-1', 'task-2']]);
       if (sql.includes('AND checkin_attachment IS NOT NULL')) {
         expect(args).toEqual(['clinic-demo', '42', ['task-2']]);
@@ -97,7 +103,12 @@ test('profile history fetches only shared check-ins from the signed consultation
   const profile = await loadPatientProfile(pool, {
     body, rawBody, headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
   });
-  expect(profile).toMatchObject({ height_cm: '170.00', weight_kg: '65.00' });
+  expect(profile).toMatchObject({
+    age: null, declared_age_range: '40-49', height_cm: '170.00', weight_kg: '65.00',
+    declared_weight_kg: '62.50', declared_daily_medication: 'supplements_only',
+    declared_medications: ['Thuốc mẫu', 'Thuốc mẫu khác'],
+  });
+  expect(profile).not.toHaveProperty('raw_profile');
   expect(profile.history_checkins).toEqual([expect.objectContaining({ task_id: 'task-2', answers: snapshot.answers })]);
   expect(profile.history_checkins[0]).not.toHaveProperty('health_timeline');
 });

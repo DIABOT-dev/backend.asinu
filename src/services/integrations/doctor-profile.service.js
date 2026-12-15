@@ -11,6 +11,11 @@ const {
 const DOCTOR_SECRET = process.env.DOCTOR_ASINU_INTEGRATION_SECRET || '';
 const MAX_SKEW_SECONDS = Number(process.env.DOCTOR_INTEGRATION_MAX_SKEW_SECONDS || 300);
 const DEFAULT_TENANT_ID = process.env.DOCTOR_DEFAULT_TENANT_ID || 'clinic-demo';
+const DECLARED_DAILY_MEDICATION = new Map([
+  ['Có', 'yes'],
+  ['Không', 'no'],
+  ['Chỉ thực phẩm chức năng', 'supplements_only'],
+]);
 const ALLOWED_TENANT_IDS = new Set(
   (process.env.DOCTOR_ALLOWED_TENANT_IDS || '')
     .split(',')
@@ -130,6 +135,7 @@ const loadPatientProfile = async (pool, req) => {
   const result = await pool.query(
     `SELECT u.id, u.avatar_url,
             p.gender, p.age, p.birth_year, p.date_of_birth, p.height_cm,
+            p.weight_kg AS declared_weight_kg, p.daily_medication,
             COALESCE(latest_weight.weight_kg, p.weight_kg) AS weight_kg,
             latest_weight.occurred_at AS weight_measured_at,
             COALESCE(p.medical_conditions, '[]'::jsonb) AS medical_conditions,
@@ -173,6 +179,12 @@ const loadPatientProfile = async (pool, req) => {
       age = new Date().getUTCFullYear() - birthYear;
     }
   }
+  const reportedAge = String(patient.age ?? '').trim();
+  if (age === null && /^\d{1,3}$/.test(reportedAge) && Number(reportedAge) <= 120) {
+    age = Number(reportedAge);
+  }
+  const declaredAgeRange = age === null && /^(?:\d{1,3}[-–]\d{1,3}|\d{1,3}\+)$/.test(reportedAge)
+    ? reportedAge : null;
 
   const records = await pool.query(
     `SELECT id, record_type, title, diagnosis, summary, treatment, notes,
@@ -276,6 +288,12 @@ const loadPatientProfile = async (pool, req) => {
   const allergies = Array.isArray(rawProfile.allergies)
     ? rawProfile.allergies.filter((item) => typeof item === 'string').slice(0, 50)
     : [];
+  const declaredMedications = Array.isArray(rawProfile.medications)
+    ? [...new Set(rawProfile.medications
+        .map((item) => typeof item === 'string' ? item : item?.med_name ?? item?.name)
+        .filter((item) => typeof item === 'string')
+        .map((item) => item.trim()).filter(Boolean))].slice(0, 50)
+    : [];
 
   return {
     shared_checkin: await loadSharedCheckin(pool, appUserId, task.rows[0].checkin_attachment),
@@ -290,14 +308,19 @@ const loadPatientProfile = async (pool, req) => {
     avatar_url: patientAvatarUrl(patient.avatar_url),
     gender: patient.gender || null,
     age,
+    declared_age_range: declaredAgeRange,
     height_cm: patient.height_cm ?? null,
     weight_kg: patient.weight_kg ?? null,
+    declared_weight_kg: patient.declared_weight_kg ?? null,
     weight_measured_at: patient.weight_measured_at ?? null,
     consultation_history: consultationHistory.rows,
     medical_records: records.rows,
     medical_conditions: Array.isArray(patient.medical_conditions) ? patient.medical_conditions : [],
     chronic_symptoms: Array.isArray(patient.chronic_symptoms) ? patient.chronic_symptoms : [],
     allergies,
+    declared_medications: declaredMedications,
+    declared_daily_medication:
+      DECLARED_DAILY_MEDICATION.get(patient.daily_medication ?? rawProfile.daily_medication) ?? null,
     medications: [...new Map(require('../../security/health-field-encryption')
       .decryptHealthRows(appUserId, 'medication_logs', ['med_name'], medications.rows)
       .reverse().map(row => [String(row.med_name).toLocaleLowerCase('vi'), row])).values()].slice(-50).reverse(),
