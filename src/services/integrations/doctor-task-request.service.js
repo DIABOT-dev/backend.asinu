@@ -1,6 +1,6 @@
 'use strict';
 
-const { screenRemoteCareSuitability, normalizeSpecialty } = require('./doctor-task.policy');
+const { normalizeSpecialty } = require('./doctor-task.policy');
 const { enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed } = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
@@ -29,11 +29,6 @@ async function loadPatientProjection(pool, userId) {
 }
 
 function screenManualRequest(patient, input) {
-  const screening = screenRemoteCareSuitability(input);
-  if (!screening.suitable_for_remote_care) {
-    return { kind: 'REMOTE_CARE_EMERGENCY_BLOCKED', screening };
-  }
-
   if (!input.clinical_intake?.screening_answers) return { kind: 'CONSULTATION_SCREENING_REQUIRED' };
   const assessment = evaluateConsultationScreening(
     {
@@ -43,7 +38,7 @@ function screenManualRequest(patient, input) {
     },
     patient
   );
-  if (!assessment.suitable_for_remote_care) {
+  if (!assessment.isDone) {
     return { kind: 'CONSULTATION_SCREENING_REQUIRED', screening: assessment };
   }
   const record = assessment.recorded_answers
@@ -60,18 +55,20 @@ function screenManualRequest(patient, input) {
     error.code = 'INVALID_SCREENING_ANSWER';
     throw error;
   }
+  const emergency = assessment.risk_level === 'emergency';
+  const forReview = assessment.advisory !== null;
   return {
     input: {
       ...input,
       summary,
-      priority: assessment.risk_level === 'high' ? 'high' : 'normal',
+      priority: emergency ? 'urgent' : assessment.risk_level === 'high' ? 'high' : 'normal',
       clinical_intake: { ...input.clinical_intake, ...assessment.intake },
       screening_result: {
-        emergency: false,
-        suitable_for_remote_care: true,
-        reason: `consultation_screened_${assessment.risk_level}`,
+        emergency,
+        suitable_for_remote_care: forReview ? null : true,
+        reason: forReview ? 'consultation_review_requested' : `consultation_screened_${assessment.risk_level}`,
         screened_at: assessment.screened_at,
-        screening_version: assessment.screening_version,
+        screening_version: forReview ? 'consultation-review-v1' : assessment.screening_version,
       },
     },
   };

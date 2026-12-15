@@ -29,6 +29,24 @@ const screeningRequestSchema = z
 const copy = (key, lang) => t(`doctor.screening.${key}`, lang);
 const option = (value, label) => ({ value, label });
 
+const REMOTE_CARE_EMERGENCY_PATTERNS = [
+  /\b(đau ngực dữ dội|khó thở dữ dội|ngất|co giật|liệt nửa người|chảy máu không cầm|tự tử|cấp cứu|chấn thương nặng)\b/i,
+  /\b(severe chest pain|severe shortness of breath|unconscious|seizure|stroke|suicid|emergency|major trauma)\b/i,
+];
+
+function hasRemoteCareEmergency(summary) {
+  const affirmative = summary
+    .replace(
+      /\b(không|chưa)\s+(?:có\s+)?(?:bất kỳ\s+)?(?:dấu hiệu\s+)?(đau ngực dữ dội|khó thở dữ dội|ngất|co giật|liệt nửa người|chảy máu không cầm|tự tử|cấp cứu|chấn thương nặng)\b/gi,
+      ''
+    )
+    .replace(
+      /\b(no|without)\s+(?:signs?\s+of\s+)?(severe chest pain|severe shortness of breath|unconsciousness|seizure|stroke|suicidal ideation|emergency|major trauma)\b/gi,
+      ''
+    );
+  return REMOTE_CARE_EMERGENCY_PATTERNS.some((pattern) => pattern.test(affirmative));
+}
+
 function questionFor(step, state, lang) {
   const question = {
     step,
@@ -78,6 +96,7 @@ function evaluateConsultationScreening(input, profile = {}) {
   if (!parsed.success) invalidAnswer();
   const { summary, answers, locale: lang } = parsed.data;
   const normalizedProfile = normalizeProfile(profile);
+  const reportedEmergency = hasRemoteCareEmergency(summary);
   const engineAnswers = [{ step: 'symptoms', answer: summary }];
   const recorded = [];
   let impact = null;
@@ -96,37 +115,37 @@ function evaluateConsultationScreening(input, profile = {}) {
       state,
       impact === 'severe' ? 'very_tired' : 'specific_concern'
     );
+    const urgent = reportedEmergency || emergency.isEmergency || emergency.type === 'POSSIBLE_SAH';
+    const detectedRisk = urgent ? 'emergency' : emergency.severity;
     const rank = { low: 0, medium: 1, high: 2, emergency: 3 };
-    if (rank[emergency.severity] > rank[conclusion.severity])
-      conclusion.severity = emergency.severity;
+    if (rank[detectedRisk] > rank[conclusion.severity]) conclusion.severity = detectedRisk;
     if (dangerUnknown && conclusion.severity === 'low') conclusion.severity = 'medium';
-    const status = emergency.isEmergency
+    const advisory = conclusion.severity === 'emergency'
       ? 'emergency'
-      : dangerUnknown
-        ? 'incomplete'
-        : state.redFlagsFound.length
-          ? 'needs_in_person'
+      : state.redFlagsFound.length
+        ? 'needs_in_person'
+        : dangerUnknown
+          ? 'incomplete'
           : null;
-    return { state, conclusion, status };
+    return { state, conclusion, advisory };
   };
-  const resultFor = ({ conclusion, status }, complete = false) => ({
-    status: status || (complete ? 'ready' : 'question'),
-    isDone: Boolean(status || complete),
-    suitable_for_remote_care: complete && !status,
+  const resultFor = ({ conclusion, advisory }, complete = false) => ({
+    status: complete ? 'ready' : 'question',
+    isDone: complete,
+    // The released app uses this flag to open the specialist step.
+    // The signed request records advisory cases separately for expert review.
+    suitable_for_remote_care: complete,
     risk_level: conclusion.severity,
-    message: status || complete ? copy(`result.${status || 'ready'}`, lang) : null,
+    advisory,
+    message: complete ? copy('result.ready', lang) : null,
     recorded_answers: recorded,
     screening_version: 'consultation-v2',
-    ...(complete || status ? { screened_at: new Date().toISOString() } : {}),
+    ...(complete ? { screened_at: new Date().toISOString() } : {}),
     intake: fields,
   });
 
   for (let index = 0; index <= answers.length; index++) {
     const assessment = assess();
-    if (assessment.status) {
-      if (index !== answers.length) invalidAnswer();
-      return resultFor(assessment);
-    }
     const step = STEPS[index];
     if (!step) return resultFor(assessment, true);
     const question = questionFor(step, assessment.state, lang);
@@ -182,6 +201,23 @@ function evaluateConsultationScreening(input, profile = {}) {
   return invalidAnswer();
 }
 
+function presentConsultationScreening(result, lang) {
+  if (!result.advisory) return result;
+  const message = copy(`result.${result.advisory}`, lang);
+  // Existing app builds render question titles even on the completed screen.
+  // Decorate only the API display copy so submitted records stay canonical.
+  const displayTitle = (title) => `${message}\n\n${title}`;
+  if (result.question) {
+    return { ...result, message, question: { ...result.question, title: displayTitle(result.question.title) } };
+  }
+  const [first, ...rest] = result.recorded_answers;
+  return {
+    ...result,
+    message,
+    recorded_answers: [{ ...first, question: displayTitle(first.question) }, ...rest],
+  };
+}
+
 function readConsultationInitialRequest(summary) {
   if (!summary) return null;
   const text = summary.replace(/\r\n/g, '\n');
@@ -218,5 +254,7 @@ module.exports = {
   screeningAnswerSchema,
   screeningRequestSchema,
   evaluateConsultationScreening,
+  hasRemoteCareEmergency,
+  presentConsultationScreening,
   readConsultationInitialRequest,
 };

@@ -49,7 +49,7 @@ test('out-of-order answers return 400 instead of a successful assessment', async
     .expect(400);
 });
 
-test('the HTTP response reports uncertain danger as incomplete and never ready', async () => {
+test('the HTTP response shows uncertainty above the next question', async () => {
   const response = await request(app)
     .post('/screening')
     .send({
@@ -59,7 +59,30 @@ test('the HTTP response reports uncertain danger as incomplete and never ready',
     })
     .expect(200);
   expect(response.body.data).toMatchObject({
-    status: 'incomplete',
+    status: 'question',
+    advisory: 'incomplete',
     suitable_for_remote_care: false,
+    question: { step: 'associated', title: expect.stringContaining('in-person assessment') },
   });
+});
+
+test('the existing app can advance from step 2 after a warning and display the emergency advice', async () => {
+  const summary = 'Tôi bị đau đầu';
+  const first = await request(app).post('/screening').send({ summary, locale: 'vi' }).expect(200);
+  const headache = first.body.data.question.options.find(({ label }) => label.includes('sét đánh'));
+  const answers = [
+    ['red_flags', headache.value], ['associated', 'none'], ['onset', 'today'],
+    ['progression', 'stable'], ['impact', 'mild'],
+  ].map(([step, value]) => ({ step, values: [value], text: '' }));
+  const next = await request(app).post('/screening').send({ summary, answers: answers.slice(0, 1) }).expect(200);
+  expect(next.body.data.question).toMatchObject({ step: 'associated', title: expect.stringContaining('gọi 115') });
+
+  const completed = await request(app).post('/screening').send({ summary, answers }).expect(200);
+  expect(completed.body.data).toMatchObject({
+    status: 'ready', isDone: true, suitable_for_remote_care: true, risk_level: 'emergency',
+    intake: { symptom_onset: 'today', progression: 'stable', severity: 'mild' },
+  });
+  expect(completed.body.data.recorded_answers).toHaveLength(5);
+  expect(completed.body.data.recorded_answers[0].question).toContain('gọi 115');
+  expect(completed.body.data.recorded_answers[0].answers).toEqual([headache.label]);
 });

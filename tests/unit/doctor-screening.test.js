@@ -73,34 +73,43 @@ test.each(['vi', 'en'])('%s completes all stages in order and records exact answ
   expect(result.message).not.toContain('doctor.screening.');
 });
 
-test('a warning detected in the original description stops before further questions', () => {
+test('a warning in the original description keeps the screening open and the risk urgent', () => {
   const result = run([], { summary: 'Tôi bị yếu nửa người và nói ngọng đột ngột' });
-  expect(result).toMatchObject({ status: 'emergency', suitable_for_remote_care: false });
-  expect(result.question).toBeUndefined();
+  expect(result).toMatchObject({
+    status: 'question', advisory: 'emergency', risk_level: 'emergency',
+    isDone: false, suitable_for_remote_care: false, question: { step: 'red_flags' },
+  });
 });
 
-test('reported danger signs block remote consultation even when free text detection misses the term', () => {
-  const result = run([answer('red_flags', 'option:0')]);
-  expect(['emergency', 'needs_in_person']).toContain(result.status);
-  expect(result.suitable_for_remote_care).toBe(false);
+test('the sudden severe headache option leaves the next step available with an emergency advisory', () => {
+  const headache = run().question.options.find(({ label }) => label.includes('sét đánh'));
+  const reported = answer('red_flags', headache.value);
+  expect(run([reported])).toMatchObject({
+    status: 'question', advisory: 'emergency', risk_level: 'emergency', question: { step: 'associated' },
+  });
+  const result = run([reported, ...answers.slice(1)]);
+  expect(result).toMatchObject({
+    status: 'ready', isDone: true, suitable_for_remote_care: true, advisory: 'emergency',
+    risk_level: 'emergency', intake: { symptom_onset: 'today', progression: 'stable', severity: 'mild' },
+  });
+  expect(result.recorded_answers).toHaveLength(5);
 });
 
-test('uncertainty about danger signs is explicitly incomplete', () => {
+test('uncertainty about danger signs carries an advisory and can complete screening', () => {
   expect(run([answer('red_flags', 'unsure')])).toMatchObject({
-    status: 'incomplete',
+    status: 'question',
+    advisory: 'incomplete',
     risk_level: 'medium',
-    suitable_for_remote_care: false,
+    question: { step: 'associated' },
   });
-  expect(run([answer('red_flags', [], 'Không rõ')])).toMatchObject({
-    status: 'incomplete',
-    suitable_for_remote_care: false,
+  expect(run([answer('red_flags', [], 'Không rõ'), ...answers.slice(1)])).toMatchObject({
+    status: 'ready', advisory: 'incomplete', suitable_for_remote_care: true,
   });
 });
 
-test('an associated symptom marked dangerous by the shared mapping also stops the flow', () => {
+test('a dangerous associated symptom recommends in-person assessment and allows the next question', () => {
   const result = run([answers[0], answer('associated', 'option:2')]);
-  expect(['emergency', 'needs_in_person']).toContain(result.status);
-  expect(result.suitable_for_remote_care).toBe(false);
+  expect(result).toMatchObject({ status: 'question', advisory: 'needs_in_person', question: { step: 'onset' } });
 });
 
 test.each([

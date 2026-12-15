@@ -5,7 +5,6 @@ jest.mock('../../src/services/payment/consultation-credit.service', () => ({
 }));
 
 jest.mock('../../src/services/integrations/doctor-task.policy', () => ({
-  screenRemoteCareSuitability: jest.fn(() => ({ suitable_for_remote_care: true })),
   normalizeSpecialty: jest.fn((value) => value),
 }));
 jest.mock('../../src/services/integrations/doctor-task.service', () => ({
@@ -21,7 +20,6 @@ jest.mock('../../src/services/integrations/crm-event.service', () => ({
   enqueueCrmEvent: jest.fn(async () => {}),
 }));
 
-const policy = require('../../src/services/integrations/doctor-task.policy');
 const doctorTask = require('../../src/services/integrations/doctor-task.service');
 const crm = require('../../src/services/integrations/crm-event.service');
 const sepay = require('../../src/services/payment/consultation-sepay.service');
@@ -61,17 +59,6 @@ test('stops before creating a task when the patient does not exist', async () =>
   const pool = database([]);
   await expect(requestDoctorTask(pool, 7, {})).resolves.toEqual({ kind: 'PATIENT_NOT_FOUND' });
   expect(doctorTask.enqueueDoctorTask).not.toHaveBeenCalled();
-});
-
-test('screening blocks a remote-care task before consent or CRM writes', async () => {
-  const patient = { id: 7 };
-  const pool = database([patient]);
-  policy.screenRemoteCareSuitability.mockReturnValueOnce({ suitable_for_remote_care: false });
-  await expect(requestDoctorTask(pool, 7, {})).resolves.toMatchObject({
-    kind: 'REMOTE_CARE_EMERGENCY_BLOCKED',
-  });
-  expect(pool.query).toHaveBeenCalledTimes(1);
-  expect(crm.enqueueCrmEvent).not.toHaveBeenCalled();
 });
 
 test('persists versioned consent and queues both CRM events before returning the task', async () => {
@@ -135,7 +122,7 @@ test.each([undefined, screeningAnswers.slice(0, 3)])(
   }
 );
 
-test('rechecks warning answers at submission even if the client requests normal priority', async () => {
+test('an unfinished questionnaire with warning signs still requires the remaining answers', async () => {
   const pool = database([{ id: 7 }]);
   const input = screenedInput();
   input.priority = 'normal';
@@ -144,6 +131,29 @@ test('rechecks warning answers at submission even if the client requests normal 
   expect(outcome.kind).toBe('CONSULTATION_SCREENING_REQUIRED');
   expect(outcome.screening.suitable_for_remote_care).toBe(false);
   expect(doctorTask.enqueueDoctorTask).not.toHaveBeenCalled();
+});
+
+test.each([
+  ['Tôi bị đau đầu', 'option:0', 'urgent', true],
+  ['Tôi bị đau đầu', 'unsure', 'normal', false],
+  ['I have severe chest pain', 'none', 'urgent', true],
+])('queues a completed case for expert review (%s, %s)', async (summary, warning, priority, emergency) => {
+  const pool = database([{ id: 7 }]);
+  const input = screenedInput();
+  input.summary = summary;
+  input.priority = 'normal';
+  input.clinical_intake.screening_answers = [
+    { ...screeningAnswers[0], values: [warning] }, ...screeningAnswers.slice(1),
+  ];
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({ kind: 'CREATED' });
+  const queued = doctorTask.enqueueDoctorTask.mock.calls[0][1].input;
+  expect(queued).toMatchObject({
+    priority,
+    screening_result: {
+      emergency, suitable_for_remote_care: null, reason: 'consultation_review_requested',
+      screening_version: 'consultation-review-v1',
+    },
+  });
 });
 
 test('client risk fields cannot downgrade the replayed answers or patient context', async () => {

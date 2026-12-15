@@ -1,6 +1,6 @@
 const crypto = require('crypto');
 const { z } = require('zod');
-const { screeningAnswerSchema } = require('./doctor-screening.service');
+const { hasRemoteCareEmergency, screeningAnswerSchema } = require('./doctor-screening.service');
 
 const EMPTY_CLINICAL_SUPPORT = Object.freeze({
   policy_version: crypto
@@ -429,27 +429,10 @@ const buildPatientRef = (user) => ({
   locale: user.language_preference === 'en' ? 'en' : 'vi',
 });
 
-const EMERGENCY_PATTERNS = [
-  /\b(đau ngực dữ dội|khó thở dữ dội|ngất|co giật|liệt nửa người|chảy máu không cầm|tự tử|cấp cứu|chấn thương nặng)\b/i,
-  /\b(severe chest pain|severe shortness of breath|unconscious|seizure|stroke|suicid|emergency|major trauma)\b/i,
-];
-
-const removeNegatedEmergencyStatements = (summary) =>
-  summary
-    .replace(
-      /\b(không|chưa)\s+(?:có\s+)?(?:bất kỳ\s+)?(?:dấu hiệu\s+)?(đau ngực dữ dội|khó thở dữ dội|ngất|co giật|liệt nửa người|chảy máu không cầm|tự tử|cấp cứu|chấn thương nặng)\b/gi,
-      ''
-    )
-    .replace(
-      /\b(no|without)\s+(?:signs?\s+of\s+)?(severe chest pain|severe shortness of breath|unconsciousness|seizure|stroke|suicidal ideation|emergency|major trauma)\b/gi,
-      ''
-    );
-
 const screenRemoteCareSuitability = (input) => {
-  const summary = removeNegatedEmergencyStatements(input.summary);
   const emergency =
     input.clinical_intake?.emergency_confirmation !== true ||
-    EMERGENCY_PATTERNS.some((pattern) => pattern.test(summary));
+    hasRemoteCareEmergency(input.summary);
   return {
     emergency,
     suitable_for_remote_care: !emergency,

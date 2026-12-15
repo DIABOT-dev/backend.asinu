@@ -35,7 +35,7 @@ const {
   requestDoctorTask: createDoctorTask,
   loadPatientProjection,
 } = require('../services/integrations/doctor-task-request.service');
-const { screeningRequestSchema, evaluateConsultationScreening } = require('../services/integrations/doctor-screening.service');
+const { screeningRequestSchema, evaluateConsultationScreening, presentConsultationScreening } = require('../services/integrations/doctor-screening.service');
 const {
   listPatientConversation,
   sendPatientConversationMessage,
@@ -52,7 +52,8 @@ const screenDoctorConsultation = async (pool, req, res) => {
   if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
   const patient = await loadPatientProjection(pool, req.user.id);
   if (!patient) return res.status(404).json({ ok: false, error: t('error.patient_not_found', getLang(req)) });
-  return res.json({ ok: true, data: evaluateConsultationScreening(parsed.data, patient) });
+  const result = evaluateConsultationScreening(parsed.data, patient);
+  return res.json({ ok: true, data: presentConsultationScreening(result, parsed.data.locale) });
 };
 
 const previewCheckinAttachment = async (pool, req, res) => {
@@ -87,14 +88,6 @@ const requestDoctorTask = async (pool, req, res) => {
       ok: false,
       error: t('error.patient_not_found', getLang(req)),
       code: 'PATIENT_NOT_FOUND',
-    });
-  }
-  if (outcome.kind === 'REMOTE_CARE_EMERGENCY_BLOCKED') {
-    return res.status(422).json({
-      ok: false,
-      error: t('doctor.remote_care_emergency_blocked', getLang(req)),
-      code: 'REMOTE_CARE_EMERGENCY_BLOCKED',
-      data: outcome.screening,
     });
   }
   if (outcome.kind === 'CONSULTATION_SCREENING_REQUIRED') {
