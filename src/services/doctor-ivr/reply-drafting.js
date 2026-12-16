@@ -59,6 +59,14 @@ Hãy ưu tiên độ chính xác y khoa, chất lượng tư vấn và giá tr�
 
 Chỉ trả về một đối tượng JSON dạng {"patient_reply":"...", "doctor_notes":""}. Cả hai trường là chuỗi văn bản. Giữ các ghi chú nội bộ trong doctor_notes. Không đặt câu hỏi mới trong patient_reply vì người bệnh sẽ nhận đây là kết luận của lượt tư vấn.`;
 
+const patientReplyFormat = `### Cách trình bày patient_reply
+
+Mở đầu bằng việc người bệnh nên làm trước, viết như lời nhắn ngắn của bác sĩ. Nếu cần hành động khẩn cấp, đặt việc đó và thời điểm cần làm ngay trong câu đầu. Chỉ nêu việc có ích cho ca, giữ đúng nội dung bác sĩ đã xác nhận và không tự thêm chỉ định.
+
+Nếu cần giải thích thêm, để một dòng trống rồi viết một đoạn ngắn bằng lời dễ hiểu. Gắn lời giải thích với dấu hiệu người bệnh đã mô tả và nói vì sao bước trên có ích. Giữ rõ điều mới nghi ngờ. Đoạn đầu phải đủ để người bệnh biết việc cần làm trước kể cả khi chưa mở phần giải thích.
+
+Viết bằng văn bản thuần. Một đoạn ngắn là đủ nếu không cần giải thích thêm. Khi rút gọn hoặc sửa bản nháp, giữ thời điểm, dấu hiệu cần đi khám và thông tin an toàn liên quan. Không lặp hướng dẫn hoặc thêm lời mở đầu chung chung.`;
+
 const retryInstructions = {
   invalid_format: 'Trả đúng một đối tượng JSON có patient_reply và doctor_notes, mỗi trường là một chuỗi văn bản.',
   empty_reply: 'Điền toàn bộ lời tư vấn cho người bệnh vào patient_reply. Đưa các lưu ý riêng cho bác sĩ vào doctor_notes.',
@@ -175,7 +183,7 @@ async function draftPatientReply(
     const timeoutMs = deadline - Date.now();
     if (timeoutMs <= 0) break;
     const result = await callTextAi({
-      system: useV4 ? v4.system : replySystem,
+      system: `${useV4 ? v4.system : replySystem}\n\n${patientReplyFormat}`,
       provider: process.env.DOCTOR_IVR_REPLY_PROVIDER || undefined,
       model: process.env.DOCTOR_IVR_REPLY_MODEL || undefined,
       prompt: JSON.stringify({

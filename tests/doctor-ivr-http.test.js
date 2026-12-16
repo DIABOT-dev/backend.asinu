@@ -132,7 +132,19 @@ describe('patient IVR HTTP contract with actual authentication and input validat
     const result = await request(app).get(path).set('X-Asinu-Narrator', 'anh-khoi').auth(token, { type: 'bearer' });
     expect(result.status).toBe(200);
     expect(result.headers['cache-control']).toBe('no-store');
-    expect(ivr.replyAudio).toHaveBeenCalledWith(pool, 1, id, 'Anh Khôi');
+    expect(ivr.replyAudio).toHaveBeenCalledWith(pool, 1, id, 'Anh Khôi', undefined);
     expect(result.body.data).toEqual(audio);
+
+    await request(app).get(path).query({ part: 'explanation' }).expect(401);
+    await request(app)
+      .get(path)
+      .query({ part: 'explanation' })
+      .set('X-Asinu-Narrator', 'anh-khoi')
+      .auth(token, { type: 'bearer' })
+      .expect('Cache-Control', 'no-store')
+      .expect(200);
+    expect(ivr.replyAudio).toHaveBeenLastCalledWith(pool, 1, id, 'Anh Khôi', 'explanation');
+    await request(app).get(path).query({ part: 'unknown' }).auth(token, { type: 'bearer' }).expect(400);
+    expect(ivr.replyAudio).toHaveBeenCalledTimes(2);
   });
 });

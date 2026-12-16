@@ -216,6 +216,7 @@ async function loadActiveAnswers(db, s, actor) {
 async function serialize(db, s, { doctor = false, actor = String(s.user_id), task } = {}) {
   const content = reveal(s.user_id, 'question-set', s.content_enc);
   const reply = reveal(s.user_id, 'reply', s.reply_enc);
+  const sections = replySections(reply);
   const answers = await loadActiveAnswers(db, s, actor);
   const report = doctor
     ? (await db.query('SELECT * FROM doctor_ivr_reports WHERE session_id=$1', [s.id])).rows[0]
@@ -273,6 +274,7 @@ async function serialize(db, s, { doctor = false, actor = String(s.user_id), tas
     answers,
     report: doctor && report ? { ...reportValue, ai_status: report.ai_status } : null,
     doctor_reply: replyText(reply),
+    ...(sections && { doctor_reply_sections: sections }),
     ...(reply?.public_id ? {
       doctor_reply_video: { url: replyVideoUrl(reply.public_id) },
     } : {}),
@@ -327,6 +329,15 @@ function assertReplySession(latest, sessionId, statuses = ['reported', 'expired'
 
 function replyText(reply) {
   return typeof reply === 'string' ? reply : (reply?.text ?? null);
+}
+
+function replySections(reply) {
+  if (reply?.summary_first !== true || typeof reply.text !== 'string') return null;
+  const separator = /\r?\n[ \t]*\r?\n/.exec(reply.text);
+  if (!separator) return null;
+  const summary = reply.text.slice(0, separator.index).trim();
+  const explanation = reply.text.slice(separator.index + separator[0].length).trim();
+  return summary && explanation ? { summary, explanation } : null;
 }
 
 function assertVideoReplyTaskOpen(task) {
@@ -1200,7 +1211,7 @@ async function doctorOperation(pool, input) {
         if (conclusionSent) {
           if (video ? sent?.request_id === data.request_id : replyText(sent) === text)
             return { id: row.id, duplicate: true };
-          if (!video || typeof sent !== 'string')
+          if (!video || !replyText(sent) || sent?.public_id)
             throw error('IVR_REPLY_ALREADY_SENT', 'Kết quả tư vấn đã được gửi.');
         } else assertTaskOpen(s.task);
         assertReplySession(
@@ -1208,7 +1219,7 @@ async function doctorOperation(pool, input) {
           row.id,
           conclusionSent ? ['replied', 'closed'] : undefined
         );
-        let reply = text;
+        let reply = data.reply_presentation === 'summary_first' ? { text, summary_first: true } : text;
         if (video) {
           uploaded = await uploadReplyVideo(video);
           const hasAudio = uploaded.has_audio === true || Boolean(uploaded.audio?.codec || uploaded.audio_codec);
@@ -1228,8 +1239,9 @@ async function doctorOperation(pool, input) {
           reply = { public_id: uploaded.public_id, request_id: data.request_id };
         }
         if (conclusionSent) {
+          const existingText = typeof sent === 'string' ? { text: sent } : sent;
           await db.query('UPDATE doctor_ivr_sessions SET reply_enc=$2,updated_at=NOW() WHERE id=$1', [
-            row.id, seal(s.user, 'reply', { ...reply, text: sent }),
+            row.id, seal(s.user, 'reply', { ...existingText, ...reply }),
           ]);
           await audit(db, row, actor, 'reply.video_added', {}, row.id);
           return { id: row.id };
@@ -1240,7 +1252,7 @@ async function doctorOperation(pool, input) {
         );
         await audit(db, row, actor, 'session.replied', video
           ? { reply_type: 'video' }
-          : { reply, ...(data.prompt_version ? { prompt_version: data.prompt_version } : {}) }, row.id);
+          : { reply: text, ...(data.prompt_version ? { prompt_version: data.prompt_version } : {}) }, row.id);
         return { id: row.id };
       });
     } catch (cause) {
@@ -1609,17 +1621,18 @@ async function closingAudio(pool, user, id, voice) {
   if (!spoken) throw error('IVR_NOT_FOUND', 'Chưa có lời kết để đọc.', 404);
   return patientAudio(pool, session, spoken, { voice, timeoutMs: 8000 });
 }
-async function replyAudio(pool, user, id, voice) {
+async function replyAudio(pool, user, id, voice, part) {
   assertEnabled();
   const session = await getSession(pool, id, user);
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
   if (!['replied', 'closed'].includes(session.status))
     throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
-  const reply = replyText(reveal(user, 'reply', session.reply_enc));
-  if (!reply?.trim())
+  const reply = reveal(user, 'reply', session.reply_enc);
+  const text = part === 'explanation' ? replySections(reply)?.explanation : replyText(reply);
+  if (!text?.trim())
     throw error('IVR_NOT_FOUND', 'Chưa có kết quả tư vấn bằng văn bản.', 404);
   if (!(await mayProcessAi(pool, user))) throw consentError();
-  const recording = await withAiUser(pool, user, () => getSpeechAudio(user, reply, 'vi', voice));
+  const recording = await withAiUser(pool, user, () => getSpeechAudio(user, text, 'vi', voice));
   return { base64: recording.audio_data.toString('base64'), mimeType: recording.mime_type };
 }
 

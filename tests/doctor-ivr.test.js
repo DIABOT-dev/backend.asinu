@@ -558,9 +558,15 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     ).rejects.toMatchObject({ code: 'IVR_REPLY_NEEDS_FOLLOW_UP' });
     expect((await ivr.patientGet(pool, 1, s.id)).status).toBe('reported');
     await expect(ivr.replyAudio(pool, 1, s.id)).rejects.toMatchObject({ statusCode: 404 });
-    await invoke('reply', { session_id: s.id, reply: 'Bác sĩ đã xem thông tin của anh/chị.' });
+    const summary = 'Bác nên mang nhật ký đến buổi tái khám.';
+    const explanation = 'Nhật ký giúp theo dõi các thay đổi bác đã mô tả.';
+    const reply = `${summary}\n\n${explanation}`;
+    const synthesisBeforeReply = synthesizeAudio.mock.calls.length;
+    await invoke('reply', { session_id: s.id, reply, reply_presentation: 'summary_first' });
     s = await ivr.patientGet(pool, 1, s.id);
-    expect(s.doctor_reply).toContain('đã xem');
+    expect(s.doctor_reply).toBe(reply);
+    expect(s.doctor_reply_sections).toEqual({ summary, explanation });
+    expect(synthesizeAudio).toHaveBeenCalledTimes(synthesisBeforeReply);
     expect(s).toMatchObject({ tenant_id: input.tenant_id, follow_up_chat_open: true });
     expect(s.report).toBeNull();
     await expect(ivr.replyAudio(pool, 2, s.id)).rejects.toMatchObject({ statusCode: 404 });
@@ -569,7 +575,9 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       base64: Buffer.from('fixture-tts').toString('base64'),
       mimeType: 'audio/mpeg',
     });
-    expect(synthesizeAudio).toHaveBeenLastCalledWith(s.doctor_reply, 'vi', expect.any(Object));
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(`${summary} ${explanation}`, 'vi', expect.any(Object));
+    await expect(ivr.replyAudio(pool, 1, s.id, undefined, 'explanation')).resolves.toEqual(recording);
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(explanation, 'vi', expect.any(Object));
     s = await ivr.patientAction(pool, 1, s.id, { action: 'ack' });
     expect(s.status).toBe('closed');
     const followUpUntil = new Date(Date.now() + 60_000).toISOString();
@@ -594,6 +602,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(invoke('reply_video', video)).resolves.toEqual({ id: s.id, duplicate: true });
     await expect(ivr.patientGet(pool, 1, s.id)).resolves.toMatchObject({
       status: 'closed', doctor_reply: s.doctor_reply, replied_at: s.replied_at,
+      doctor_reply_sections: { summary, explanation },
       doctor_reply_video: { url: 'https://fixture.invalid/private-video?expires_at=123' },
     });
     const videoEvents = await pool.query(

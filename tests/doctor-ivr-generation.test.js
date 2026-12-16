@@ -1785,6 +1785,10 @@ test('compares both prompt versions concurrently on the same revision and clinic
   const run = draftReplyVersions(context, [], options, 'compare');
   expect(callTextAi).toHaveBeenCalledTimes(2);
   const [legacy, newer] = callTextAi.mock.calls.map(([request]) => request);
+  for (const { system } of [legacy, newer]) {
+    expect(system).toContain('Mở đầu bằng việc người bệnh nên làm trước');
+    expect(system).toContain('Nếu cần giải thích thêm, để một dòng trống');
+  }
   const payload = ({ prompt }) => JSON.parse(prompt);
   const { request, guidance, ...data } = payload(legacy);
   expect(payload(newer)).toEqual({ ...data, request: expect.stringContaining('toàn bộ dữ liệu ca'), guidance: expect.stringContaining('chiều sâu chuyên môn') });

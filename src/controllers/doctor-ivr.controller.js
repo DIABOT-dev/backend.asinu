@@ -111,8 +111,10 @@ function createDoctorIvrController(pool) {
             feedback: z.string().trim().optional(),
           }).strict().optional(),
         }).strict().parse(input.data);
-      if (input.operation === 'reply' && input.data.prompt_version !== undefined)
-        z.enum(['v3.1', 'v4.0']).parse(input.data.prompt_version);
+      if (input.operation === 'reply') {
+        z.enum(['v3.1', 'v4.0']).optional().parse(input.data.prompt_version);
+        z.literal('summary_first').optional().parse(input.data.reply_presentation);
+      }
       if (input.operation === 'reply_video')
         input.data = z.object({
           session_id: z.string().uuid(),
@@ -239,7 +241,16 @@ function createDoctorIvrController(pool) {
       json(res, await ivr.closingAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req)))
     ),
     replyAudio: handle(async (req, res) =>
-      json(res, await ivr.replyAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req)))
+      json(
+        res,
+        await ivr.replyAudio(
+          pool,
+          req.user.id,
+          uuid(req.params.id),
+          requestedNarrator(req),
+          z.literal('explanation').optional().parse(req.query.part)
+        )
+      )
     ),
     media: handle(async (req, res) => {
       const result = await ivr.media(
