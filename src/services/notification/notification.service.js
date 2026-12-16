@@ -55,44 +55,64 @@ function presentNotification(notification) {
  * Get user notifications with pagination
  * @param {Object} pool - Database pool
  * @param {number} userId - User ID
- * @param {Object} options - { page, limit }
+ * @param {Object} options - { page, limit, includeDoctorCare }
  * @returns {Promise<Object>} - { ok, notifications, pagination, error }
  */
 async function getNotifications(pool, userId, options = {}) {
-  const { page = 1, limit = 20 } = options;
+  const { page = 1, limit = 20, includeDoctorCare = true } = options;
   const offset = (page - 1) * limit;
-  const hiddenTypes = getHiddenNotificationTypes();
+  const hiddenTypes = inboxHiddenTypes(includeDoctorCare);
 
   try {
-    const result = await pool.query(
-      `SELECT id, type, title, message, data, is_read, created_at, read_at, priority
-       FROM notifications
-       WHERE user_id = $1
-         AND NOT (type = ANY($4::text[]))
-       ORDER BY created_at DESC
-       LIMIT $2 OFFSET $3`,
+    const { rows } = await pool.query(
+      `SELECT page.*, counts.total, counts.unread_count
+       FROM (
+         SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_read = false) AS unread_count
+         FROM notifications
+         WHERE user_id = $1 AND NOT (type = ANY($4::text[]))
+       ) counts
+       LEFT JOIN (
+         SELECT id, type, title, message, data, is_read, created_at, read_at, priority
+         FROM notifications
+         WHERE user_id = $1 AND NOT (type = ANY($4::text[]))
+         ORDER BY created_at DESC, id DESC
+         LIMIT $2 OFFSET $3
+       ) page ON TRUE
+       ORDER BY page.created_at DESC, page.id DESC`,
       [userId, limit, offset, hiddenTypes]
     );
 
-    const { rows: [counts] } = await pool.query(
-      `SELECT COUNT(*) AS total, COUNT(*) FILTER (WHERE is_read = false) AS unread_count
-       FROM notifications WHERE user_id = $1 AND NOT (type = ANY($2::text[]))`,
-      [userId, hiddenTypes]
-    );
-
+    const { total, unread_count: unreadCount } = rows[0];
     return {
       ok: true,
-      notifications: result.rows.map(presentNotification),
+      notifications: rows
+        .filter((row) => row.id !== null)
+        .map(({ total: _total, unread_count: _unreadCount, ...row }) => presentNotification(row)),
       pagination: {
         page,
         limit,
-        total: Number(counts.total),
-        unreadCount: Number(counts.unread_count),
+        total: Number(total),
+        unreadCount: Number(unreadCount),
       },
     };
   } catch (err) {
     return { ok: false, error: t('notification.cannot_get_list') };
   }
+}
+
+function inboxHiddenTypes(includeDoctorCare) {
+  const types = getHiddenNotificationTypes();
+  return includeDoctorCare ? types : [...types, 'doctor_care', 'demo:doctor_care'];
+}
+
+async function getUnreadCount(pool, userId, { includeDoctorCare = true } = {}) {
+  const { rows } = await pool.query(
+    `SELECT COUNT(*) AS unread_count
+     FROM notifications
+     WHERE user_id = $1 AND is_read = false AND NOT (type = ANY($2::text[]))`,
+    [userId, inboxHiddenTypes(includeDoctorCare)]
+  );
+  return Number(rows[0].unread_count);
 }
 
 // Authorize and read the owner's visible inbox in the same database snapshot.
@@ -272,6 +292,7 @@ async function deleteAllNotifications(pool, userId, { beforeId = null } = {}) {
 
 module.exports = {
   getNotifications,
+  getUnreadCount,
   getSharedNotifications,
   markAsRead,
   markAllAsRead,

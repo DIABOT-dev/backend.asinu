@@ -18,6 +18,7 @@ const {
 } = require('../../src/services/notification/push.notification.service');
 const {
   getNotifications,
+  getUnreadCount,
   markAllAsRead,
   saveInAppNotification,
 } = require('../../src/services/notification/notification.service');
@@ -107,23 +108,27 @@ describe('temporarily hidden health measurement notifications', () => {
   test('list, total and unread badge use the same filter before pagination', async () => {
     const visible = { id: 1, type: 'checkin_call', title: 'Check-in', message: 'Fixture' };
     const pool = {
-      query: jest
-        .fn()
-        .mockResolvedValueOnce({ rows: [visible] })
-        .mockResolvedValueOnce({ rows: [{ total: '14', unread_count: '2' }] }),
+      query: jest.fn().mockResolvedValue({ rows: [{ ...visible, total: '14', unread_count: '2' }] }),
     };
     await expect(getNotifications(pool, 42, { page: 2, limit: 10 })).resolves.toEqual({
       ok: true,
       notifications: [visible],
       pagination: { page: 2, limit: 10, total: 14, unreadCount: 2 },
     });
-    expect(pool.query).toHaveBeenCalledTimes(2);
-    expect(pool.query.mock.calls[0][1]).toEqual([42, 10, 10, HEALTH_METRIC_REMINDER_TYPES]);
-    expect(pool.query.mock.calls[0][0]).toContain('NOT (type = ANY($4::text[]))');
-    const [sql, values] = pool.query.mock.calls[1];
-    expect(sql).toContain('NOT (type = ANY($2::text[]))');
+    expect(pool.query).toHaveBeenCalledTimes(1);
+    const [sql, values] = pool.query.mock.calls[0];
+    expect(sql.match(/NOT \(type = ANY\(\$4::text\[\]\)\)/g)).toHaveLength(2);
     expect(sql).toContain('FILTER (WHERE is_read = false)');
-    expect(values).toEqual([42, HEALTH_METRIC_REMINDER_TYPES]);
+    expect(values).toEqual([42, 10, 10, HEALTH_METRIC_REMINDER_TYPES]);
+  });
+  test('the badge count reads unread rows and applies the requested inbox filter', async () => {
+    const pool = { query: jest.fn().mockResolvedValue({ rows: [{ unread_count: '3' }] }) };
+    await expect(getUnreadCount(pool, 42, { includeDoctorCare: false })).resolves.toBe(3);
+    expect(pool.query).toHaveBeenCalledTimes(1);
+    expect(pool.query).toHaveBeenCalledWith(
+      expect.stringContaining('WHERE user_id = $1 AND is_read = false'),
+      [42, [...HEALTH_METRIC_REMINDER_TYPES, 'doctor_care', 'demo:doctor_care']]
+    );
   });
   test('mark-all-read preserves the unread state of temporarily hidden history', async () => {
     const pool = { query: jest.fn().mockResolvedValue({ rows: [{ id: 1 }] }) };
@@ -148,12 +153,13 @@ describe('temporarily hidden health measurement notifications', () => {
     for (const type of HEALTH_METRIC_REMINDER_TYPES)
       expect(isHealthMetricReminderSuppressed(type)).toBe(false);
     const pool = {
-      query: jest
-        .fn()
-        .mockResolvedValueOnce({ rows: [] })
-        .mockResolvedValueOnce({ rows: [{ total: 0, unread_count: 0 }] }),
+      query: jest.fn().mockResolvedValue({ rows: [{ id: null, total: '14', unread_count: '2' }] }),
     };
-    await expect(getNotifications(pool, 42)).resolves.toMatchObject({ ok: true });
+    await expect(getNotifications(pool, 42)).resolves.toEqual({
+      ok: true,
+      notifications: [],
+      pagination: { page: 1, limit: 20, total: 14, unreadCount: 2 },
+    });
     expect(pool.query.mock.calls[0][1]).toEqual([42, 20, 0, []]);
   });
 });

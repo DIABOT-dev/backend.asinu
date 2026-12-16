@@ -83,10 +83,25 @@ async function testNotificationHandler(pool, req, res) {
  * Get notifications for user
  */
 async function getNotifications(pool, req, res) {
+  res.set('Cache-Control', 'private, no-store');
+  const includeDoctorCare = req.query.include_doctor_care !== 'false';
+  if (req.query.summary === 'unread') {
+    try {
+      const unreadCount = await notificationService.getUnreadCount(pool, req.user.id, { includeDoctorCare });
+      return res.json({ ok: true, unreadCount });
+    } catch {
+      return res.status(500).json({
+        ok: false,
+        error: t('notification.cannot_get_list', getLang(req)),
+        code: 'NOTIFICATIONS_LIST_FAILED',
+      });
+    }
+  }
+
   const page = parseInt(req.query.page) || 1;
   const limit = parseInt(req.query.limit) || 20;
 
-  const result = await notificationService.getNotifications(pool, req.user.id, { page, limit });
+  const result = await notificationService.getNotifications(pool, req.user.id, { page, limit, includeDoctorCare });
 
   if (!result.ok) {
     return res.status(500).json({

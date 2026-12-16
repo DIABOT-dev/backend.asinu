@@ -9,6 +9,11 @@
 
 const DEFAULTS = { morning: 8, evening: 21, water: 14 };
 const DEFAULT_TIMES = { morning: '08:00', afternoon: '14:00', evening: '21:00' };
+const PREFERENCE_COLUMNS = `morning_hour, evening_hour, water_hour,
+  inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
+  morning_time, afternoon_time, evening_time,
+  inferred_morning_time, inferred_afternoon_time, inferred_evening_time,
+  inferred_at, reminders_enabled, health_feed_enabled`;
 
 // Số log tối thiểu để infer (tránh kết luận từ quá ít data)
 const MIN_LOGS_MORNING = 5;
@@ -18,6 +23,11 @@ const MIN_LOGS_AFTERNOON = 3;
 
 // Không re-infer nếu đã infer trong vòng 7 ngày
 const INFER_STALE_DAYS = 7;
+
+function hasFreshInference(inferredAt) {
+  return Boolean(inferredAt) &&
+    Date.now() - new Date(inferredAt).getTime() < INFER_STALE_DAYS * 86_400_000;
+}
 
 // ─── Core inference ────────────────────────────────────────────────
 
@@ -76,18 +86,19 @@ async function refreshInferredHours(pool, userId, { force = false } = {}) {
       `SELECT inferred_at FROM user_notification_preferences WHERE user_id = $1`,
       [userId]
     );
-    const inferredAt = rows[0]?.inferred_at;
-    if (inferredAt) {
-      const ageDays = (Date.now() - new Date(inferredAt).getTime()) / 86_400_000;
-      if (ageDays < INFER_STALE_DAYS) return null;
-    }
+    if (hasFreshInference(rows[0]?.inferred_at)) return null;
   }
 
-  const { morning_hour, evening_hour, water_hour, afternoon_hour } = await inferHours(pool, userId);
+  const { inferred } = await inferAndSaveHours(pool, userId);
+  return inferred;
+}
 
+async function inferAndSaveHours(pool, userId) {
+  const inferred = await inferHours(pool, userId);
+  const { morning_hour, evening_hour, water_hour, afternoon_hour } = inferred;
   const toTime = (h) => (h != null ? `${String(h).padStart(2, '0')}:00` : null);
 
-  await pool.query(
+  const { rows } = await pool.query(
     `INSERT INTO user_notification_preferences
        (user_id, inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
         inferred_morning_time, inferred_afternoon_time, inferred_evening_time, inferred_at)
@@ -99,7 +110,8 @@ async function refreshInferredHours(pool, userId, { force = false } = {}) {
        inferred_morning_time   = COALESCE($5, user_notification_preferences.inferred_morning_time),
        inferred_afternoon_time = COALESCE($6, user_notification_preferences.inferred_afternoon_time),
        inferred_evening_time   = COALESCE($7, user_notification_preferences.inferred_evening_time),
-       inferred_at             = NOW()`,
+       inferred_at             = NOW()
+     RETURNING ${PREFERENCE_COLUMNS}`,
     [
       userId,
       morning_hour,
@@ -111,27 +123,24 @@ async function refreshInferredHours(pool, userId, { force = false } = {}) {
     ]
   );
 
-  return { morning_hour, evening_hour, water_hour, afternoon_hour };
+  return { inferred, preferences: rows[0] };
 }
 
 /**
  * Lấy preferences của user + effective hours để trả về frontend.
  */
 async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
-  if (refreshInferred) await refreshInferredHours(pool, userId);
-
   const { rows } = await pool.query(
-    `SELECT morning_hour, evening_hour, water_hour,
-            inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
-            morning_time, afternoon_time, evening_time,
-            inferred_morning_time, inferred_afternoon_time, inferred_evening_time,
-            inferred_at, updated_at, reminders_enabled, health_feed_enabled
+    `SELECT ${PREFERENCE_COLUMNS}
      FROM user_notification_preferences
      WHERE user_id = $1`,
     [userId]
   );
 
-  const p = rows[0] || {};
+  let p = rows[0] ?? {};
+  if (refreshInferred && !hasFreshInference(p.inferred_at)) {
+    ({ preferences: p } = await inferAndSaveHours(pool, userId));
+  }
   return {
     morning_hour: p.morning_hour ?? null,
     evening_hour: p.evening_hour ?? null,
