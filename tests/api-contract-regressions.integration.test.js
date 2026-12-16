@@ -1,5 +1,8 @@
 const { Pool } = require('pg');
 const bcrypt = require('bcryptjs');
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const request = require('supertest');
 
 process.env.JWT_SECRET ||= 'api-contract-regression-test-secret';
 
@@ -9,6 +12,11 @@ const profileService = require('../src/services/profile/profile.service');
 const healthAlertService = require('../src/services/health/health-alert.service');
 const wellnessController = require('../src/controllers/wellness.controller');
 const authService = require('../src/services/auth/auth.service');
+const notificationRoutes = require('../src/routes/notifications.routes');
+const { featureFlagsHandler } = require('../src/controllers/profile.controller');
+const { requireAuth } = require('../src/middleware/auth.middleware');
+const { bindController } = require('../src/middleware/controller-handler.middleware');
+const { invalidateEntitlement } = require('../src/services/payment/entitlement.service');
 
 const testDatabaseUrl =
   process.env.CHECKIN_TEST_DATABASE_URL ||
@@ -62,6 +70,88 @@ describeDatabase('API contract regressions', () => {
     await pool.end();
     const redis = require('../src/lib/redis').getRedis();
     if (redis.status !== 'end') await redis.quit();
+  });
+
+  test('notification summary, inbox and read mutations agree on the visible unread count', async () => {
+    const userId = await createUser('notification-summary');
+    const other = await createUser('notification-summary-other');
+    const { rows } = await pool.query(
+      `INSERT INTO notifications (user_id, type, title, message)
+       VALUES ($1, 'general', 'First', 'First'), ($1, 'general', 'Second', 'Second'),
+              ($1, 'doctor_care', 'Hidden', 'Hidden'), ($2, 'general', 'Other', 'Other')
+       RETURNING id`,
+      [userId, other]
+    );
+
+    const app = express();
+    app.locals.authPool = pool;
+    app.use('/api/notifications', notificationRoutes(pool));
+    const auth = `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
+    const path = '/api/notifications?include_doctor_care=false';
+
+    await request(app).get(path + '&summary=unread').expect(401);
+    await request(app).get(path + '&summary=unread').set('Authorization', auth)
+      .expect('Cache-Control', 'private, no-store').expect(200, { ok: true, unreadCount: 2 });
+    const list = await request(app).get(path).set('Authorization', auth).expect(200);
+    expect(list.body.notifications.map(({ id }) => id)).toEqual([rows[1].id, rows[0].id]);
+    expect(list.body.pagination).toMatchObject({ total: 2, unreadCount: 2 });
+    const emptyPage = await request(app).get(path + '&page=2').set('Authorization', auth).expect(200);
+    expect(emptyPage.body.notifications).toEqual([]);
+    expect(emptyPage.body.pagination).toMatchObject({ total: 2, unreadCount: 2 });
+
+    await request(app).put(`/api/notifications/${rows[1].id}/read`).set('Authorization', auth).expect(200);
+    await request(app).get(path + '&summary=unread').set('Authorization', auth)
+      .expect(200, { ok: true, unreadCount: 1 });
+  });
+
+  test('notification preferences return the inferred row and reflect later changes immediately', async () => {
+    const userId = await createUser('notification-preferences');
+    const app = express();
+    app.locals.authPool = pool;
+    app.use(express.json());
+    app.use('/api/notifications', notificationRoutes(pool));
+    const auth = `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
+    const path = '/api/notifications/preferences';
+
+    const initial = await request(app).get(path).set('Authorization', auth).expect(200);
+    expect(initial.body).toMatchObject({
+      reminders_enabled: false,
+      health_feed_enabled: true,
+      inferred_at: expect.any(String),
+    });
+    await request(app).put(path).set('Authorization', auth)
+      .send({ health_feed_enabled: false, morning_time: '07:30' }).expect(200);
+    const updated = await request(app).get(path).set('Authorization', auth).expect(200);
+    expect(updated.body).toMatchObject({
+      health_feed_enabled: false,
+      effective_morning_time: '07:30',
+      inferred_at: initial.body.inferred_at,
+    });
+  });
+
+  test('feature flags reuse Redis and re-read entitlement after invalidation', async () => {
+    const userId = await createUser('flags-cache');
+    const app = express();
+    app.locals.authPool = pool;
+    const flagsPool = { query: jest.fn((...args) => pool.query(...args)), connect: () => pool.connect() };
+    app.get('/api/mobile/flags', requireAuth, bindController(featureFlagsHandler, flagsPool));
+    const auth = `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
+    const readFlags = () => request(app).get('/api/mobile/flags').set('Authorization', auth).expect(200);
+    await invalidateEntitlement(userId);
+    try {
+      const first = await readFlags();
+      expect(first.body).toMatchObject({ tier: 'free', plan_code: 'free' });
+      expect(flagsPool.query).toHaveBeenCalled();
+      flagsPool.query.mockClear();
+      const cached = await readFlags();
+      expect(cached.body).toEqual(first.body);
+      expect(flagsPool.query).not.toHaveBeenCalled();
+      await invalidateEntitlement(userId);
+      await readFlags();
+      expect(flagsPool.query).toHaveBeenCalled();
+    } finally {
+      await invalidateEntitlement(userId);
+    }
   });
 
   test('manual check-in cancels an active call, attempts, and deliveries', async () => {

@@ -6,6 +6,7 @@
 const { t, getLang } = require('../i18n');
 const profileService = require('../services/profile/profile.service');
 const passwordService = require('../services/profile/password.service');
+const { planDefinition } = require('../services/payment/subscription-catalog');
 const { uploadAvatar } = require('../services/media/cloudinary.service');
 
 async function changePassword(pool, req, res) {
@@ -225,15 +226,15 @@ async function getBasicProfile(pool, req, res) {
 }
 
 async function featureFlagsHandler(pool, req, res) {
-  let entitlement;
+  res.set('Cache-Control', 'private, no-store');
+  let plan = planDefinition('free');
   try {
-    entitlement = await require('../services/payment/entitlement.service').getEntitlement(
+    const { planCode } = await require('../services/payment/subscription.service').getStatus(
       pool,
       req.user?.id
     );
-  } catch {
-    entitlement = { planCode: 'free', tier: 'free', connectionLimit: 1 };
-  }
+    plan = planDefinition(planCode);
+  } catch {}
 
   const envBool = (name, def) => {
     const raw = process.env[name];
@@ -260,7 +261,7 @@ async function featureFlagsHandler(pool, req, res) {
     },
     care_circle: {
       enabled: envBool('CARE_CIRCLE_ENABLED', true),
-      connection_limit: entitlement.connectionLimit,
+      connection_limit: plan.connectionLimit,
       caregiver_alert_enabled: envBool('CAREGIVER_ALERT_ENABLED', true),
       caregiver_view_logs_enabled: envBool('CAREGIVER_VIEW_LOGS_ENABLED', true),
       caregiver_ack_enabled: envBool('CAREGIVER_ACK_ENABLED', true),
@@ -273,8 +274,8 @@ async function featureFlagsHandler(pool, req, res) {
     checkin: {
       mode: (process.env.CHECKIN_MODE || 'ai').toLowerCase() === 'script' ? 'script' : 'ai',
     },
-    tier: entitlement.tier,
-    plan_code: entitlement.planCode,
+    tier: plan.code === 'free' ? 'free' : 'antam',
+    plan_code: plan.code,
   });
 }
 
