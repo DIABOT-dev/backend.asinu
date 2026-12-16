@@ -95,6 +95,8 @@ describeDatabase('API contract regressions', () => {
     const list = await request(app).get(path).set('Authorization', auth).expect(200);
     expect(list.body.notifications.map(({ id }) => id)).toEqual([rows[1].id, rows[0].id]);
     expect(list.body.pagination).toMatchObject({ total: 2, unreadCount: 2 });
+    const legacy = await request(app).get('/api/notifications').set('Authorization', auth).expect(200);
+    expect(legacy.body.pagination).toMatchObject({ total: 3, unreadCount: 3 });
     const emptyPage = await request(app).get(path + '&page=2').set('Authorization', auth).expect(200);
     expect(emptyPage.body.notifications).toEqual([]);
     expect(emptyPage.body.pagination).toMatchObject({ total: 2, unreadCount: 2 });
