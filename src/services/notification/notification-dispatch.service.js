@@ -115,6 +115,24 @@ function explicitEventIdentity(data) {
   return { aliases: [], value: null };
 }
 
+async function insertNotificationRecord(client, {
+  userId, type, title, body, data = {}, priority = 'low',
+  eventKey = notificationEventKey(data), push = true, pushBody = body,
+}) {
+  const { rows: [notification] } = await client.query(
+    `INSERT INTO notifications (user_id, type, title, message, data, priority, event_key)
+     VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7) RETURNING id`,
+    [userId, type, capitalizeFirstLetter(title), capitalizeFirstLetter(body), JSON.stringify(data), priority, eventKey]
+  );
+  if (push) {
+    await client.query(
+      `INSERT INTO notification_push_outbox (notification_id, push_body) VALUES ($1,$2)`,
+      [notification.id, capitalizeFirstLetter(pushBody)]
+    );
+  }
+  return notification.id;
+}
+
 async function reserveNotification(
   pool,
   {
@@ -223,31 +241,14 @@ async function reserveNotification(
       );
       if (recent.rows.length) return null;
     }
-    const inserted = await client.query(
-      `INSERT INTO notifications (user_id, type, title, message, data, priority, event_key)
-       VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7) RETURNING id`,
-      [
-        userId,
-        type,
-        capitalizeFirstLetter(title),
-        capitalizeFirstLetter(body),
-        JSON.stringify(data),
-        priority,
-        eventKey,
-      ]
-    );
-    const notificationId = inserted.rows[0].id;
+    const notificationId = await insertNotificationRecord(client, {
+      userId, type, title, body, data, priority, eventKey, push, pushBody,
+    });
     if (type === INACTIVITY_NOTICE_TYPE) {
       await client.query(
         `UPDATE checkin_inactivity_notices SET notification_id = $4
          WHERE subject_user_id = $1 AND recipient_user_id = $2 AND inactive_since_date = $3::date`,
         [data.patient_id, userId, data.inactive_since_date, notificationId]
-      );
-    }
-    if (push) {
-      await client.query(
-        `INSERT INTO notification_push_outbox (notification_id, push_body) VALUES ($1,$2)`,
-        [notificationId, capitalizeFirstLetter(pushBody)]
       );
     }
     return { notificationId, existing: false };
@@ -572,6 +573,7 @@ module.exports = {
   withNotificationTransaction,
   notificationEventKey,
   hasCurrentRecipientPermission,
+  insertNotificationRecord,
   reserveNotification,
   deliverNotification,
   retryPendingNotifications,

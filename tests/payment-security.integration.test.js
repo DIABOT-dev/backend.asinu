@@ -34,12 +34,15 @@ jest.mock('../src/services/integrations/crm-event.service', () => ({
 const { Pool } = require('pg');
 const { createHmac, randomBytes, randomUUID } = require('crypto');
 const express = require('express');
+const jwt = require('jsonwebtoken');
+const supertest = require('supertest');
 const fs = require('fs');
 const os = require('node:os');
 const path = require('node:path');
 const paymentService = require('../src/services/payment/payment.service');
 const paymentController = require('../src/controllers/payment.controller');
 const { webhookBodyParsers } = require('../src/routes/payment.routes');
+const doctorTaskRoutes = require('../src/routes/doctor-task.routes');
 const { prepareConsultationCheckout } = require('../src/services/payment/consultation-sepay.service');
 const { enqueueCompletedConsultationReceipts } = require('../src/services/integrations/doctor-earnings-projection.service');
 const subscriptionService = require('../src/services/payment/subscription.service');
@@ -138,9 +141,6 @@ describeDatabase('payment security on PostgreSQL', () => {
     ]);
   });
 
-  test('two concurrent QR requests replay the pending order and amount changes are rejected', async () => {
-    const key = randomUUID();
-    const create = () => paymentService.createQR(pool, userId, 48000, key);
   test('an MB virtual account pays its consultation only through the configured parent account', async () => {
     const keys = ['SEPAY_ACCOUNT_NUMBER', 'SEPAY_BANK_CODE', 'SEPAY_VIRTUAL_ACCOUNT_PARENT_NUMBER'];
     const original = keys.map((key) => process.env[key]);
@@ -188,6 +188,9 @@ describeDatabase('payment security on PostgreSQL', () => {
     }
   });
 
+  test('two concurrent QR requests replay the pending order and amount changes are rejected', async () => {
+    const key = randomUUID();
+    const create = () => paymentService.createQR(pool, userId, 48000, key);
     const [first, retry] = await Promise.all([create(), create()]);
     expect(first).toEqual(retry);
     expect(first.status).toBe('pending');
@@ -356,7 +359,7 @@ describeDatabase('payment security on PostgreSQL', () => {
       .rejects.toThrow('append-only');
   });
 
-  test('dispatches one paid consultation after the app exits and keeps the receipt on account closure', async () => {
+  test.each([false, true])('dispatches one paid consultation and one payment notice (manual check: %s)', async (checkPayment) => {
     const previous = process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED;
     const previousEncryption = process.env.HEALTH_FIELD_ENCRYPTION_ENABLED;
     const previousDirectory = process.env.HEALTH_FIELD_KEY_DIRECTORY;
@@ -375,17 +378,47 @@ describeDatabase('payment security on PostgreSQL', () => {
       };
       const pending = await requestDoctorTask(pool, userId, input);
       expect(pending).toMatchObject({ kind: 'PAYMENT_REQUIRED', payment: { paid: false } });
+      const app = express();
+      app.locals.authPool = pool;
+      app.use('/api/doctor', doctorTaskRoutes(pool));
+      const auth = (id) => `Bearer ${jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: '5m' })}`;
+      const statusUrl = `/api/doctor/tasks/${taskId}/payment`;
+      const readStatus = (id = userId, tenantId = input.tenant_id) => supertest(app)
+        .get(statusUrl).query({ tenant_id: tenantId }).set('Authorization', auth(id));
+      await supertest(app).get(statusUrl).query({ tenant_id: input.tenant_id }).expect(401);
+      await readStatus().expect('Cache-Control', 'no-store').expect(200, { ok: true, data: { confirmed: false } });
+      const { rows: [otherUser] } = await pool.query('INSERT INTO users (email) VALUES ($1) RETURNING id', [
+        `security-${randomUUID()}@example.test`,
+      ]);
+      await readStatus(otherUser.id).expect(404);
+      await readStatus(userId, 'tenant-b').expect(404);
       const { rows: [draft] } = await pool.query('SELECT sealed_request FROM doctor_paid_checkout_drafts WHERE user_id=$1', [userId]);
       expect(draft.sealed_request).toMatch(/^asinu:enc:v1:/);
       await expect(requestDoctorTask(pool, userId, { ...input, summary: 'Tôi bị đau bụng' }))
         .rejects.toMatchObject({ statusCode: 409 });
+      const notificationType = 'doctor_consultation_payment_confirmed';
+      expect((await pool.query('SELECT id FROM notifications WHERE user_id=$1 AND type=$2', [userId, notificationType])).rowCount)
+        .toBe(0);
       const callback = req({ transferAmount: 100000, content: pending.payment.order_code });
       expect(await paymentService.handleWebhook(pool, callback)).toMatchObject({ ok: true, message: 'matched' });
-      await Promise.all([flushPaidConsultationDrafts(pool), flushPaidConsultationDrafts(pool)]);
+      await readStatus().expect(200, { ok: true, data: { confirmed: false } });
+      const dispatches = [flushPaidConsultationDrafts(pool), flushPaidConsultationDrafts(pool)];
+      if (checkPayment) dispatches.push(requestDoctorTask(pool, userId, input));
+      await Promise.all(dispatches);
+      await readStatus().expect(200, { ok: true, data: { confirmed: true } });
       const eventId = `doctor.task.requested:${taskId}`;
       expect((await pool.query('SELECT 1 FROM doctor_task_outbox WHERE event_id=$1', [eventId])).rowCount).toBe(1);
       expect((await pool.query('SELECT sealed_request FROM doctor_paid_checkout_drafts WHERE user_id=$1', [userId])).rows[0].sealed_request).toBeNull();
       expect(await requestDoctorTask(pool, userId, input)).toMatchObject({ kind: 'CREATED' });
+      expect((await pool.query(
+        `SELECT n.title, n.data, o.notification_id IS NOT NULL AS push_queued
+           FROM notifications n LEFT JOIN notification_push_outbox o ON o.notification_id=n.id
+          WHERE n.user_id=$1 AND n.type=$2`, [userId, notificationType]
+      )).rows).toEqual([{
+        title: 'Thanh toán ca tư vấn thành công',
+        data: { type: notificationType, task_id: taskId, tenant_id: input.tenant_id },
+        push_queued: true,
+      }]);
       expect(await deleteAccount(pool, userId)).toMatchObject({ ok: true });
       expect((await pool.query(
         `SELECT p.user_id, p.payer_id, r.state FROM payments p JOIN doctor_consultation_payment_receipts r ON r.payment_id=p.id

@@ -37,6 +37,7 @@ const {
   loadPatientProjection,
 } = require('../services/integrations/doctor-task-request.service');
 const { screeningRequestSchema, evaluateConsultationScreening, presentConsultationScreening } = require('../services/integrations/doctor-screening.service');
+const { readConsultationPayment } = require('../services/payment/consultation-sepay.service');
 const {
   listPatientConversation,
   sendPatientConversationMessage,
@@ -233,6 +234,18 @@ const listDoctorTasks = async (pool, req, res) => {
     return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
   }
   return res.json({ ok: true, data: await listPatientTasks(pool, req.user.id, tenantId, filters.data) });
+};
+
+const getConsultationPayment = async (pool, req, res) => {
+  const taskId = req.params.taskId?.trim();
+  const tenantId = typeof req.query.tenant_id === 'string' ? req.query.tenant_id.trim() : '';
+  res.set('Cache-Control', 'no-store');
+  if (!taskId || taskId.length > 160 || !tenantId || tenantId.length > 120) {
+    return res.status(400).json({ ok: false, error: t('doctor.task_tenant_required', getLang(req)) });
+  }
+  const payment = await readConsultationPayment(pool, req.user.id, tenantId, taskId);
+  if (!payment) return res.status(404).json({ ok: false, error: t('error.payment_not_found', getLang(req)) });
+  return res.json({ ok: true, data: payment });
 };
 
 const listDoctorMessages = async (pool, req, res) => {
@@ -484,6 +497,7 @@ module.exports = {
   listDoctorSpecialties,
   listDoctorClinics,
   listDoctorTasks,
+  getConsultationPayment,
   listDoctorMessages,
   requestConsultationCall,
   createDoctorMessage,

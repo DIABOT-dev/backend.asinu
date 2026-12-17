@@ -25,6 +25,7 @@ const {
   listDoctorReviews,
   listDoctorClinics,
   listDoctorTasks,
+  getConsultationPayment,
   listDoctorMessages,
   requestConsultationCall,
   patientVoiceAccess,
@@ -50,6 +51,7 @@ function doctorTaskRoutes(pool) {
   router.post('/screening', requireAuth, bindController(screenDoctorConsultation, pool));
   router.post('/tasks', requireAuth, bindController(requestDoctorTask, pool));
   router.get('/tasks', requireAuth, bindController(listDoctorTasks, pool));
+  router.get('/tasks/:taskId/payment', requireAuth, bindController(getConsultationPayment, pool));
   router.get('/tasks/:taskId/messages', requireAuth, bindController(listDoctorMessages, pool));
   router.post('/tasks/:taskId/voice-access', requireAuth, bindController(patientVoiceAccess, pool));
   router.post('/tasks/:taskId/call-requests', requireAuth, bindController(requestConsultationCall, pool));

@@ -16,6 +16,7 @@ const {
 const { t } = require('../../i18n');
 const { reserveConsultationCredit } = require('../payment/consultation-credit.service');
 const { checkoutEnabled, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
+const { insertNotificationRecord, deliverNotification } = require('../notification/notification-dispatch.service');
 
 async function loadPatientProjection(pool, userId) {
   const { rows } = await pool.query(
@@ -144,14 +145,31 @@ async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
 
 async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
   if (draft.dispatched_at)
-    return { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId };
+    return { result: { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId } };
   const { patient, input } = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
   const result = await enqueueConsultation(db, patient, input);
+  const type = 'doctor_consultation_payment_confirmed';
+  const lang = patient.language_preference === 'en' ? 'en' : 'vi';
+  // The locked draft is dispatched once. Its inbox notice and push job commit with the case.
+  const notificationId = await insertNotificationRecord(db, {
+    userId,
+    type,
+    title: t('notification.doctor_consultation_payment_title', lang),
+    body: t('notification.doctor_consultation_payment_body', lang),
+    data: { type, task_id: taskId, tenant_id: input.tenant_id },
+  });
   await db.query(
     `UPDATE doctor_paid_checkout_drafts SET dispatched_at = NOW(), sealed_request = NULL WHERE payment_id = $1`,
     [paymentId]
   );
-  return result;
+  return { result, notificationId };
+}
+
+function deliverPaymentNotice(pool, notificationId) {
+  if (!notificationId) return;
+  void deliverNotification(pool, notificationId).catch((error) => {
+    logger.warn('doctor_paid_checkout_notification_deferred', { notification_id: notificationId, code: error.code });
+  });
 }
 
 async function flushPaidConsultationDrafts(pool, limit = 20) {
@@ -164,15 +182,17 @@ async function flushPaidConsultationDrafts(pool, limit = 20) {
          FROM doctor_paid_checkout_drafts d JOIN payments p ON p.id = d.payment_id
          JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
          WHERE p.status = 'completed' AND d.sealed_request IS NOT NULL AND d.next_attempt_at <= NOW()
-         ORDER BY d.next_attempt_at, d.payment_id LIMIT 1 FOR UPDATE OF p,d SKIP LOCKED`
+         ORDER BY d.next_attempt_at, d.payment_id LIMIT 1
+         FOR UPDATE OF p,d SKIP LOCKED FOR KEY SHARE OF u SKIP LOCKED`
       );
       if (!draft) {
         await db.query('COMMIT');
         return;
       }
       await db.query('SAVEPOINT doctor_dispatch');
+      let notificationId;
       try {
-        await dispatchPaidDraft(db, draft.payment_id, draft.user_id, draft, draft.consultation_task_id);
+        ({ notificationId } = await dispatchPaidDraft(db, draft.payment_id, draft.user_id, draft, draft.consultation_task_id));
       } catch (error) {
         await db.query('ROLLBACK TO SAVEPOINT doctor_dispatch');
         await db.query(
@@ -182,6 +202,7 @@ async function flushPaidConsultationDrafts(pool, limit = 20) {
         logger.warn('doctor_paid_checkout_dispatch_failed', { payment_id: draft.payment_id, code: error.code });
       }
       await db.query('COMMIT');
+      deliverPaymentNotice(pool, notificationId);
     } catch (error) {
       await db.query('ROLLBACK');
       throw error;
@@ -345,8 +366,9 @@ async function requestDoctorTask(pool, userId, input) {
           return { kind: 'PAYMENT_REQUIRED', payment };
         }
         if (draft) {
-          const result = await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
+          const { result, notificationId } = await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
           await db.query('COMMIT');
+          deliverPaymentNotice(pool, notificationId);
           return { kind: 'CREATED', result: { ...result, credit } };
         }
       }

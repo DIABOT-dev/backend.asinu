@@ -40,6 +40,16 @@ async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNe
   };
 }
 
+async function readConsultationPayment(pool, userId, tenantId, taskId) {
+  const { rows: [payment] } = await pool.query(
+    `SELECT p.status = 'completed' AND d.dispatched_at IS NOT NULL AS confirmed
+       FROM payments p LEFT JOIN doctor_paid_checkout_drafts d ON d.payment_id = p.id
+      WHERE p.consultation_task_id = $1 AND p.consultation_tenant_id = $2 AND p.user_id = $3`,
+    [taskId, tenantId, userId]
+  );
+  return payment ?? null;
+}
+
 async function recordConsultationTransfer(pool, transfer, orderCode, configuredPayee) {
   return withSePayTransfer(pool, transfer, async (db) => {
     const { amount } = transfer;
@@ -86,4 +96,4 @@ async function recordConsultationTransfer(pool, transfer, orderCode, configuredP
   });
 }
 
-module.exports = { checkoutEnabled, prepareConsultationCheckout, recordConsultationTransfer };
+module.exports = { checkoutEnabled, prepareConsultationCheckout, readConsultationPayment, recordConsultationTransfer };

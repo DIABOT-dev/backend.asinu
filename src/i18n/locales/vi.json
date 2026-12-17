@@ -1086,6 +1086,8 @@
   "notification.checkin_inactivity.body": "{{patientName}} đã 7 ngày không check-in. Asinu tạm dừng thông báo nhắc và cuộc gọi check-in cho người này. Khi check-in trở lại, lịch nhắc sẽ tiếp tục.",
   "notification.doctor_ivr_reply_title": "Bác sĩ đã trả lời",
   "notification.doctor_consultation_accepted_title": "Bác sĩ đã nhận ca tư vấn của bạn",
+  "notification.doctor_consultation_payment_title": "Thanh toán ca tư vấn thành công",
+  "notification.doctor_consultation_payment_body": "Mở ca tư vấn trong Asinu để theo dõi tiến độ.",
   "notification.doctor_consultation_accepted_body": "Khi bác sĩ phản hồi, bạn có thể đọc tin nhắn trong cuộc trò chuyện trên Asinu.",
   "notification.doctor_ivr_request_title": "Bác sĩ đã gửi câu hỏi",
   "doctor_chat.search_question": "Bác sĩ đã gửi câu hỏi",
