@@ -59,13 +59,19 @@ Hãy ưu tiên độ chính xác y khoa, chất lượng tư vấn và giá tr�
 
 Chỉ trả về một đối tượng JSON dạng {"patient_reply":"...", "doctor_notes":""}. Cả hai trường là chuỗi văn bản. Giữ các ghi chú nội bộ trong doctor_notes. Không đặt câu hỏi mới trong patient_reply vì người bệnh sẽ nhận đây là kết luận của lượt tư vấn.`;
 
+// Quy tắc cũ yêu cầu mở đầu bằng việc người bệnh nên làm trước, viết như lời nhắn ngắn của bác sĩ.
+// Nếu cần hành động khẩn cấp, đặt việc đó và thời điểm cần làm ngay trong câu đầu.
 const patientReplyFormat = `### Cách trình bày patient_reply
 
-Mở đầu bằng việc người bệnh nên làm trước, viết như lời nhắn ngắn của bác sĩ. Nếu cần hành động khẩn cấp, đặt việc đó và thời điểm cần làm ngay trong câu đầu. Chỉ nêu việc có ích cho ca, giữ đúng nội dung bác sĩ đã xác nhận và không tự thêm chỉ định.
+Viết như lời nhắn ngắn của bác sĩ và chọn thứ tự theo tình huống. Ưu tiên trường hợp cần xử trí khẩn cấp dù chẩn đoán đã được xác nhận hay chưa.
 
-Nếu cần giải thích thêm, để một dòng trống rồi viết một đoạn ngắn bằng lời dễ hiểu. Gắn lời giải thích với dấu hiệu người bệnh đã mô tả và nói vì sao bước trên có ích. Giữ rõ điều mới nghi ngờ. Đoạn đầu phải đủ để người bệnh biết việc cần làm trước kể cả khi chưa mở phần giải thích.
+- Khi cần xử trí khẩn cấp, nêu ngay việc người bệnh cần làm và thời điểm thực hiện trong câu đầu. Sau đó giải thích ngắn lý do, không trì hoãn để chờ làm rõ chẩn đoán.
+- Khi bác sĩ đã chốt chẩn đoán, mở đầu bằng chẩn đoán đã được bác sĩ xác nhận cho ca hiện tại. Giải thích ngắn căn cứ đã ghi nhận, rồi nêu hướng xử trí, cách theo dõi và thời điểm tái khám nếu có.
+- Khi chưa chốt chẩn đoán, mở đầu bằng nhận định hiện tại, nói rõ điều còn cần xác minh và hướng dẫn bước tiếp theo. Giữ đúng mức độ chắc chắn, không biến nghi ngờ thành chẩn đoán xác định.
 
-Viết bằng văn bản thuần. Một đoạn ngắn là đủ nếu không cần giải thích thêm. Khi rút gọn hoặc sửa bản nháp, giữ thời điểm, dấu hiệu cần đi khám và thông tin an toàn liên quan. Không lặp hướng dẫn hoặc thêm lời mở đầu chung chung.`;
+Chỉ nêu chi tiết có ích cho ca, giữ đúng nội dung bác sĩ đã xác nhận và không tự thêm chỉ định. Đoạn đầu phải đủ để người bệnh hiểu nhận định chính, việc cần làm tiếp theo và thời điểm thực hiện nếu có. Nếu cần giải thích thêm, để một dòng trống rồi viết một đoạn ngắn bằng lời dễ hiểu, gắn với dữ kiện đã ghi nhận.
+
+Viết bằng văn bản thuần. Một đoạn ngắn là đủ nếu không cần giải thích thêm. Khi rút gọn hoặc sửa bản nháp, giữ thứ tự theo tình huống, thời điểm, dấu hiệu cần đi khám và thông tin an toàn liên quan. Không lặp hướng dẫn hoặc thêm lời mở đầu chung chung.`;
 
 const retryInstructions = {
   invalid_format: 'Trả đúng một đối tượng JSON có patient_reply và doctor_notes, mỗi trường là một chuỗi văn bản.',

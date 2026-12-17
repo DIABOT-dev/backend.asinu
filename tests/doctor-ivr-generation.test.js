@@ -1828,8 +1828,12 @@ test('compares both prompt versions concurrently on the same revision and clinic
   expect(callTextAi).toHaveBeenCalledTimes(2);
   const [legacy, newer] = callTextAi.mock.calls.map(([request]) => request);
   for (const { system } of [legacy, newer]) {
-    expect(system).toContain('Mở đầu bằng việc người bệnh nên làm trước');
+    expect(system).toContain('Ưu tiên trường hợp cần xử trí khẩn cấp dù chẩn đoán đã được xác nhận hay chưa');
+    expect(system).toContain('Khi cần xử trí khẩn cấp, nêu ngay việc người bệnh cần làm và thời điểm thực hiện trong câu đầu');
+    expect(system).toContain('Khi bác sĩ đã chốt chẩn đoán, mở đầu bằng chẩn đoán đã được bác sĩ xác nhận cho ca hiện tại');
+    expect(system).toContain('Khi chưa chốt chẩn đoán, mở đầu bằng nhận định hiện tại, nói rõ điều còn cần xác minh');
     expect(system).toContain('Nếu cần giải thích thêm, để một dòng trống');
+    expect(system).not.toContain('Mở đầu bằng việc người bệnh nên làm trước');
   }
   const payload = ({ prompt }) => JSON.parse(prompt);
   const { request, guidance, ...data } = payload(legacy);

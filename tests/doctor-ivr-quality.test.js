@@ -227,6 +227,28 @@ describe('meaningful single-choice questions', () => {
   });
 });
 
+describe('doctor report summary', () => {
+  test('keeps the generated summary in one paragraph without changing the facts', () => {
+    const report = applyReportQuality(
+      { completion: 'full' },
+      {
+        summary: '1. **Người bệnh cho biết ngủ không sâu.**\r\n\r\n- Một phần ghi âm chưa rõ.',
+        draft_reply: '',
+      }
+    );
+    expect(report.summary).toBe('Người bệnh cho biết ngủ không sâu. Một phần ghi âm chưa rõ.');
+  });
+
+  test('keeps the factual fallback when the AI summary is empty', () => {
+    const fallback = 'Đã ghi nhận 2/3 câu trả lời.';
+    const report = applyReportQuality(
+      { completion: 'full', summary: fallback },
+      { summary: '\n   ', draft_reply: '' }
+    );
+    expect(report.summary).toBe(fallback);
+  });
+});
+
 describe('final reply vs additional intake', () => {
   test('keeps patient replies readable in the native text component without Markdown markers', () => {
     const report = applyReportQuality(

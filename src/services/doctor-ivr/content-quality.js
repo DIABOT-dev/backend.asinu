@@ -100,7 +100,12 @@ function requestsReplyInChat(text) {
 function applyReportQuality(report, generated) {
   if (typeof generated?.summary !== 'string' || typeof generated?.draft_reply !== 'string')
     throw new Error('Invalid report');
-  report.summary = generated.summary.split('\n').slice(0, 5).join('\n').slice(0, 2500);
+  const summary = generated.summary
+    .replace(/^[\t ]*(?:[-*•]|\d+[.)]|#{1,6})[\t ]+/gmu, '')
+    .replace(/\*\*([^]*?)\*\*/gu, '$1')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (summary) report.summary = summary.slice(0, 2500).trimEnd();
   const incomplete = report.insufficient || report.completion !== 'full';
   report.needs_follow_up =
     incomplete ||
