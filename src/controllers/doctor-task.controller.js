@@ -2,6 +2,7 @@ const { t, getLang } = require('../i18n');
 const { z } = require('zod');
 const {
   doctorTaskRequestSchema,
+  patientTaskHistoryFiltersSchema,
   checkinReferenceSchema,
   patientRatingRequestSchema,
   privacyRequestSchema,
@@ -219,7 +220,7 @@ const listDoctorClinics = async (_pool, _req, res) =>
   res.json({ ok: true, data: await requestDoctorClinics() });
 
 const listDoctorTasks = async (pool, req, res) => {
-  const tenantId = String(req.query.tenant_id || '').trim();
+  const tenantId = typeof req.query.tenant_id === 'string' ? req.query.tenant_id.trim() : '';
   if (!tenantId || tenantId.length > 120) {
     return res.status(400).json({
       ok: false,
@@ -227,7 +228,11 @@ const listDoctorTasks = async (pool, req, res) => {
       code: 'TENANT_REQUIRED',
     });
   }
-  return res.json({ ok: true, data: await listPatientTasks(pool, req.user.id, tenantId) });
+  const filters = patientTaskHistoryFiltersSchema.safeParse(req.query);
+  if (!filters.success) {
+    return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  }
+  return res.json({ ok: true, data: await listPatientTasks(pool, req.user.id, tenantId, filters.data) });
 };
 
 const listDoctorMessages = async (pool, req, res) => {

@@ -1245,7 +1245,7 @@ const messageAction = async (pool, input) => {
   return selectMessage(pool, tenantId, taskId, messageId, actorType, actorRef);
 };
 
-const listPatientTasks = async (pool, userId, tenantId) => {
+const listPatientTasks = async (pool, userId, tenantId, { status = null, days = null } = {}) => {
   assertTenantAllowed(tenantId);
   const result = await pool.query(
     `SELECT o.tenant_id,
@@ -1262,6 +1262,16 @@ const listPatientTasks = async (pool, userId, tenantId) => {
             latest.created_at AS latest_message_at
        FROM doctor_task_outbox o
        LEFT JOIN LATERAL (
+         SELECT e.status AS status,
+                e.payload->>'follow_up_until' AS follow_up_until
+           FROM doctor_task_lifecycle_events e
+          WHERE e.tenant_id = o.tenant_id
+            AND e.task_id = o.payload->'payload'->>'task_id'
+            AND e.app_user_id = $1::integer
+          ORDER BY e.occurred_at DESC, e.created_at DESC
+          LIMIT 1
+       ) lifecycle ON TRUE
+       LEFT JOIN LATERAL (
          SELECT m.content, m.sender_type, m.created_at, m.deleted_at, d.message_id AS deleted_for_me
            FROM doctor_task_messages m
            LEFT JOIN doctor_task_message_deletions d
@@ -1272,21 +1282,20 @@ const listPatientTasks = async (pool, userId, tenantId) => {
             AND m.user_id = $1::integer
           ORDER BY m.created_at DESC, m.id DESC LIMIT 1
        ) latest ON TRUE
-       LEFT JOIN LATERAL (
-         SELECT e.status AS status,
-                e.payload->>'follow_up_until' AS follow_up_until
-           FROM doctor_task_lifecycle_events e
-          WHERE e.tenant_id = o.tenant_id
-            AND e.task_id = o.payload->'payload'->>'task_id'
-          ORDER BY e.occurred_at DESC, e.created_at DESC
-          LIMIT 1
-       ) lifecycle ON TRUE
       WHERE o.tenant_id = $2
         AND o.payload->>'event_type' = 'doctor.task.requested'
         AND o.payload->'payload'->>'app_user_id' = $1::text
-      ORDER BY COALESCE(latest.created_at::timestamptz, o.created_at::timestamptz) DESC
+        AND ($4::integer IS NULL OR
+             COALESCE((o.payload->>'occurred_at')::timestamptz, o.created_at::timestamptz)
+                >= NOW() - ($4 * INTERVAL '24 hours'))
+        AND CASE
+              WHEN $3::text IS NULL THEN TRUE
+              WHEN $3 = 'active' THEN COALESCE(lifecycle.status, 'queued') <> ALL($5::text[])
+              ELSE lifecycle.status = $3
+            END
+      ORDER BY COALESCE(latest.created_at::timestamptz, o.created_at::timestamptz) DESC, o.id DESC
       LIMIT 100`,
-    [userId, tenantId]
+    [userId, tenantId, status, days, [...TERMINAL_LIFECYCLE_STATUSES, 'completed']]
   );
   return {
     tasks: result.rows.map((task) => ({

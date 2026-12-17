@@ -32,6 +32,11 @@ const checkinReferenceSchema = z.object({
   phase_id: z.string().trim().min(1).max(160),
 }).strict();
 
+const patientTaskHistoryFiltersSchema = z.object({
+  status: z.enum(['active', 'completed', 'expired', 'cancelled']).optional(),
+  days: z.enum(['7', '30', '90']).transform(Number).optional(),
+});
+
 const manualTaskRequestSchema = z
   .object({
     tenant_id: z.string().trim().min(1).max(120),
@@ -529,6 +534,7 @@ const buildPrivacyRequestEnvelope = ({ userId, input }) => {
 };
 
 module.exports = {
+  patientTaskHistoryFiltersSchema,
   checkinReferenceSchema,
   consultationSummarySchema,
   doctorTaskRequestSchema,

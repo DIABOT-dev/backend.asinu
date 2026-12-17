@@ -90,6 +90,61 @@ const url = process.env.SECURITY_TEST_DATABASE_URL;
     expect(raw).not.toBe(edited);
     expect(fields.decryptHealthField(userId, 'doctor_task_messages.content', raw)).toBe(edited);
   });
+  test('consultation history filters the latest owned status and request date before limiting results', async () => {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const prefix = crypto.randomUUID();
+      const older = new Date(Date.now() - 45 * 86400_000);
+      const recent = new Date(Date.now() - 5 * 86400_000);
+      const otherUser = (await client.query('INSERT INTO users(email) VALUES ($1) RETURNING id', [
+        prefix + '@security.invalid',
+      ])).rows[0].id;
+      const recentId = prefix + '-recent';
+      const oldId = prefix + '-old';
+      const foreignId = prefix + '-foreign';
+      for (const [id, owner, clinic, requestedAt] of [
+        [recentId, userId, tenant, recent],
+        [oldId, userId, tenant, older],
+        [foreignId, otherUser, tenant, recent],
+        [prefix + '-other-clinic', userId, 'other-clinic', recent],
+      ]) {
+        await client.query(
+          'INSERT INTO doctor_task_outbox(event_id,idempotency_key,tenant_id,payload,status,created_at) VALUES($1,$1,$2,$3,\'sent\',$4)',
+          [id, clinic, { event_type: 'doctor.task.requested', occurred_at: requestedAt, payload: { task_id: id, app_user_id: String(owner) } }, older]
+        );
+      }
+      await client.query(`INSERT INTO doctor_task_outbox(event_id,idempotency_key,tenant_id,payload,status)
+        SELECT id, id, $2, jsonb_build_object('event_type', 'doctor.task.requested', 'payload',
+          jsonb_build_object('task_id', id, 'app_user_id', $3::text)), 'sent'
+        FROM (SELECT $1::text || '-queued-' || n AS id FROM generate_series(1, 101) AS n) queued`,
+        [prefix, tenant, userId]);
+      await client.query(`INSERT INTO doctor_task_lifecycle_events(event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at, payload)
+        VALUES ($1, $5, $2, $6, 'doctor.task.started', 'started', NOW() - INTERVAL '1 day', '{}'),
+               ($2, $5, $2, $6, 'doctor.task.completed', 'completed', NOW() - INTERVAL '1 hour',
+                jsonb_build_object('follow_up_until', NOW() + INTERVAL '23 hours')),
+               ($3, $5, $3, $6, 'doctor.task.completed', 'completed', NOW(), '{}'),
+               ($4, $5, $4, $7, 'doctor.task.completed', 'completed', NOW(), '{}'),
+               ($8, $5, $2, $7, 'doctor.task.cancelled', 'cancelled', NOW(), '{}')`,
+        [prefix + '-started', recentId, oldId, foreignId, tenant, userId, otherUser, prefix + '-cancelled']);
+
+      const all = await messaging.listPatientTasks(client, userId, tenant);
+      expect(all.tasks).toHaveLength(100);
+      expect(all.tasks.every(({ task_id }) => task_id.startsWith(prefix + '-queued-'))).toBe(true);
+      const active = await messaging.listPatientTasks(client, userId, tenant, { status: 'active', days: 7 });
+      expect(active.tasks).toEqual(all.tasks);
+      const completed = await messaging.listPatientTasks(client, userId, tenant, { status: 'completed', days: 7 });
+      expect(completed.tasks).toEqual([expect.objectContaining({
+        task_id: recentId,
+        follow_up_until: expect.any(String),
+      })]);
+      const last90Days = await messaging.listPatientTasks(client, userId, tenant, { status: 'completed', days: 90 });
+      expect(last90Days.tasks.map(({ task_id }) => task_id)).toEqual(expect.arrayContaining([recentId, oldId]));
+      expect(last90Days.tasks).toHaveLength(2);
+    } finally {
+      try { await client.query('ROLLBACK'); } finally { client.release(); }
+    }
+  });
   test('Doctor replies and reactions sync across viewers with private quote previews', async () => {
     const patientRef = String(userId);
     const doctorRef = crypto.randomUUID();

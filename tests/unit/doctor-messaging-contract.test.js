@@ -12,7 +12,7 @@ const {
 } = require('../../src/services/integrations/doctor-messaging.service');
 const { listPatientConversation } = require('../../src/services/integrations/doctor-patient-conversation.service');
 const { requestDoctorTaskStatus } = require('../../src/services/integrations/doctor-task.service');
-const { listDoctorMessages } = require('../../src/controllers/doctor-task.controller');
+const { listDoctorMessages, listDoctorTasks } = require('../../src/controllers/doctor-task.controller');
 const { authenticatedAssetUrl } = require('../../src/services/media/private-media.service');
 
 const validAction = {
@@ -259,6 +259,36 @@ test('patient threads expose reminders as system messages and preserve clinician
   // REST responses include only the task-scoped transport state. They do not
   // infer presence from the two messages above.
   expect(result.patient_presence).toEqual({ status: 'offline' });
+});
+
+test('consultation history passes validated filters and the authenticated patient to PostgreSQL', async () => {
+  const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
+  const res = { json: jest.fn() };
+  const request = { user: { id: 42 }, query: { tenant_id: 'clinic-demo' } };
+  await listDoctorTasks(pool, request, res);
+  await listDoctorTasks(pool, { ...request, query: { ...request.query, status: 'completed', days: '30' } }, res);
+  expect(pool.query).toHaveBeenNthCalledWith(1, expect.any(String), [
+    42, 'clinic-demo', null, null, expect.any(Array),
+  ]);
+  expect(pool.query).toHaveBeenNthCalledWith(2, expect.any(String), [
+    42, 'clinic-demo', 'completed', 30, expect.any(Array),
+  ]);
+  expect(res.json).toHaveBeenLastCalledWith({ ok: true, data: { tasks: [] } });
+});
+
+test.each([
+  { status: 'unknown' },
+  { status: ['completed', 'active'] },
+  { days: '365' },
+  { days: ['7', '30'] },
+  { tenant_id: ['clinic-demo', 'another-clinic'] },
+])('consultation history rejects malformed query fields %j before querying PostgreSQL', async (filters) => {
+  const pool = { query: jest.fn() };
+  const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+  await listDoctorTasks(pool, { user: { id: 42 }, query: { tenant_id: 'clinic-demo', ...filters } }, res);
+  expect(res.status).toHaveBeenCalledWith(400);
+  expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ ok: false }));
+  expect(pool.query).not.toHaveBeenCalled();
 });
 
 test('the live message view returns the owned thread without waiting for Doctor task status', async () => {
