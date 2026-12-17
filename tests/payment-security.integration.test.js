@@ -44,7 +44,7 @@ const paymentController = require('../src/controllers/payment.controller');
 const { webhookBodyParsers } = require('../src/routes/payment.routes');
 const doctorTaskRoutes = require('../src/routes/doctor-task.routes');
 const { prepareConsultationCheckout } = require('../src/services/payment/consultation-sepay.service');
-const { enqueueCompletedConsultationReceipts } = require('../src/services/integrations/doctor-earnings-projection.service');
+const { enqueueVerifiedConsultationReceipts } = require('../src/services/integrations/doctor-earnings-projection.service');
 const subscriptionService = require('../src/services/payment/subscription.service');
 const entitlement = require('../src/services/payment/entitlement.service');
 const { assertNotRevoked } = require('../src/services/payment/iap-revocation.service');
@@ -435,20 +435,20 @@ describeDatabase('payment security on PostgreSQL', () => {
     }
   });
 
-  test('projects a completed consultation only once from the matched SePay receipt and ledger', async () => {
+  test('projects the matched SePay receipt at acceptance and does not send it again on completion', async () => {
     const scope = { taskId: randomUUID(), tenantId: 'tenant-a' };
     const checkout = await prepareConsultationCheckout(pool, userId, scope.tenantId, scope.taskId, true);
-    const completed = () => pool.query(
+    const lifecycle = (status) => pool.query(
       `INSERT INTO doctor_task_lifecycle_events
          (event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at)
-       VALUES ($1,$2,$3,$4,'service.completed','completed',NOW())`,
-      [randomUUID(), scope.tenantId, scope.taskId, userId]
+       VALUES ($1,$2,$3,$4,$5,$6,NOW())`,
+      [randomUUID(), scope.tenantId, scope.taskId, userId, `service.${status}`, status]
     );
     const transfer = req({ content: checkout.order_code, transferAmount: 100000 });
     expect(await paymentService.handleWebhook(pool, transfer)).toMatchObject({ ok: true, message: 'matched' });
-    expect((await enqueueCompletedConsultationReceipts(pool, scope)).rowCount).toBe(0);
-    await completed();
-    const results = await Promise.all([enqueueCompletedConsultationReceipts(pool, scope), enqueueCompletedConsultationReceipts(pool)]);
+    expect((await enqueueVerifiedConsultationReceipts(pool, scope)).rowCount).toBe(0);
+    await lifecycle('accepted');
+    const results = await Promise.all([enqueueVerifiedConsultationReceipts(pool, scope), enqueueVerifiedConsultationReceipts(pool)]);
     const { rows } = await pool.query(
       `SELECT payload FROM doctor_task_outbox
         WHERE payload->>'event_type'='doctor.consultation.payment_verified' AND payload->>'task_id'=$1`, [scope.taskId]
@@ -461,7 +461,8 @@ describeDatabase('payment security on PostgreSQL', () => {
       receipt_id: transfer.body.id,
       received_vnd: '100000',
     } }]);
-    expect((await enqueueCompletedConsultationReceipts(pool, scope)).rowCount).toBe(0);
+    await lifecycle('completed');
+    expect((await enqueueVerifiedConsultationReceipts(pool, scope)).rowCount).toBe(0);
   });
 
   test('account closure preserves an outstanding wallet liability', async () => {

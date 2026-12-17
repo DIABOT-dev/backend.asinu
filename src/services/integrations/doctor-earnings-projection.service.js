@@ -1,6 +1,6 @@
 'use strict';
 
-async function enqueueCompletedConsultationReceipts(pool, scope) {
+async function enqueueVerifiedConsultationReceipts(pool, scope) {
   const match = scope ? 'AND p.consultation_task_id=$1 AND p.consultation_tenant_id=$2' : '';
   return pool.query(`
     INSERT INTO doctor_task_outbox (event_id, idempotency_key, tenant_id, payload)
@@ -17,11 +17,11 @@ async function enqueueCompletedConsultationReceipts(pool, scope) {
        ${match}
        AND EXISTS (SELECT 1 FROM doctor_task_lifecycle_events e
                     WHERE e.tenant_id = p.consultation_tenant_id AND e.task_id = p.consultation_task_id
-                      AND e.app_user_id = p.payer_id AND e.status = 'completed')
+                      AND e.app_user_id = p.payer_id AND e.status IN ('accepted', 'started', 'completed'))
        AND NOT EXISTS (SELECT 1 FROM doctor_task_outbox o WHERE o.event_id = item.event_id)
      ORDER BY p.id
      LIMIT 100
     ON CONFLICT DO NOTHING`, scope ? [scope.taskId, scope.tenantId] : []);
 }
 
-module.exports = { enqueueCompletedConsultationReceipts };
+module.exports = { enqueueVerifiedConsultationReceipts };
