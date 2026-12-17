@@ -2,19 +2,25 @@ const { createHash } = require('node:crypto');
 
 const { sepayId, vndAmount, payee, bankedTime, samePayee } = require('./sepay-input');
 
-function sepayTransfer(body, reference) {
+function sepayTransfer(body, reference, config) {
   const id = sepayId(body.id);
   const amount = vndAmount(body.transferAmount);
   const bankedAt = bankedTime(body.transactionDate);
   const recipient = payee(body.accountNumber, body.gateway);
   if (!id || !amount || !bankedAt || !recipient || body.transferType !== 'in') return null;
   if (body.referenceCode != null && (typeof body.referenceCode !== 'string' || body.referenceCode.length > 128)) return null;
+  // A subaccount identifies a receiving VA only under the configured parent account.
+  const virtualRecipient = samePayee(config.virtualAccountParent, recipient)
+    ? payee(body.subAccount, body.gateway) : null;
   const bankReference = body.referenceCode?.trim() || null;
   const fingerprint = createHash('sha256')
     .update(JSON.stringify([reference, recipient, amount, bankedAt.toISOString(), bankReference]))
     .digest('hex');
-  return { id, amount, bankedAt, recipient, fingerprint, reference: bankReference };
+  return { id, amount, bankedAt, recipient, virtualRecipient, fingerprint, reference: bankReference };
 }
+
+const matchesTransferRecipient = (expected, transfer) =>
+  samePayee(expected, transfer.recipient) || samePayee(expected, transfer.virtualRecipient);
 
 async function recordedTransferResult(db, transfer) {
   const { rows: [recorded] } = await db.query(
@@ -63,7 +69,7 @@ async function storeTransferReceipt(db, transfer, { scope, state, paymentId = nu
 }
 
 async function recordUnallocatedTransfer(pool, transfer, configuredPayee, options) {
-  if (!samePayee(configuredPayee, transfer.recipient))
+  if (!matchesTransferRecipient(configuredPayee, transfer))
     return { ok: false, statusCode: 400, message: 'invalid_sepay_recipient' };
   return withSePayTransfer(pool, transfer, async (db) => {
     await storeTransferReceipt(db, transfer, options);
@@ -88,5 +94,6 @@ async function withSePayTransfer(pool, transfer, work) {
 }
 
 module.exports = {
-  sepayTransfer, postBankReceipt, allocateReceipt, storeTransferReceipt, recordUnallocatedTransfer, withSePayTransfer,
+  sepayTransfer, matchesTransferRecipient, postBankReceipt, allocateReceipt,
+  storeTransferReceipt, recordUnallocatedTransfer, withSePayTransfer,
 };

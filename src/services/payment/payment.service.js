@@ -13,10 +13,12 @@ const { t } = require('../../i18n');
 const { sendAndSave } = require('../notification/basic.notification.service');
 const { captureWalletTransfer } = require('./wallet-topup.service');
 const { recordConsultationTransfer } = require('./consultation-sepay.service');
-const { sepayTransfer, withSePayTransfer, storeTransferReceipt, recordUnallocatedTransfer } = require('./sepay-receipt');
+const {
+  sepayTransfer, matchesTransferRecipient, withSePayTransfer, storeTransferReceipt, recordUnallocatedTransfer,
+} = require('./sepay-receipt');
 const {
   MAX_ORDER_VND, vndAmount, sepayConfiguration, sepayRequestAuthenticated, paymentReference,
-  paymentQrPayee, samePayee, beforeOrder, bankTimeInFuture,
+  paymentQrPayee, beforeOrder, bankTimeInFuture,
 } = require('./sepay-input');
 
 // ─── Helpers ────────────────────────────────────────────────────
@@ -124,7 +126,7 @@ async function handleWebhook(pool, req) {
       (body.code != null && (typeof body.code !== 'string' || body.code.length > 128)))
     return { ok: false, statusCode: 400, message: 'invalid_sepay_reference' };
   const parsed = paymentReference(body);
-  const transfer = sepayTransfer(body, parsed);
+  const transfer = sepayTransfer(body, parsed, config);
   if (!transfer) return { ok: false, statusCode: 400, message: 'invalid_sepay_transfer' };
   if (!parsed) return { ok: true, message: 'ignored' };
   if (parsed.type === 'review') {
@@ -164,8 +166,8 @@ async function recordLegacySubscription(pool, transfer, { userId, orderCode }, c
     const { rows: [subscription] } = await db.query(
       `SELECT * FROM subscriptions WHERE original_user_id = $1 AND order_code = $2 FOR UPDATE`, [userId, orderCode]
     );
-    const matchesOrder = subscription && samePayee(paymentQrPayee(subscription.qr_url), transfer.recipient);
-    if (!matchesOrder && !samePayee(configuredPayee, transfer.recipient))
+    const matchesOrder = subscription && matchesTransferRecipient(paymentQrPayee(subscription.qr_url), transfer);
+    if (!matchesOrder && !matchesTransferRecipient(configuredPayee, transfer))
       return { ok: false, statusCode: 400, message: 'invalid_subscription_recipient' };
 
     let state = 'matched';

@@ -141,6 +141,53 @@ describeDatabase('payment security on PostgreSQL', () => {
   test('two concurrent QR requests replay the pending order and amount changes are rejected', async () => {
     const key = randomUUID();
     const create = () => paymentService.createQR(pool, userId, 48000, key);
+  test('an MB virtual account pays its consultation only through the configured parent account', async () => {
+    const keys = ['SEPAY_ACCOUNT_NUMBER', 'SEPAY_BANK_CODE', 'SEPAY_VIRTUAL_ACCOUNT_PARENT_NUMBER'];
+    const original = keys.map((key) => process.env[key]);
+    const parent = '10000001';
+    const virtualAccount = 'VA10002000';
+    process.env.SEPAY_ACCOUNT_NUMBER = virtualAccount;
+    process.env.SEPAY_BANK_CODE = 'MB';
+    delete process.env.SEPAY_VIRTUAL_ACCOUNT_PARENT_NUMBER;
+    try {
+      const taskId = randomUUID();
+      const checkout = await prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, true);
+      const bankedAt = new Date().toISOString();
+      const incoming = req({
+        accountNumber: parent, subAccount: virtualAccount, gateway: 'MB Bank',
+        content: `Transfer ${checkout.order_code}`, transferAmount: checkout.amount, transactionDate: bankedAt,
+      });
+      await expect(paymentService.handleWebhook(pool, incoming))
+        .resolves.toMatchObject({ ok: false, statusCode: 400, message: 'invalid_consultation_transfer' });
+
+      process.env.SEPAY_VIRTUAL_ACCOUNT_PARENT_NUMBER = parent;
+      await expect(paymentService.handleWebhook(pool, { ...incoming, headers: {} }))
+        .resolves.toMatchObject({ ok: false, statusCode: 401 });
+      for (const mismatch of [{ accountNumber: '10000002' }, { subAccount: 'VA10003000' }, { gateway: 'VCB' }]) {
+        await expect(paymentService.handleWebhook(pool, { ...incoming, body: { ...incoming.body, ...mismatch } }))
+          .resolves.toMatchObject({ ok: false, statusCode: 400, message: 'invalid_consultation_transfer' });
+      }
+      await expect(prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, false)).resolves.toMatchObject({ paid: false });
+      expect((await pool.query('SELECT 1 FROM processed_webhooks WHERE webhook_id=$1', [webhookId])).rowCount).toBe(0);
+
+      // The issued QR is authoritative for its case, including after a change of the default VA.
+      process.env.SEPAY_ACCOUNT_NUMBER = 'VA10004000';
+      const results = await Promise.all([
+        paymentService.handleWebhook(pool, incoming), paymentService.handleWebhook(pool, incoming),
+      ]);
+      expect(results.map(({ message }) => message).sort()).toEqual(['duplicate_ignored', 'matched']);
+      await expect(prepareConsultationCheckout(pool, userId, 'tenant-a', taskId, false)).resolves.toMatchObject({ paid: true });
+      await expect(paymentService.getBalance(pool, userId)).resolves.toEqual({ balance: 0 });
+      expect((await pool.query('SELECT kind FROM vnd_payment_journal WHERE transaction_id=$1 ORDER BY kind', [webhookId])).rows)
+        .toEqual([{ kind: 'bank_receipt' }, { kind: 'consultation_advance' }]);
+    } finally {
+      keys.forEach((key, index) => {
+        if (original[index] === undefined) delete process.env[key];
+        else process.env[key] = original[index];
+      });
+    }
+  });
+
     const [first, retry] = await Promise.all([create(), create()]);
     expect(first).toEqual(retry);
     expect(first.status).toBe('pending');

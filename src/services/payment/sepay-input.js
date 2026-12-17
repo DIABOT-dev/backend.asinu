@@ -82,8 +82,9 @@ function sepayConfiguration() {
   const account = process.env.SEPAY_ACCOUNT_NUMBER?.trim();
   const bank = process.env.SEPAY_BANK_CODE?.trim();
   const recipient = payee(account, bank);
+  const virtualAccountParent = payee(process.env.SEPAY_VIRTUAL_ACCOUNT_PARENT_NUMBER?.trim(), bank);
   const signingSecret = process.env.SEPAY_WEBHOOK_SECRET?.trim();
-  return { account, bank, recipient, signingSecret, apiKey: process.env.SEPAY_API_KEY?.trim() };
+  return { account, bank, recipient, virtualAccountParent, signingSecret, apiKey: process.env.SEPAY_API_KEY?.trim() };
 }
 
 function sepayRequestAuthenticated(req, config, now = Date.now()) {

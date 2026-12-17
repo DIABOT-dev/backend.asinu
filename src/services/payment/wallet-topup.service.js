@@ -1,6 +1,6 @@
 const { enqueueCrmEvent } = require('../integrations/crm-event.service');
-const { withSePayTransfer, storeTransferReceipt, allocateReceipt } = require('./sepay-receipt');
-const { beforeOrder, bankTimeInFuture, paymentQrPayee, samePayee } = require('./sepay-input');
+const { withSePayTransfer, storeTransferReceipt, allocateReceipt, matchesTransferRecipient } = require('./sepay-receipt');
+const { beforeOrder, bankTimeInFuture, paymentQrPayee } = require('./sepay-input');
 
 function classifyTransfer(payment, owner, transfer) {
   if (!payment) return 'payment_not_found';
@@ -27,8 +27,8 @@ async function captureWalletTransfer(pool, transfer, parsed, configuredPayee) {
        WHERE order_code = $1 AND payer_id = $2 AND consultation_task_id IS NULL FOR UPDATE`,
       [orderCode, userId]
     );
-    const matchesOrder = payment && samePayee(paymentQrPayee(payment.qr_url), transfer.recipient);
-    if (!matchesOrder && !samePayee(configuredPayee, transfer.recipient))
+    const matchesOrder = payment && matchesTransferRecipient(paymentQrPayee(payment.qr_url), transfer);
+    if (!matchesOrder && !matchesTransferRecipient(configuredPayee, transfer))
       return { ok: false, statusCode: 400, message: 'invalid_wallet_recipient' };
 
     const state = payment && !matchesOrder ? 'recipient_mismatch' : classifyTransfer(payment, owner, transfer);

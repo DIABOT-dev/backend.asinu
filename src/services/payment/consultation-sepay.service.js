@@ -1,6 +1,6 @@
 const { randomBytes } = require('node:crypto');
-const { withSePayTransfer, storeTransferReceipt, postBankReceipt, allocateReceipt } = require('./sepay-receipt');
-const { sepayConfiguration, paymentQrPayee, samePayee, beforeOrder, bankTimeInFuture } = require('./sepay-input');
+const { withSePayTransfer, storeTransferReceipt, postBankReceipt, allocateReceipt, matchesTransferRecipient } = require('./sepay-receipt');
+const { sepayConfiguration, paymentQrPayee, beforeOrder, bankTimeInFuture } = require('./sepay-input');
 
 const consultationPrice = 100_000;
 const checkoutEnabled = () => process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED === 'true';
@@ -48,9 +48,9 @@ async function recordConsultationTransfer(pool, transfer, orderCode, configuredP
         WHERE order_code = $1 AND consultation_task_id IS NOT NULL FOR UPDATE`,
       [orderCode]
     );
-    const matchesOrder = payment && samePayee(paymentQrPayee(payment.qr_url), transfer.recipient);
+    const matchesOrder = payment && matchesTransferRecipient(paymentQrPayee(payment.qr_url), transfer);
     if (!matchesOrder) {
-      if (!samePayee(configuredPayee, transfer.recipient))
+      if (!matchesTransferRecipient(configuredPayee, transfer))
         return { ok: false, statusCode: 400, message: 'invalid_consultation_transfer' };
       if (!payment) {
         await storeTransferReceipt(db, transfer, { scope: 'consultation', state: 'payment_not_found' });
