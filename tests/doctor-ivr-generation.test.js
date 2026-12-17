@@ -8,6 +8,7 @@ jest.mock('../src/services/integrations/doctor-context.service', () => ({
   loadDoctorClinicalContext: jest.fn(),
 }));
 jest.mock('../src/services/ai/ai-consent.service', () => ({
+  assertAiConsent: jest.fn().mockResolvedValue(undefined),
   hasAiConsent: jest.fn().mockResolvedValue(true),
   withAiUser: jest.fn((_pool, _user, work) => work()),
 }));
@@ -1611,6 +1612,47 @@ test('dictation turns clinician audio into editable text without saving or sendi
   expect(getWhisperTranscription).toHaveBeenLastCalledWith(bytes, 'dictation.webm', 'vi', {
     forceLanguage: true, prompt: expect.stringContaining('huyết áp'),
   });
+});
+
+test('Doctor dictation can use a local transcription model without reusing another provider key', async () => {
+  const endpoint = 'http://127.0.0.1:18761/v1/audio/transcriptions';
+  const model = 'large-v3-turbo';
+  const env = jest.replaceProperty(process, 'env', {
+    ...process.env,
+    DOCTOR_IVR_DICTATION_ENDPOINT: endpoint,
+    DOCTOR_IVR_DICTATION_MODEL: model,
+    DOCTOR_IVR_DICTATION_API_KEY: '',
+    WHISPER_API_KEY: 'fixture-key-for-a-different-provider',
+  });
+  const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({
+    ok: true,
+    json: async () => ({ text: 'Hỏi vị trí đau.' }),
+  });
+  try {
+    getWhisperTranscription.mockImplementationOnce(
+      jest.requireActual('../src/services/ai/providers/openai').getWhisperTranscription
+    );
+    const bytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]);
+    await expect(doctorOperation(poolFixture(), {
+      tenant_id: 'clinic-demo',
+      task_id: 'dictation-task',
+      app_user_id: '1',
+      doctor_id: 'doctor-test',
+      operation: 'dictate',
+      data: { mime_type: 'audio/webm', audio_base64: bytes.toString('base64') },
+    })).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const [[url, request]] = fetch.mock.calls;
+    expect(url).toBe(endpoint);
+    expect(request.body.get('model')).toBe(model);
+    expect(request.body.get('language')).toBeNull();
+    expect(request.body.get('prompt')).toContain('huyết áp');
+    expect(request.headers).not.toHaveProperty('Authorization');
+    expect(request.redirect).toBe('error');
+  } finally {
+    fetch.mockRestore();
+    env.restore();
+  }
 });
 
 test('repairs multiple compound questions by index while preserving the order, choices and final question', async () => {

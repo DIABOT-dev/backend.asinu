@@ -593,13 +593,18 @@ async function doctorOperation(pool, input) {
     if (!isAudioBuffer(bytes))
       throw error('IVR_INVALID_DICTATION', 'Bản ghi không hợp lệ hoặc quá dài.', 400);
     const fileName = data.mime_type === 'audio/webm' ? 'dictation.webm' : 'dictation.m4a';
+    const endpoint = process.env.DOCTOR_IVR_DICTATION_ENDPOINT?.trim();
+    const model = process.env.DOCTOR_IVR_DICTATION_MODEL?.trim();
     let transcript;
     try {
       transcript = await withAiUser(pool, s.user, () =>
         getWhisperTranscription(bytes, fileName, language === 'auto' ? undefined : language, {
+          ...(endpoint && { endpoint, apiKey: process.env.DOCTOR_IVR_DICTATION_API_KEY?.trim() }),
+          ...(model && { model }),
           forceLanguage: language !== 'auto',
-          ...(language === 'vi' && {
-            prompt: 'Bác sĩ, người bệnh, triệu chứng, vị trí đau, thời điểm khởi phát, huyết áp, đường huyết, thuốc đang dùng.',
+          ...((language === 'vi' || (endpoint && language === 'auto' && s.language === 'vi')) && {
+            prompt:
+              'Bác sĩ, người bệnh, triệu chứng, vị trí đau, thời điểm khởi phát, huyết áp, đường huyết, thuốc đang dùng.',
           }),
         })
       );

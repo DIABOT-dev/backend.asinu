@@ -223,8 +223,11 @@ async function getWhisperTranscription(
   options = {}
 ) {
   await assertAiConsent();
-  const endpoint = process.env.WHISPER_ENDPOINT || 'https://api.openai.com/v1/audio/transcriptions';
-  const apiKey = process.env.WHISPER_API_KEY || process.env.OPENAI_API_KEY;
+  const endpoint =
+    options.endpoint || process.env.WHISPER_ENDPOINT || 'https://api.openai.com/v1/audio/transcriptions';
+  const apiKey = options.endpoint
+    ? options.apiKey
+    : process.env.WHISPER_API_KEY || process.env.OPENAI_API_KEY;
 
   if (!apiKey && endpoint.includes('api.openai.com')) {
     throw new Error('OPENAI_API_KEY not set');
@@ -240,7 +243,8 @@ async function getWhisperTranscription(
         ? 'audio/mpeg'
         : 'audio/m4a';
   formData.append('file', new Blob([audioBuffer], { type: mime }), filename);
-  const model = options.detailed ? process.env.DOCTOR_IVR_STT_MODEL || 'whisper-1' : 'whisper-1';
+  const model =
+    options.model || (options.detailed ? process.env.DOCTOR_IVR_STT_MODEL || 'whisper-1' : 'whisper-1');
   formData.append('model', model);
   if (options.detailed || options.forceLanguage) formData.append('language', language);
   if (options.prompt) formData.append('prompt', options.prompt);
@@ -258,6 +262,7 @@ async function getWhisperTranscription(
     method: 'POST',
     headers,
     body: formData,
+    ...(options.endpoint && { redirect: 'error' }),
     signal: AbortSignal.timeout(30000),
   });
 
