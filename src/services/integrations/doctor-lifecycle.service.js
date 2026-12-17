@@ -9,6 +9,7 @@ const { rebuildPatientHealthTimeline } = require('../health/health-timeline.serv
 const { broadcastChatEvent } = require('./doctor-chat-realtime');
 const { reserveNotification } = require('../notification/notification-dispatch.service');
 const { t } = require('../../i18n');
+const { enqueueCompletedConsultationReceipts } = require('./doctor-earnings-projection.service');
 
 async function reserveAcceptanceNotice(pool, event) {
   const { app_user_id, tenant_id, app_order_id } = event.payload;
@@ -260,6 +261,9 @@ const ingestDoctorLifecycle = async (pool, req) => {
         }),
       ]
     );
+    if (payload.status === 'completed') {
+      await enqueueCompletedConsultationReceipts(pool, { tenantId: payload.tenant_id, taskId: payload.app_order_id });
+    }
     await settleCredit();
     await persistConsultationOutcome();
     // pool.query has committed this INSERT before resolving. Only the winning

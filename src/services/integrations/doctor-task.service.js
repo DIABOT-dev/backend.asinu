@@ -630,6 +630,11 @@ const enqueueDoctorTask = async (pool, input) => {
 const retryDelaySeconds = (attempts) =>
   Math.min(3600, 30 * 2 ** Math.min(Math.max(attempts - 1, 0), 7));
 
+const outboxResources = {
+  'doctor.task.message.received': 'messages',
+  'doctor.consultation.payment_verified': 'paid-consultations',
+};
+
 const flushDoctorTaskOutbox = async (pool, limit = 20) => {
   if (!DOCTOR_TASKS_URL || !DOCTOR_INTEGRATION_SECRET) return { sent: 0, failed: 0, skipped: true };
   const client = await pool.connect();
@@ -668,12 +673,11 @@ const flushDoctorTaskOutbox = async (pool, limit = 20) => {
   let failed = 0;
   for (const row of rows) {
     try {
-      const resource =
-        row.payload?.event_type === 'doctor.task.message.received' ? 'messages' : 'tasks';
+      const resource = outboxResources[row.payload?.event_type] ?? 'tasks';
       const status =
         resource === 'tasks'
           ? await deliverDoctorTask(row.payload)
-          : (await deliverDoctorRequest(resource, row.payload, row.payload.idempotency_key)).status;
+          : (await deliverDoctorRequest(resource, row.payload, row.payload.idempotency_key ?? row.event_id)).status;
       sent++;
       await pool.query(
         `UPDATE doctor_task_outbox

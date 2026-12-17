@@ -24,6 +24,7 @@ const {
 } = require('../services/health_feed/service');
 const { flushCrmEventOutbox } = require('../services/integrations/crm-event.service');
 const { flushDoctorTaskOutbox } = require('../services/integrations/doctor-task.service');
+const { enqueueCompletedConsultationReceipts } = require('../services/integrations/doctor-earnings-projection.service');
 const checkinCall = require('../services/checkin-call/checkin-call.service');
 const { notifyInactiveCareCircles } = require('../services/checkin/checkin-inactivity.service');
 const earlySignal = require('../services/early-signal/early-signal.service');
@@ -113,6 +114,8 @@ function startScheduler(pool) {
       logger.info('cron.doctor_task_webhooks.stats', stats);
     }
   });
+
+  safeCron('*/5 * * * *', 'doctor_earnings_projection', () => enqueueCompletedConsultationReceipts(pool));
 
   // Per-minute notification tick — sends notifications for users whose configured HH:MM == now.
   safeCron('* * * * *', 'basic_notifications', async () => {
