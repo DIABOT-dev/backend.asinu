@@ -660,6 +660,13 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await expect(ivr.closingAudio(pool, 2, id)).rejects.toMatchObject({ statusCode: 404 });
     await expect(ivr.closingAudio(pool, 1, id)).resolves.toEqual(prefetched);
     expect(synthesizeAudio).toHaveBeenLastCalledWith(`${questions.closing} ${safety}`, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
+    const confirmation = 'Asinu đã ghi nhận các câu trả lời của bác.';
+    await expect(ivr.closingAudio(pool, 1, id, undefined, 'confirmation')).resolves.toEqual(prefetched);
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(confirmation, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
+    await expect(ivr.closingAudio(pool, 1, id, undefined, 'both')).resolves.toEqual(prefetched);
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(`${confirmation} ${safety}`, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
+    await expect(ivr.closingAudio(pool, 1, id, undefined, 'safety')).resolves.toEqual(prefetched);
+    expect(synthesizeAudio).toHaveBeenLastCalledWith(safety, 'vi', expect.objectContaining({ timeoutMs: 8000 }));
   });
   test('accepts typed text for an open answer and keeps it in the report without transcription', async () => {
     await newTask('typed-open-answer');
@@ -739,11 +746,12 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await worker.runDoctorIvrWorker(pool);
     expect((await ivr.patientGet(pool, 1, followUp.session_id)).status).toBe('expired');
     clinicalContext.mockResolvedValueOnce({ conversation: [], profile: {} });
-    replyAi.mockResolvedValueOnce({ content: '{"reply":"Bác sĩ đã xem nội dung tư vấn."}' });
+    const reply = 'Qua trao đổi với bạn, bác sĩ nhận định cần xem lại thông tin đã gửi.\n\nNhật ký sẽ giúp đối chiếu các mốc đã trao đổi.';
+    replyAi.mockResolvedValueOnce({ content: JSON.stringify({ reply }) });
     await expect(invoke('draft_reply', { session_id: followUp.session_id })).resolves.toMatchObject({
-      reply: 'Bác sĩ đã xem nội dung tư vấn.',
+      reply,
     });
-    await invoke('reply', { session_id: followUp.session_id, reply: 'Bác sĩ đã xem nội dung tư vấn.' });
+    await invoke('reply', { session_id: followUp.session_id, reply });
     expect((await invoke('list')).supplement_rounds).toEqual({ used: 1, limit: 3, can_start: false });
     await expect(invoke('approve', { content: extra, supplement: true }))
       .rejects.toMatchObject({ code: 'IVR_SUPPLEMENT_TOO_LATE' });
@@ -958,7 +966,9 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       profile: { conditions: ['Tăng huyết áp'] },
       blood_pressure: [{ systolic: 126, diastolic: 79, occurred_at: '2026-10-20T07:00:00Z' }],
     });
-    const draft = 'Khi gặp bác sĩ, anh hãy cho bác sĩ biết thời điểm bắt đầu ghi nhật ký.';
+    const conclusion = 'Qua trao đổi với bạn, bác sĩ nhận định cần đối chiếu thêm các mốc trong nhật ký.';
+    const draftDetails = 'Khi gặp bác sĩ, bạn hãy cho bác sĩ biết thời điểm bắt đầu ghi nhật ký.';
+    const draft = `${conclusion}\n\n${draftDetails}`;
     const doctorNotes = 'Xem lại mốc thời gian trong nhật ký.';
     const opinion = 'Giải thích mục đích của việc đem theo nhật ký.';
     const requestDraft = async (data) => {
@@ -1015,7 +1025,8 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       revision: defaultRevision,
     });
     const revision = { current_reply: draft, feedback: 'Giải thích rõ từng vấn đề đã trao đổi.' };
-    const revisedReply = `${'Bác sĩ đã xem thông tin tư vấn và hồ sơ sức khỏe. '.repeat(145)}${draft}`;
+    const revisedDetails = `${'Bác sĩ đã xem thông tin tư vấn và hồ sơ sức khỏe. '.repeat(145)}${draftDetails}`;
+    const revisedReply = `${conclusion}\n\n${revisedDetails}`;
     expect(revisedReply.length).toBeGreaterThan(6000);
     clinicalContext.mockResolvedValueOnce({ conversation, clinical_intake: clinicalIntake });
     replyAi.mockResolvedValueOnce({ content: JSON.stringify({ reply: revisedReply }) });
@@ -1024,20 +1035,24 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       revision, conversation, ivr_rounds: prompt.ivr_rounds,
     });
     expect((await ivr.patientGet(pool, 1, s.id)).doctor_reply).toBeNull();
-    const v4Reply = `Khi nào cần đi khám?\n${revisedReply}`;
+    const v4Explanation = `Khi nào cần đi khám?\n${revisedDetails}`;
+    const v4Reply = `${conclusion}\n\n${v4Explanation}`;
     clinicalContext.mockResolvedValueOnce({ conversation, clinical_intake: clinicalIntake });
-    replyAi.mockResolvedValueOnce({ content: 'Bản nháp cũ.' })
+    replyAi.mockResolvedValueOnce({ content: draft })
       .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: v4Reply, doctor_notes: doctorNotes }) });
     const loads = clinicalContext.mock.calls.length;
     await expect(requestDraft({ session_id: s.id, prompt_version: 'compare' })).resolves.toEqual({
-      variants: [{ version: 'v3.1', reply: 'Bản nháp cũ.' }, { version: 'v4.0', reply: v4Reply, doctor_notes: doctorNotes }],
+      variants: [{ version: 'v3.1', reply: draft }, { version: 'v4.0', reply: v4Reply, doctor_notes: doctorNotes }],
     });
     expect(clinicalContext.mock.calls.length - loads).toBe(1);
     expect((await ivr.patientGet(pool, 1, s.id)).doctor_reply).toBeNull();
     await expect(invoke('reply', { session_id: s.id, reply: v4Reply })).rejects.toMatchObject({ code: 'IVR_REPLY_NEEDS_FOLLOW_UP' });
-    await invoke('reply', { session_id: s.id, reply: v4Reply, prompt_version: 'v4.0' });
+    await invoke('reply', {
+      session_id: s.id, reply: v4Reply, prompt_version: 'v4.0', reply_presentation: 'summary_first',
+    });
     const patientResult = await ivr.patientGet(pool, 1, s.id);
     expect(patientResult.doctor_reply).toBe(v4Reply);
+    expect(patientResult.doctor_reply_sections).toEqual({ summary: conclusion, explanation: v4Explanation });
     expect(JSON.stringify(patientResult)).not.toContain(doctorNotes);
   });
   test('a reviewed video uses private delivery and the same final reply lifecycle', async () => {

@@ -248,7 +248,9 @@ async function getWhisperTranscription(
   formData.append('model', model);
   if (options.detailed || options.forceLanguage) formData.append('language', language);
   if (options.prompt) formData.append('prompt', options.prompt);
-  if (options.detailed) {
+  if (options.preserveWhisperSegments) {
+    formData.append('response_format', 'verbose_json');
+  } else if (options.detailed) {
     formData.append('response_format', model === 'whisper-1' ? 'verbose_json' : 'json');
     if (model !== 'whisper-1') formData.append('include[]', 'logprobs');
   }
@@ -275,6 +277,15 @@ async function getWhisperTranscription(
   }
   const data = await response.json();
   if (options.detailed) return require('../../doctor-ivr/stt-quality').transcriptionResult(data);
+  if (options.preserveWhisperSegments && Array.isArray(data.segments) && data.segments.length) {
+    // Whisper inserts a line break at every segment in its top-level text.
+    // The raw segments retain the spacing even when a segment splits a word.
+    const segments = data.segments;
+    if (segments.every((segment) => segment?.no_speech_prob >= 0.6 && segment.avg_logprob < -1))
+      return '';
+    if (segments.every((segment) => typeof segment?.text === 'string') && /^\s/u.test(segments[0].text))
+      return segments.map(({ text }) => text).join('').replace(/\s+/gu, ' ').normalize('NFC').trim();
+  }
   return data.text || '';
 }
 

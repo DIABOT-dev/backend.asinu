@@ -237,9 +237,11 @@ function createDoctorIvrController(pool) {
         )
       )
     ),
-    closingAudio: handle(async (req, res) =>
-      json(res, await ivr.closingAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req)))
-    ),
+    closingAudio: handle(async (req, res) => {
+      const part = ['confirmation', 'safety', 'both'].includes(req.query.part) ? req.query.part : undefined;
+      const audio = await ivr.closingAudio(pool, req.user.id, uuid(req.params.id), requestedNarrator(req), part);
+      return json(res, part ? { ...audio, part } : audio);
+    }),
     replyAudio: handle(async (req, res) =>
       json(
         res,

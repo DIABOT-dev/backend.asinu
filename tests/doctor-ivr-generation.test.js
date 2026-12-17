@@ -743,7 +743,7 @@ test('retries malformed reply JSON and keeps the full text draft within the rema
 });
 
 test('retries a truncated text draft before showing it to the doctor', async () => {
-  const reply = 'Bác có thể mang nhật ký đến buổi khám.';
+  const reply = 'Qua trao đổi với bác, bác sĩ nhận định cần đối chiếu diễn biến với nhật ký.\n\nBác có thể mang nhật ký đến buổi khám.';
   callTextAi
     .mockResolvedValueOnce({ content: 'Bác có thể mang', finishReason: 'length' })
     .mockResolvedValueOnce({ content: reply, finishReason: 'stop' });
@@ -753,7 +753,7 @@ test('retries a truncated text draft before showing it to the doctor', async () 
 
 test('rewrites the unwanted assessment phrase without restricting other uncertainty language', async () => {
   const current = 'Các biểu hiện này **khá phù hợp** với tình trạng kích ứng.';
-  const revised = 'Bụi có thể liên quan vì chị hắt hơi ngay sau khi dọn phòng.';
+  const revised = 'Qua trao đổi với chị, bụi có thể liên quan đến tình trạng hắt hơi.\n\nChị ghi nhận triệu chứng xuất hiện ngay sau khi dọn phòng.';
   callTextAi.mockResolvedValueOnce({ content: current }).mockResolvedValueOnce({ content: revised });
   await expect(draftPatientReply({}, [], {
     address: 'chị',
@@ -770,7 +770,7 @@ test('rewrites the unwanted assessment phrase without restricting other uncertai
 });
 
 test('keeps the patient reply and clinical notes separate when drafting a conclusion', async () => {
-  const reply = 'Bác sĩ đã xem nhật ký của bác. Mang nhật ký đến buổi hẹn để đối chiếu các thay đổi.';
+  const reply = 'Qua trao đổi với bác, cần xem lại nhật ký để làm rõ diễn biến.\n\nMang nhật ký đến buổi hẹn để đối chiếu các thay đổi.';
   const notes = 'Cần xác minh ngày ghi mục mới nhất?';
   callTextAi.mockResolvedValueOnce({
     content: JSON.stringify({ patient_reply: reply, doctor_notes: notes }),
@@ -794,7 +794,7 @@ test('keeps the patient reply and clinical notes separate when drafting a conclu
 });
 
 test('retries when a plain-text response embeds the doctor’s notes in the patient reply', async () => {
-  const reply = 'Bác sĩ đã xem nhật ký của bác.';
+  const reply = 'Qua trao đổi với bác, còn một mốc trong nhật ký cần đối chiếu.\n\nBác có thể mang theo nhật ký đến lần hẹn tiếp theo.';
   const doctor_notes = 'Cần kiểm tra lại ngày ghi nhật ký.';
   callTextAi
     .mockResolvedValueOnce({ content: `${reply}\n\nGhi chú cho bác sĩ: ${doctor_notes}` })
@@ -1614,7 +1614,7 @@ test('dictation turns clinician audio into editable text without saving or sendi
   });
 });
 
-test('Doctor dictation can use a local transcription model without reusing another provider key', async () => {
+test('Doctor dictation keeps Vietnamese words intact on the local model with automatic language detection', async () => {
   const endpoint = 'http://127.0.0.1:18761/v1/audio/transcriptions';
   const model = 'large-v3-turbo';
   const env = jest.replaceProperty(process, 'env', {
@@ -1626,29 +1626,46 @@ test('Doctor dictation can use a local transcription model without reusing anoth
   });
   const fetch = jest.spyOn(globalThis, 'fetch').mockResolvedValue({
     ok: true,
-    json: async () => ({ text: 'Hỏi vị trí đau.' }),
+    json: async () => ({
+      text: ' Hỏi vị trí đau, có chó\nng mặt không?\n Hỏi thêm huyết áp.',
+      segments: [{ text: ' Hỏi vị trí đau, có chó' }, { text: 'ng mặt không?' }, { text: ' Hỏi thêm huyết áp.' }],
+    }),
   });
   try {
     getWhisperTranscription.mockImplementationOnce(
       jest.requireActual('../src/services/ai/providers/openai').getWhisperTranscription
     );
     const bytes = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]);
-    await expect(doctorOperation(poolFixture(), {
+    const input = {
       tenant_id: 'clinic-demo',
       task_id: 'dictation-task',
       app_user_id: '1',
       doctor_id: 'doctor-test',
       operation: 'dictate',
       data: { mime_type: 'audio/webm', audio_base64: bytes.toString('base64') },
-    })).resolves.toEqual({ text: 'Hỏi vị trí đau.' });
+    };
+    await expect(doctorOperation(poolFixture(), input)).resolves.toEqual({ text: 'Hỏi vị trí đau, có chóng mặt không? Hỏi thêm huyết áp.' });
     expect(fetch).toHaveBeenCalledTimes(1);
     const [[url, request]] = fetch.mock.calls;
     expect(url).toBe(endpoint);
     expect(request.body.get('model')).toBe(model);
     expect(request.body.get('language')).toBeNull();
-    expect(request.body.get('prompt')).toContain('huyết áp');
+    expect(request.body.get('response_format')).toBe('verbose_json');
+    expect(request.body.get('prompt')).toBeNull();
     expect(request.headers).not.toHaveProperty('Authorization');
     expect(request.redirect).toBe('error');
+
+    getWhisperTranscription.mockImplementationOnce(
+      jest.requireActual('../src/services/ai/providers/openai').getWhisperTranscription
+    );
+    fetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        text: ' Cảm ơn.',
+        segments: [{ text: ' Cảm ơn.', no_speech_prob: 0.95, avg_logprob: -1.4 }],
+      }),
+    });
+    await expect(doctorOperation(poolFixture(), input)).rejects.toMatchObject({ code: 'IVR_DICTATION_EMPTY' });
   } finally {
     fetch.mockRestore();
     env.restore();
@@ -1821,19 +1838,21 @@ test('a task closed during generation cannot save a draft or trigger another pro
 test('compares both prompt versions concurrently on the same revision and clinical input', async () => {
   const options = { address: 'bác', doctorOpinion: 'Mang nhật ký.', revision: { current_reply: 'Bản gốc.', feedback: 'Rút gọn.' } };
   const context = { conversation: [{ message: 'Tôi có mang nhật ký.' }] };
+  const legacyReply = 'Qua trao đổi với bác, cần xem nhật ký để làm rõ diễn biến.\n\nBác hãy mang nhật ký đến buổi hẹn.';
+  const newerReply = 'Qua trao đổi với bác, nhận định hiện tại cần được đối chiếu với nhật ký.\n\nKhi nào cần đi khám? Bác hãy mang nhật ký.';
   let finishLegacy;
   callTextAi.mockReturnValueOnce(new Promise((resolve) => { finishLegacy = resolve; }))
-    .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: 'Khi nào cần đi khám? Bác hãy mang nhật ký.', doctor_notes: 'Ghi chú V4.' }), finishReason: 'stop' });
+    .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: newerReply, doctor_notes: 'Ghi chú V4.' }), finishReason: 'stop' });
   const run = draftReplyVersions(context, [], options, 'compare');
   expect(callTextAi).toHaveBeenCalledTimes(2);
   const [legacy, newer] = callTextAi.mock.calls.map(([request]) => request);
   for (const { system } of [legacy, newer]) {
-    expect(system).toContain('Ưu tiên trường hợp cần xử trí khẩn cấp dù chẩn đoán đã được xác nhận hay chưa');
+    expect(system).toContain('Mở đầu bằng đúng một câu kết luận riêng');
     expect(system).toContain('Khi cần xử trí khẩn cấp, nêu ngay việc người bệnh cần làm và thời điểm thực hiện trong câu đầu');
-    expect(system).toContain('Khi bác sĩ đã chốt chẩn đoán, mở đầu bằng chẩn đoán đã được bác sĩ xác nhận cho ca hiện tại');
-    expect(system).toContain('Khi chưa chốt chẩn đoán, mở đầu bằng nhận định hiện tại, nói rõ điều còn cần xác minh');
-    expect(system).toContain('Nếu cần giải thích thêm, để một dòng trống');
-    expect(system).not.toContain('Mở đầu bằng việc người bệnh nên làm trước');
+    expect(system).toContain('Khi bác sĩ đã chốt chẩn đoán, nêu chẩn đoán đã được xác nhận cho ca hiện tại trong câu kết luận');
+    expect(system).toContain('Nếu dữ liệu chưa đủ để xác định nguyên nhân, nói rõ điều đó trong câu đầu');
+    expect(system).toContain('để một dòng trống rồi trình bày phần giải thích chi tiết');
+    expect(system).toContain('Mô tả rõ các chỉ định đã được bác sĩ xác nhận');
   }
   const payload = ({ prompt }) => JSON.parse(prompt);
   const { request, guidance, ...data } = payload(legacy);
@@ -1842,11 +1861,31 @@ test('compares both prompt versions concurrently on the same revision and clinic
   expect(payload(newer).guidance).not.toBe(guidance);
   expect(newer.system).not.toBe(legacy.system);
   expect(newer).toMatchObject({ model: legacy.model, provider: legacy.provider, maxTokens: legacy.maxTokens, temperature: legacy.temperature });
-  finishLegacy({ content: 'Lời tư vấn V3.' });
+  finishLegacy({ content: legacyReply });
   await expect(run).resolves.toEqual({ variants: [
-    { version: 'v3.1', reply: 'Lời tư vấn V3.' },
-    { version: 'v4.0', reply: 'Khi nào cần đi khám? Bác hãy mang nhật ký.', doctor_notes: 'Ghi chú V4.' },
+    { version: 'v3.1', reply: legacyReply },
+    { version: 'v4.0', reply: newerReply, doctor_notes: 'Ghi chú V4.' },
   ] });
+});
+
+test.each(['v3.1', 'v4.0'])('%s repairs a conclusion with multiple sentences or the wrong form of address', async (mode) => {
+  const summary = 'Qua trao đổi với cháu, bác sĩ nhận định cần đối chiếu thêm trước khi kết luận nguyên nhân.';
+  const explanation = 'Nhật ký ghi thời điểm triệu chứng xuất hiện. Bác sĩ sẽ đối chiếu với thông tin cháu đã kể.';
+  const reply = `${summary}\n\n${explanation}`;
+  const draft = (patient_reply) => ({ content: JSON.stringify({ patient_reply, doctor_notes: '' }) });
+  const options = { address: 'em', addressProfile: { age: 12 } };
+  for (const invalidReply of [
+    `${summary} Cần xem lại nhật ký.\n\n${explanation}`,
+    reply.replace('với cháu', 'với em'),
+    summary,
+  ]) {
+    callTextAi.mockClear().mockResolvedValueOnce(draft(invalidReply)).mockResolvedValueOnce(draft(reply));
+    await expect(draftReplyVersions({}, [], options, mode)).resolves.toEqual({ reply });
+    const [first, retry] = callTextAi.mock.calls.map(([request]) => JSON.parse(request.prompt));
+    expect(first).toMatchObject({ address: 'cháu', patient_profile: { age: 12 } });
+    expect(retry.retry_instruction).toContain('Đặt đúng một câu kết luận');
+    expect(retry.draft_to_fix).toBe(invalidReply);
+  }
 });
 
 test.each([
@@ -1856,7 +1895,7 @@ test.each([
   [{ content: '{"patient_reply":"Bác hãy trả lời ngay tại đây.", "doctor_notes":""}' }, 'Giữ hướng dẫn theo dõi'],
   [{ content: '{}', finishReason: 'length' }, 'bảo toàn'],
 ])('V4 retries invalid replies using its own repair instructions', async (invalid, marker) => {
-  const reply = 'Kết quả này khá phù hợp với nhật ký bác đã gửi.';
+  const reply = 'Kết quả này khá phù hợp với nhật ký bác đã gửi.\n\nBác sĩ sẽ dùng nhật ký để đối chiếu các mốc thay đổi.';
   callTextAi.mockResolvedValueOnce(invalid)
     .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: reply, doctor_notes: '' }) });
   await expect(draftReplyVersions({}, [], {}, 'v4.0')).resolves.toEqual({ reply });
@@ -1865,12 +1904,13 @@ test.each([
 });
 
 test('comparison keeps a usable sibling on provider failure and honors consent failure', async () => {
+  const reply = 'Qua trao đổi với bác, bác sĩ ghi nhận cần đối chiếu nhật ký.\n\nNhật ký giúp làm rõ các mốc đã trao đổi.';
   callTextAi.mockRejectedValueOnce(new Error('provider details'))
-    .mockResolvedValueOnce({ content: '{"patient_reply":"Bản nháp V4.", "doctor_notes":""}' });
+    .mockResolvedValueOnce({ content: JSON.stringify({ patient_reply: reply, doctor_notes: '' }) });
   await expect(draftReplyVersions({}, [], {}, 'compare')).resolves.toEqual({ variants: [
-    { version: 'v3.1', error: 'draft_unavailable' }, { version: 'v4.0', reply: 'Bản nháp V4.' },
+    { version: 'v3.1', error: 'draft_unavailable' }, { version: 'v4.0', reply },
   ] });
-  callTextAi.mockResolvedValueOnce({ content: 'Bản nháp nội bộ.' })
+  callTextAi.mockResolvedValueOnce({ content: reply })
     .mockRejectedValueOnce(Object.assign(new Error('consent revoked'), { code: 'AI_CONSENT_REQUIRED' }));
   await expect(draftReplyVersions({}, [], {}, 'compare')).rejects.toMatchObject({ code: 'AI_CONSENT_REQUIRED' });
 });

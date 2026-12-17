@@ -595,6 +595,8 @@ async function doctorOperation(pool, input) {
     const fileName = data.mime_type === 'audio/webm' ? 'dictation.webm' : 'dictation.m4a';
     const endpoint = process.env.DOCTOR_IVR_DICTATION_ENDPOINT?.trim();
     const model = process.env.DOCTOR_IVR_DICTATION_MODEL?.trim();
+    const preview = data.preview === true;
+    const preserveWhisperSegments = !preview && endpoint && /^large-v3(?:-turbo)?$/u.test(model || '');
     let transcript;
     try {
       transcript = await withAiUser(pool, s.user, () =>
@@ -602,7 +604,8 @@ async function doctorOperation(pool, input) {
           ...(endpoint && { endpoint, apiKey: process.env.DOCTOR_IVR_DICTATION_API_KEY?.trim() }),
           ...(model && { model }),
           forceLanguage: language !== 'auto',
-          ...((language === 'vi' || (endpoint && language === 'auto' && s.language === 'vi')) && {
+          ...(preserveWhisperSegments && { preserveWhisperSegments: true }),
+          ...((language === 'vi' || (preview && endpoint && language === 'auto' && s.language === 'vi')) && {
             prompt:
               'Bác sĩ, người bệnh, triệu chứng, vị trí đau, thời điểm khởi phát, huyết áp, đường huyết, thuốc đang dùng.',
           }),
@@ -622,7 +625,7 @@ async function doctorOperation(pool, input) {
         'Chưa nghe rõ lời nói. Vui lòng nói lại hoặc nhập nội dung.',
         422
       );
-    return { text: transcript.trim() };
+    return { text: transcript.normalize('NFC').trim() };
   }
   if (op === 'generate') {
     const suggestions = data.select_suggestions === true;
@@ -1608,21 +1611,25 @@ async function answerAudio(pool, user, id, questionId, optionId, voice) {
 
   return patientAudio(pool, session, spokenSelection(option.label), { voice, timeoutMs: 8000 });
 }
-async function closingAudio(pool, user, id, voice) {
+async function closingAudio(pool, user, id, voice, part) {
   assertEnabled();
   const session = await getSession(pool, id, user);
   await scope(pool, { tenant_id: session.tenant_id, task_id: session.task_id, app_user_id: user });
   if (!['completed', 'reported', 'replied', 'closed'].includes(session.status))
     throw error('IVR_NOT_FOUND', 'Chưa có lời kết cho phiên này.', 404);
-  const content = reveal(user, 'question-set', session.content_enc);
-  const flagged = await pool.query(
-    'SELECT 1 FROM doctor_ivr_answers WHERE session_id=$1 AND active AND is_red_flag LIMIT 1',
-    [id]
-  );
-  const safety = flagged.rowCount
-    ? session.policy?.safety_message || String(process.env.DOCTOR_IVR_SAFETY_MESSAGE || '')
-    : '';
-  const spoken = omitAiNoticeFromSpeech([content.closing, safety].filter(Boolean).join(' ').normalize('NFC'));
+  let safety = '';
+  if (part !== 'confirmation') {
+    const flagged = await pool.query(
+      'SELECT 1 FROM doctor_ivr_answers WHERE session_id=$1 AND active AND is_red_flag LIMIT 1',
+      [id]
+    );
+    if (flagged.rowCount)
+      safety = session.policy?.safety_message || String(process.env.DOCTOR_IVR_SAFETY_MESSAGE || '');
+  }
+  const closing = part === 'confirmation' || part === 'both'
+    ? 'Asinu đã ghi nhận các câu trả lời của bác.'
+    : part === 'safety' ? '' : reveal(user, 'question-set', session.content_enc).closing;
+  const spoken = omitAiNoticeFromSpeech([closing, safety].filter(Boolean).join(' ').normalize('NFC'));
   if (!spoken) throw error('IVR_NOT_FOUND', 'Chưa có lời kết để đọc.', 404);
   return patientAudio(pool, session, spoken, { voice, timeoutMs: 8000 });
 }

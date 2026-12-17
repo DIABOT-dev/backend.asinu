@@ -46,7 +46,7 @@ Chủ động cung cấp những thông tin có giá trị cho người bệnh, 
 
 Trả lời trực tiếp nhu cầu của người bệnh, đưa ra nhận định có căn cứ và hướng xử trí cụ thể. Không biến giả thuyết thành chẩn đoán xác định.
 
-Linh hoạt về nội dung, cấu trúc và độ dài. Không trả lời máy móc, không tư vấn chung chung, không lặp lại thông tin không cần thiết, không trấn an thiếu căn cứ.
+Chọn nội dung và độ dài phù hợp với từng ca. Không trả lời máy móc, không tư vấn chung chung, không lặp lại thông tin không cần thiết, không trấn an thiếu căn cứ.
 
 Nếu có nguy cơ khẩn cấp, ưu tiên hướng dẫn hành động ngay, không trì hoãn để chờ bổ sung thông tin.
 
@@ -59,19 +59,28 @@ Hãy ưu tiên độ chính xác y khoa, chất lượng tư vấn và giá tr�
 
 Chỉ trả về một đối tượng JSON dạng {"patient_reply":"...", "doctor_notes":""}. Cả hai trường là chuỗi văn bản. Giữ các ghi chú nội bộ trong doctor_notes. Không đặt câu hỏi mới trong patient_reply vì người bệnh sẽ nhận đây là kết luận của lượt tư vấn.`;
 
-// Quy tắc cũ yêu cầu mở đầu bằng việc người bệnh nên làm trước, viết như lời nhắn ngắn của bác sĩ.
-// Nếu cần hành động khẩn cấp, đặt việc đó và thời điểm cần làm ngay trong câu đầu.
 const patientReplyFormat = `### Cách trình bày patient_reply
 
-Viết như lời nhắn ngắn của bác sĩ và chọn thứ tự theo tình huống. Ưu tiên trường hợp cần xử trí khẩn cấp dù chẩn đoán đã được xác nhận hay chưa.
+Mở đầu bằng đúng một câu kết luận riêng, có cách xưng hô trong address. Đi thẳng vào nhận định chính của ca trong câu này. Sau câu kết luận, để một dòng trống rồi trình bày phần giải thích chi tiết. Luôn có cả hai phần, kể cả khi viết lại theo góp ý. Viết bằng văn bản thuần.
 
-- Khi cần xử trí khẩn cấp, nêu ngay việc người bệnh cần làm và thời điểm thực hiện trong câu đầu. Sau đó giải thích ngắn lý do, không trì hoãn để chờ làm rõ chẩn đoán.
-- Khi bác sĩ đã chốt chẩn đoán, mở đầu bằng chẩn đoán đã được bác sĩ xác nhận cho ca hiện tại. Giải thích ngắn căn cứ đã ghi nhận, rồi nêu hướng xử trí, cách theo dõi và thời điểm tái khám nếu có.
-- Khi chưa chốt chẩn đoán, mở đầu bằng nhận định hiện tại, nói rõ điều còn cần xác minh và hướng dẫn bước tiếp theo. Giữ đúng mức độ chắc chắn, không biến nghi ngờ thành chẩn đoán xác định.
+Chọn cách mở đầu theo tình huống:
+- Khi cần xử trí khẩn cấp, nêu ngay việc người bệnh cần làm và thời điểm thực hiện trong câu đầu. Giải thích lý do ở dưới, không trì hoãn để chờ làm rõ chẩn đoán.
+- Khi bác sĩ đã chốt chẩn đoán, nêu chẩn đoán đã được xác nhận cho ca hiện tại trong câu kết luận. Có thể mở bằng “Qua quá trình thăm khám cho [address], bác sĩ kết luận …” nếu hồ sơ ghi nhận việc thăm khám. Với ca tư vấn từ xa, dùng lời mở như “Qua trao đổi với [address], bác sĩ kết luận …”.
+- Khi chưa chốt chẩn đoán, dùng câu như “Qua trao đổi với [address], bác sĩ nhận định …” và nói rõ mức độ chắc chắn. Nếu dữ liệu chưa đủ để xác định nguyên nhân, nói rõ điều đó trong câu đầu. Điền cách xưng hô thực tế và nhận định cụ thể thay cho dấu giữ chỗ.
 
-Chỉ nêu chi tiết có ích cho ca, giữ đúng nội dung bác sĩ đã xác nhận và không tự thêm chỉ định. Đoạn đầu phải đủ để người bệnh hiểu nhận định chính, việc cần làm tiếp theo và thời điểm thực hiện nếu có. Nếu cần giải thích thêm, để một dòng trống rồi viết một đoạn ngắn bằng lời dễ hiểu, gắn với dữ kiện đã ghi nhận.
+Đặt phần diễn giải hiện trạng, căn cứ, điều còn cần xác minh và lý do của hướng xử trí ở dưới câu kết luận. Mô tả rõ các chỉ định đã được bác sĩ xác nhận, việc cần làm tiếp theo, cách theo dõi, thời điểm tái khám và dấu hiệu cần đi khám khi có liên quan. Giữ các chi tiết có ích của bản đang chỉnh sửa, tránh lặp lại nguyên câu kết luận và không tự thêm chỉ định.`;
 
-Viết bằng văn bản thuần. Một đoạn ngắn là đủ nếu không cần giải thích thêm. Khi rút gọn hoặc sửa bản nháp, giữ thứ tự theo tình huống, thời điểm, dấu hiệu cần đi khám và thông tin an toàn liên quan. Không lặp hướng dẫn hoặc thêm lời mở đầu chung chung.`;
+const vietnameseSentences = new Intl.Segmenter('vi', { granularity: 'sentence' });
+
+function hasConclusionLayout(reply, address) {
+  const [conclusion, ...details] = reply.split(/\r?\n[ \t]*\r?\n/u);
+  if (!details.some((paragraph) => paragraph.trim()) || !/[.!][”’"')\]]*$/u.test(conclusion.trim()) ||
+    Array.from(vietnameseSentences.segment(conclusion)).length !== 1) return false;
+  const words = conclusion.toLocaleLowerCase('vi').match(/[\p{L}\p{M}]+/gu) ?? [];
+  return !address || words.some((word, index) =>
+    word === address && (word !== 'bác' || words[index + 1] !== 'sĩ')
+  );
+}
 
 const retryInstructions = {
   invalid_format: 'Trả đúng một đối tượng JSON có patient_reply và doctor_notes, mỗi trường là một chuỗi văn bản.',
@@ -82,9 +91,11 @@ const retryInstructions = {
     'Viết lại thành bản nháp hoàn chỉnh. Loại bỏ mọi câu hỏi, dấu hỏi và yêu cầu người bệnh trả lời trong cuộc hội thoại.',
   formulaic_assessment:
     'Sửa câu có cụm “khá phù hợp” trong draft_to_fix. Giải thích bằng dữ kiện cụ thể và giữ mức độ chắc chắn. Trả về toàn bộ lời nhắn sau khi đã bỏ cụm đó.',
+  invalid_conclusion_layout:
+    'Đặt đúng một câu kết luận dùng cách xưng hô trong address ở đầu patient_reply, tiếp theo là một dòng trống rồi phần giải thích chi tiết. Chuyển các chi tiết của draft_to_fix xuống dưới, giữ nguyên mức độ chắc chắn, hướng xử trí và lưu ý an toàn. Trả lại đầy đủ cả patient_reply và doctor_notes.',
 };
 
-function parseReplyDraft({ content, finishReason }, useV4) {
+function parseReplyDraft({ content, finishReason }, useV4, address) {
   if (finishReason === 'length') return { reason: 'truncated_reply' };
   if (typeof content !== 'string' || !content.trim()) return { reason: 'empty_reply' };
   let text = content.trim();
@@ -117,6 +128,8 @@ function parseReplyDraft({ content, finishReason }, useV4) {
   if (useV4 ? requestsReplyInChat(reply) : asksForMoreInformation(reply)) return { reason: 'asks_for_information' };
   if (!useV4 && /(?<![\p{L}\p{M}])khá\s+phù\s+hợp(?![\p{L}\p{M}])/iu.test(reply))
     return { reason: 'formulaic_assessment', draftToFix: reply };
+  if (!hasConclusionLayout(reply, address))
+    return { reason: 'invalid_conclusion_layout', draftToFix: reply };
   return { draft: { reply, ...(doctorNotes ? { doctor_notes: doctorNotes } : {}) } };
 }
 
@@ -143,6 +156,8 @@ async function draftPatientReply(
   { address, addressProfile, doctorOpinion, revision, promptVersion = 'v3.1' }
 ) {
   const useV4 = promptVersion === 'v4.0';
+  const age = profileAge(addressProfile);
+  const patientAddress = age !== null && age < 18 ? 'cháu' : address;
   const { birth_year: _birthYear, ...profile } = context.profile || {};
   const input = {
     request: revision
@@ -150,7 +165,7 @@ async function draftPatientReply(
       : 'Soạn bản nháp trả lời người bệnh để bác sĩ duyệt.',
     guidance:
       'Xưng hô theo address và tham khảo doctor_opinion nếu có. Diễn đạt nhận định từ triệu chứng cụ thể, chọn từ ngữ thể hiện đúng mức độ chắc chắn và tránh lặp cụm “khá phù hợp”. Giữ hướng dẫn cụ thể và dấu hiệu cần xử trí trong patient_reply. Chỉ đưa hướng dẫn dùng thuốc vào patient_reply khi bác sĩ đã xác nhận hướng dẫn đó cho ca hiện tại. Đưa đề xuất chưa xác nhận và dữ kiện cần kiểm tra vào doctor_notes.',
-    address,
+    address: patientAddress,
     doctor_opinion: doctorOpinion?.trim() || undefined,
     ...(revision ? { revision } : {}),
     task: context.initial_patient_statement,
@@ -167,7 +182,7 @@ async function draftPatientReply(
         label,
       })),
     })),
-    patient_profile: { ...profile, age: profileAge(addressProfile) },
+    patient_profile: { ...profile, age },
     health_records: {
       blood_pressure: context.blood_pressure,
       glucose: context.glucose,
@@ -203,10 +218,10 @@ async function draftPatientReply(
       timeoutMs,
       maxRetries: 0,
     });
-    const { draft, reason, draftToFix: rejectedDraft } = parseReplyDraft(result, useV4);
+    const { draft, reason, draftToFix: rejectedDraft } = parseReplyDraft(result, useV4, patientAddress);
     if (draft) return draft;
     logger.warn('doctor_ivr.reply_draft_invalid', { promptVersion, reason, attempt, finishReason: result.finishReason });
-    retryInstruction = (useV4 ? v4.retry : retryInstructions)[reason];
+    retryInstruction = (useV4 ? v4.retry[reason] : undefined) ?? retryInstructions[reason];
     draftToFix = rejectedDraft;
   }
   throw Object.assign(new Error('Invalid IVR reply draft'), { code: 'IVR_INVALID_REPLY_DRAFT' });
