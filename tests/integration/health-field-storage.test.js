@@ -226,8 +226,79 @@ const url = process.env.SECURITY_TEST_DATABASE_URL;
     expect(hidden.thread.pinned_message).toBeNull();
     expect((await getAnswer('doctor', doctorRef)).answer.reply_to.content).toBe('Nội dung thử nghiệm');
     await expect(act('patient', 'react', '😊')).rejects.toMatchObject({ code: 'MESSAGE_NOT_FOUND' });
-    await act('patient', 'unsend');
+    expect(await act('patient', 'unsend')).toMatchObject({ id: original.id, is_deleted: true, content: null });
     expect((await getAnswer('doctor', doctorRef)).answer.reply_to).toBeNull();
+  });
+  test('batch unsend is atomic, scoped to the sender and emits one event after commit', async () => {
+    const { broadcastChatEvent } = require('../../src/services/integrations/doctor-chat-realtime');
+    const { deliverDoctorRequest } = require('../../src/services/integrations/doctor-task.service');
+    const { createDoctorMessageAction } = require('../../src/controllers/doctor-task.controller');
+    const { doctorMessageActionRequest } = require('../../src/services/integrations/doctor-profile-request.service');
+    const doctor = crypto.randomUUID();
+    const add = async (sender = 'patient', ref = String(userId), thread = taskId, age = 0) => {
+      const id = crypto.randomUUID();
+      await pool.query(
+        `INSERT INTO doctor_task_messages(id,tenant_id,task_id,user_id,sender_type,sender_ref,content,client_message_id,created_at,pinned_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$1,NOW()-$8 * interval '1 minute',NOW())`,
+        [id, tenant, thread, userId, sender, ref, fields.encryptHealthField(userId, 'doctor_task_messages.content', 'fixture-' + id), age]
+      );
+      return id;
+    };
+    const patientUnsend = (message_ids) => createDoctorMessageAction(pool, {
+      params: { taskId }, user: { id: userId }, body: { tenant_id: tenant, action: 'unsend', message_ids },
+    }, { json: data => data });
+    const doctorUnsend = (message_ids) => doctorMessageActionRequest(pool, { body: {
+      task_id: taskId, app_user_id: String(userId), tenant_id: tenant, actor_ref: doctor, action: 'unsend', message_ids,
+    } });
+    const patientIds = [await add(), await add()];
+    const doctorIds = [await add('doctor', doctor), await add('doctor', doctor)];
+    const expired = await add('patient', String(userId), taskId, 16);
+    const foreign = await add('patient', String(userId), 'other-' + taskId);
+    const otherDoctor = await add('doctor', crypto.randomUUID());
+    broadcastChatEvent.mockClear();
+    deliverDoctorRequest.mockClear();
+    await expect(patientUnsend([...patientIds, foreign])).rejects.toMatchObject({ code: 'MESSAGE_NOT_FOUND' });
+    await expect(patientUnsend([...patientIds, expired])).rejects.toMatchObject({ code: 'MESSAGE_ACTION_EXPIRED' });
+    await expect(patientUnsend([...patientIds, doctorIds[0]])).rejects.toMatchObject({ code: 'MESSAGE_NOT_OWNED' });
+    await expect(doctorUnsend([...doctorIds, otherDoctor])).rejects.toMatchObject({ code: 'MESSAGE_NOT_OWNED' });
+    const closedEvent = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO doctor_task_lifecycle_events(event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at, payload)
+       VALUES ($1, $2, $3, $4, 'doctor.task.completed', 'completed', NOW(), '{}')`,
+      [closedEvent, tenant, taskId, userId]
+    );
+    try {
+      await expect(patientUnsend(patientIds)).rejects.toMatchObject({ code: 'TASK_NOT_MESSAGEABLE' });
+    } finally {
+      await pool.query('DELETE FROM doctor_task_lifecycle_events WHERE event_id=$1', [closedEvent]);
+    }
+    expect(broadcastChatEvent).not.toHaveBeenCalled();
+    expect(deliverDoctorRequest).not.toHaveBeenCalled();
+    expect(await patientUnsend(patientIds)).toEqual({ ok: true, data: { updated: 2, message_ids: patientIds } });
+    expect(broadcastChatEvent).toHaveBeenCalledTimes(1);
+    expect(broadcastChatEvent.mock.calls[0][0].data).toEqual({ task_id: taskId, action: 'unsend', message_ids: patientIds });
+    expect(deliverDoctorRequest).toHaveBeenCalledTimes(1);
+    expect(deliverDoctorRequest.mock.calls[0][1].payload).toMatchObject({ action: 'unsend', message_ids: patientIds });
+    expect(await doctorUnsend(doctorIds)).toEqual({ ok: true, data: { updated: 2, message_ids: doctorIds } });
+    expect(broadcastChatEvent).toHaveBeenCalledTimes(2);
+    expect(deliverDoctorRequest).toHaveBeenCalledTimes(1);
+    const removed = await pool.query(
+      'SELECT id,deleted_by_ref FROM doctor_task_messages WHERE id = ANY($1) AND deleted_at IS NOT NULL AND pinned_at IS NULL',
+      [[...patientIds, ...doctorIds]]
+    );
+    expect(removed.rowCount).toBe(4);
+    for (const row of removed.rows) expect(row.deleted_by_ref).toBe(patientIds.includes(row.id) ? String(userId) : doctor);
+    const timeline = await pool.query('SELECT content_markdown FROM patient_health_timeline_documents WHERE user_id=$1', [userId]);
+    const text = fields.decryptHealthField(userId, 'patient_health_timeline_documents.content_markdown', timeline.rows[0].content_markdown);
+    expect(text).toContain('fixture-' + expired);
+    for (const id of [...patientIds, ...doctorIds]) expect(text).not.toContain('fixture-' + id);
+
+    const [a,b,c] = [await add(), await add(), await add()];
+    const outcomes = await Promise.allSettled([patientUnsend([a,b]), patientUnsend([b,c])]);
+    expect(outcomes.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(outcomes.find(r => r.status === 'rejected').reason.code).toBe('MESSAGE_ALREADY_DELETED');
+    expect((await pool.query('SELECT id FROM doctor_task_messages WHERE id=ANY($1) AND deleted_at IS NULL', [[a,b,c]])).rowCount).toBe(1);
+    expect(broadcastChatEvent).toHaveBeenCalledTimes(3);
   });
   test('one patient can open two consultations without sharing their chat text or images', async () => {
     const oldCase = `scope-old-${crypto.randomUUID()}`;

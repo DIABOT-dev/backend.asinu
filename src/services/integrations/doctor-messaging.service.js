@@ -1066,9 +1066,92 @@ const setMessageReaction = async (
   return result.changed;
 };
 
+const assertCanChangeMessage = (task, target, actorType, actorRef) => {
+  assertOwnMessage(target, actorType, actorRef);
+  if (
+    !isDoctorTaskMessageable(
+      { status: task.lifecycle_status, followUpUntil: task.follow_up_until },
+      target.message_type
+    )
+  ) {
+    throw integrationError(409, 'TASK_NOT_MESSAGEABLE', 'The consultation conversation is closed.');
+  }
+};
+
+// Lock in a stable order so overlapping requests cannot remove a partial selection.
+const unsendMessages = async (pool, input) => {
+  const { tenantId, taskId, userId, actorType, actorRef, messageId, messageIds } = input;
+  const batch = messageIds !== undefined;
+  const ids = batch ? messageIds.map((id) => id.toLowerCase()) : [messageId];
+  if (
+    batch
+      ? messageId || !ids.length || ids.length > 100 || new Set(ids).size !== ids.length
+      : !messageId
+  ) {
+    throw integrationError(400, 'INVALID_MESSAGE_ACTION', 'Invalid message selection.');
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const scope = [tenantId, taskId, userId, ids];
+    const targets = await client.query(
+      `SELECT id, sender_type, sender_ref, message_type, created_at, deleted_at
+         FROM doctor_task_messages
+        WHERE tenant_id = $1 AND task_id = $2 AND user_id = $3 AND id = ANY($4::uuid[])
+        ORDER BY id FOR UPDATE`,
+      scope
+    );
+    const task = await loadOwnedTask(client, tenantId, taskId, userId);
+    if (targets.rowCount !== ids.length) {
+      throw integrationError(404, 'MESSAGE_NOT_FOUND', 'The message was not found.');
+    }
+    for (const target of targets.rows) assertCanChangeMessage(task, target, actorType, actorRef);
+    const updated = await client.query(
+      `UPDATE doctor_task_messages
+          SET deleted_at = NOW(), deleted_by_type = $5, deleted_by_ref = $6,
+              pinned_at = NULL, pinned_by_type = NULL, pinned_by_ref = NULL
+        WHERE tenant_id = $1 AND task_id = $2 AND user_id = $3 AND id = ANY($4::uuid[])
+          AND deleted_at IS NULL AND sender_type = $5 AND sender_ref = $6`,
+      [...scope, actorType, String(actorRef)]
+    );
+    if (updated.rowCount !== ids.length) {
+      throw integrationError(409, 'MESSAGE_ALREADY_DELETED', 'A message has already been removed.');
+    }
+    await rebuildPatientHealthTimeline(client, userId);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  broadcastChatEvent({
+    tenantId,
+    taskId,
+    type: 'chat.message.changed',
+    data: {
+      task_id: taskId,
+      action: 'unsend',
+      ...(batch ? { message_ids: ids } : { message_id: messageId }),
+    },
+  });
+  if (actorType === 'patient') {
+    relayDoctorChatChange({
+      tenantId,
+      taskId,
+      userId,
+      action: 'unsend',
+      ...(batch ? { messageIds: ids } : { messageId }),
+    });
+  }
+  if (batch) return { updated: ids.length, message_ids: ids };
+  return selectMessage(pool, tenantId, taskId, messageId, actorType, actorRef);
+};
+
 const messageAction = async (pool, input) => {
   const { tenantId, taskId, userId, actorType, actorRef, action, messageId } = input;
   assertTenantAllowed(tenantId);
+  if (action === 'unsend') return unsendMessages(pool, input);
   const task = await loadOwnedTask(pool, tenantId, taskId, userId);
   if (action === 'react') {
     if (!messageId || input.reaction === undefined) {
@@ -1169,22 +1252,8 @@ const messageAction = async (pool, input) => {
     if (!messageId) throw integrationError(400, 'MESSAGE_ID_REQUIRED', 'A message id is required.');
     const target = await loadRawMessage(pool, tenantId, taskId, messageId);
     if (!target) throw integrationError(404, 'MESSAGE_NOT_FOUND', 'The message was not found.');
-    if (action === 'edit' || action === 'unsend') {
-      assertOwnMessage(target, actorType, actorRef);
-      if (
-        !isDoctorTaskMessageable(
-          { status: task.lifecycle_status, followUpUntil: task.follow_up_until },
-          target.message_type
-        )
-      ) {
-        throw integrationError(
-          409,
-          'TASK_NOT_MESSAGEABLE',
-          'The consultation conversation is closed.'
-        );
-      }
-    }
     if (action === 'edit') {
+      assertCanChangeMessage(task, target, actorType, actorRef);
       if (
         target.message_type === 'voice' ||
         parseAttachment(target.content) ||
@@ -1204,13 +1273,6 @@ const messageAction = async (pool, input) => {
           messageId,
           encryptHealthField(userId, 'doctor_task_messages.content', content),
         ]
-      );
-    } else if (action === 'unsend') {
-      await pool.query(
-        `UPDATE doctor_task_messages
-            SET deleted_at = NOW(), deleted_by_type = $4, deleted_by_ref = $5
-          WHERE tenant_id = $1 AND task_id = $2 AND id = $3`,
-        [tenantId, taskId, messageId, actorType, String(actorRef)]
       );
     } else if (action === 'pin' || action === 'unpin') {
       await pool.query(
@@ -1235,7 +1297,6 @@ const messageAction = async (pool, input) => {
       task_id: taskId,
       message_id: String(messageId),
       action,
-      message_ids: action === 'read' ? input.messageIds : undefined,
     },
   });
   if (actorType === 'patient' && action !== 'delete_for_me') {

@@ -30,6 +30,25 @@ test('Messenger actions require the correct target fields and reject unknown dat
   expect(messageActionSchema.safeParse({ ...validAction, unexpected: true }).success).toBe(false);
 });
 
+test.each([
+  ['patient', messageActionSchema, {}],
+  ['doctor', doctorMessageActionSchema, { app_user_id: '42', task_id: 'case-1', actor_ref: 'doctor-1' }],
+])('%s unsend accepts a single id or 1–100 distinct message ids', (_, schema, identity) => {
+  const ids = Array.from({ length: 100 }, () => require('node:crypto').randomUUID());
+  const valid = (target) =>
+    schema.safeParse({ tenant_id: 'clinic-demo', ...identity, action: 'unsend', ...target }).success;
+  expect(valid({ message_id: ids[0] })).toBe(true);
+  expect(valid({ message_ids: [ids[0]] })).toBe(true);
+  expect(valid({ message_ids: ids })).toBe(true);
+  expect(valid({})).toBe(false);
+  expect(valid({ message_ids: [] })).toBe(false);
+  expect(valid({ message_id: ids[0], message_ids: [ids[1]] })).toBe(false);
+  expect(valid({ message_ids: [ids[0], ids[0].toUpperCase()] })).toBe(false);
+  expect(valid({ message_ids: [...ids, validAction.message_id] })).toBe(false);
+  expect(valid({ message_ids: ['invalid'] })).toBe(false);
+  expect(valid({ action: 'pin', message_ids: ids })).toBe(false);
+});
+
 test('Doctor signed action contract binds the actor to the server-side identity', () => {
   expect(
     doctorMessageActionSchema.safeParse({

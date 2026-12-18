@@ -123,7 +123,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
     forConsultation ? { rows: [] } : pool.query(
       `SELECT task_id, sender_type, message_type, content, created_at
          FROM doctor_task_messages
-        WHERE user_id = $1 ORDER BY created_at ASC, id ASC`,
+        WHERE user_id = $1 AND deleted_at IS NULL ORDER BY created_at ASC, id ASC`,
       [userId]
     ),
     forConsultation ? { rows: [] } : pool.query(

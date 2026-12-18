@@ -235,6 +235,11 @@ const GLOBAL_ERROR_MESSAGE_KEYS = {
   AI_CONTEXT_STALE: 'error.conflict',
   AI_CITATION_REQUIRED: 'error.invalid_data',
   CONSULTATION_CONVERSATION_CLOSED: 'doctor.conversation_closed',
+  TASK_NOT_MESSAGEABLE: 'doctor.conversation_closed',
+  MESSAGE_NOT_FOUND: 'doctor.message_not_found',
+  MESSAGE_NOT_OWNED: 'doctor.message_not_owned',
+  MESSAGE_ACTION_EXPIRED: 'doctor.message_action_expired',
+  MESSAGE_ALREADY_DELETED: 'doctor.message_already_deleted',
   INTERNAL_ERROR: 'error.server',
 };
 

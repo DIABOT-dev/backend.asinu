@@ -149,6 +149,60 @@ const patientMessageRequestSchema = z
   })
   .strict();
 
+const validateMessageAction = (value, context) => {
+  if (value.action === 'unsend' && value.message_ids !== undefined) {
+    const ids = value.message_ids;
+    if (
+      value.message_id !== undefined ||
+      !ids.length ||
+      new Set(ids.map((id) => id.toLowerCase())).size !== ids.length
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['message_ids'],
+        message: 'Provide one message_id or a non-empty list of distinct message_ids.',
+      });
+    }
+  } else if (
+    ['edit', 'unsend', 'delete_for_me', 'pin', 'unpin', 'react'].includes(value.action) &&
+    !value.message_id
+  ) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['message_id'],
+      message: 'A message id is required.',
+    });
+  }
+  if ((value.action === 'react') !== (value.reaction !== undefined)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['reaction'],
+      message: 'A reaction or null is required for a reaction action.',
+    });
+  }
+  if (value.action === 'edit' && !value.content) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['content'],
+      message: 'Message content is required.',
+    });
+  }
+  if (value.action === 'read' && (!value.message_ids || value.message_ids.length === 0)) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['message_ids'],
+      message: 'Message ids are required.',
+    });
+  }
+  if (value.action === 'typing' && typeof value.is_typing !== 'boolean') {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['is_typing'],
+      message: 'Typing state is required.',
+    });
+  }
+};
+
 const messageActionSchema = z
   .object({
     tenant_id: z.string().trim().min(1).max(120),
@@ -160,46 +214,7 @@ const messageActionSchema = z
     reaction: messageReactionSchema,
   })
   .strict()
-  .superRefine((value, context) => {
-    if (
-      ['edit', 'unsend', 'delete_for_me', 'pin', 'unpin', 'react'].includes(value.action) &&
-      !value.message_id
-    ) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['message_id'],
-        message: 'A message id is required.',
-      });
-    }
-    if ((value.action === 'react') !== (value.reaction !== undefined)) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['reaction'],
-        message: 'A reaction or null is required for a reaction action.',
-      });
-    }
-    if (value.action === 'edit' && !value.content) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['content'],
-        message: 'Message content is required.',
-      });
-    }
-    if (value.action === 'read' && (!value.message_ids || value.message_ids.length === 0)) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['message_ids'],
-        message: 'Message ids are required.',
-      });
-    }
-    if (value.action === 'typing' && typeof value.is_typing !== 'boolean') {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['is_typing'],
-        message: 'Typing state is required.',
-      });
-    }
-  });
+  .superRefine(validateMessageAction);
 
 const doctorMessageIdentitySchema = z
   .object({
@@ -275,46 +290,7 @@ const doctorMessageActionSchema = doctorMessageIdentitySchema
     actor_ref: z.string().trim().min(1).max(160),
   })
   .strict()
-  .superRefine((value, context) => {
-    if (
-      ['edit', 'unsend', 'delete_for_me', 'pin', 'unpin', 'react'].includes(value.action) &&
-      !value.message_id
-    ) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['message_id'],
-        message: 'A message id is required.',
-      });
-    }
-    if ((value.action === 'react') !== (value.reaction !== undefined)) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['reaction'],
-        message: 'A reaction or null is required for a reaction action.',
-      });
-    }
-    if (value.action === 'edit' && !value.content) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['content'],
-        message: 'Message content is required.',
-      });
-    }
-    if (value.action === 'read' && (!value.message_ids || value.message_ids.length === 0)) {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['message_ids'],
-        message: 'Message ids are required.',
-      });
-    }
-    if (value.action === 'typing' && typeof value.is_typing !== 'boolean') {
-      context.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['is_typing'],
-        message: 'Typing state is required.',
-      });
-    }
-  });
+  .superRefine(validateMessageAction);
 
 const doctorVoiceSendSchema = doctorMessageIdentitySchema
   .extend({
