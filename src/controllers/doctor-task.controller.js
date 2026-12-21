@@ -275,6 +275,20 @@ const listDoctorMessages = async (pool, req, res) => {
   return res.json({ ok: true, data });
 };
 
+const closeConsultationFollowUp = async (pool, req, res) => {
+  const taskId = String(req.params.taskId || '').trim();
+  const parsed = z.object({ tenant_id: z.string().trim().min(1).max(120) }).strict().safeParse(req.body);
+  if (!taskId || taskId.length > 160 || !parsed.success) {
+    return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  }
+  const { tenant_id } = parsed.data;
+  const app_user_id = String(req.user.id);
+  assertTenantAllowed(tenant_id);
+  await loadOwnedTask(pool, tenant_id, taskId, app_user_id);
+  const { data } = await deliverDoctorRequest('follow-up/close', { tenant_id, task_id: taskId, app_user_id });
+  return res.set('Cache-Control', 'private, no-store').json({ ok: true, data });
+};
+
 const { issueVoiceAccess } = require('../services/integrations/doctor-voice-access.service');
 const patientVoiceAccessSchema = z.object({
   tenant_id: z.string().trim().min(1).max(120),
@@ -510,6 +524,7 @@ module.exports = {
   listDoctorTasks,
   getConsultationPayment,
   listDoctorMessages,
+  closeConsultationFollowUp,
   requestConsultationCall,
   createDoctorMessage,
   createDoctorAttachment,

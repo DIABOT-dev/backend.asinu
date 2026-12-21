@@ -1093,6 +1093,8 @@
   "notification.doctor_consultation_payment_title": "Thanh toán ca tư vấn thành công",
   "notification.doctor_consultation_payment_body": "Mở ca tư vấn trong Asinu để theo dõi tiến độ.",
   "notification.doctor_consultation_accepted_body": "Khi bác sĩ phản hồi, bạn có thể đọc tin nhắn trong cuộc trò chuyện trên Asinu.",
+  "notification.doctor_consultation_completed_title": "Bác sĩ đã hoàn tất ca tư vấn",
+  "notification.doctor_consultation_completed_body": "Mở cuộc tư vấn trên Asinu để xem kết luận và thời hạn hỏi thêm.",
   "notification.doctor_ivr_request_title": "Bác sĩ đã gửi câu hỏi",
   "doctor_chat.search_question": "Bác sĩ đã gửi câu hỏi",
   "doctor_chat.search_own_question": "Bạn đã gửi câu hỏi",

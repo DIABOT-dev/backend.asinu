@@ -1093,6 +1093,8 @@
   "notification.doctor_consultation_payment_title": "Consultation payment confirmed",
   "notification.doctor_consultation_payment_body": "Open your consultation in Asinu to follow its progress.",
   "notification.doctor_consultation_accepted_body": "Your doctor’s reply will appear in your conversation in Asinu.",
+  "notification.doctor_consultation_completed_title": "Your doctor completed the consultation",
+  "notification.doctor_consultation_completed_body": "Open the consultation in Asinu to see the conclusion and the deadline for follow-up questions.",
   "notification.doctor_ivr_request_title": "Your doctor sent you questions",
   "doctor_chat.search_question": "The doctor sent questions",
   "doctor_chat.search_own_question": "You sent questions",

@@ -11,25 +11,26 @@ const { reserveNotification } = require('../notification/notification-dispatch.s
 const { t } = require('../../i18n');
 const { enqueueVerifiedConsultationReceipts } = require('./doctor-earnings-projection.service');
 
-async function reserveAcceptanceNotice(pool, event) {
+async function reserveConsultationNotice(pool, event, type) {
   const { app_user_id, tenant_id, app_order_id } = event.payload;
   const userId = Number(app_user_id);
   const { rows: [recipient] } = await pool.query(
     `SELECT language_preference FROM users WHERE id = $1 AND deleted_at IS NULL
       AND NOT EXISTS (SELECT 1 FROM doctor_task_lifecycle_events
         WHERE app_user_id = $1 AND tenant_id = $2 AND task_id = $3
-          AND status IN ('completed','cancelled','expired','failed') AND occurred_at >= $4)`,
-    [userId, tenant_id, app_order_id, event.occurred_at]
+          AND status IN ('completed','cancelled','expired','failed') AND occurred_at >= $4
+          AND event_id <> $5)`,
+    [userId, tenant_id, app_order_id, event.occurred_at, event.event_id]
   );
   if (!recipient) return;
   const lang = recipient.language_preference === 'en' ? 'en' : 'vi';
   await reserveNotification(pool, {
     userId,
-    type: 'doctor_consultation_accepted',
-    title: t('notification.doctor_consultation_accepted_title', lang),
-    body: t('notification.doctor_consultation_accepted_body', lang),
+    type,
+    title: t(`notification.${type}_title`, lang),
+    body: t(`notification.${type}_body`, lang),
     data: {
-      type: 'doctor_consultation_accepted',
+      type,
       event_id: event.event_id,
       tenant_id,
       task_id: app_order_id,
@@ -69,6 +70,7 @@ const lifecycleSchema = z
         reason: z.string().trim().max(500).nullable().optional(),
         consultation_summary: consultationSummarySchema.nullable().optional(),
         follow_up_until: z.string().datetime({ offset: true }).nullable().optional(),
+        follow_up_closed_by_patient: z.literal(true).optional(),
       })
       .strict(),
   })
@@ -105,6 +107,7 @@ const ingestDoctorLifecycle = async (pool, req) => {
   }
   const event = parsed.data;
   const payload = event.payload;
+  const patientClosedFollowUp = payload.status === 'completed' && payload.follow_up_closed_by_patient;
   if (payload.status !== event.event_type.replace('service.', '')) {
     throw integrationError(
       400,
@@ -261,11 +264,13 @@ const ingestDoctorLifecycle = async (pool, req) => {
         }),
       ]
     );
-    if (['accepted', 'started', 'completed'].includes(payload.status)) {
-      await enqueueVerifiedConsultationReceipts(pool, { tenantId: payload.tenant_id, taskId: payload.app_order_id });
+    if (!patientClosedFollowUp) {
+      if (['accepted', 'started', 'completed'].includes(payload.status)) {
+        await enqueueVerifiedConsultationReceipts(pool, { tenantId: payload.tenant_id, taskId: payload.app_order_id });
+      }
+      await settleCredit();
+      await persistConsultationOutcome();
     }
-    await settleCredit();
-    await persistConsultationOutcome();
     // pool.query has committed this INSERT before resolving. Only the winning
     // insert announces the change; existing events and conflict retries stay silent.
     if (inserted?.rows[0]) {
@@ -277,7 +282,9 @@ const ingestDoctorLifecycle = async (pool, req) => {
       });
     }
     if (payload.status === 'accepted' && payload.service_flow === 'clinical') {
-      await reserveAcceptanceNotice(pool, event);
+      await reserveConsultationNotice(pool, event, 'doctor_consultation_accepted');
+    } else if (payload.status === 'completed' && !patientClosedFollowUp) {
+      await reserveConsultationNotice(pool, event, 'doctor_consultation_completed');
     }
     return {
       ...(existing.rows[0] || inserted?.rows[0] || {

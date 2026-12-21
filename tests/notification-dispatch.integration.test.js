@@ -239,7 +239,7 @@ describeDatabase(
       expect(duplicate).toEqual({ notificationId: first.notificationId, existing: true });
       expect(await inboxCount()).toBe(1);
     });
-    test.each(['doctor_ivr_session', 'doctor_consultation_accepted'])('%s stays unique after the cooldown while a new event is distinct', async (type) => {
+    test.each(['doctor_ivr_session', 'doctor_consultation_accepted', 'doctor_consultation_completed'])('%s stays unique after the cooldown while a new event is distinct', async (type) => {
       const invitation = message({ event_id: `${type}:fixture:0` }, type);
       const first = await reserveNotification(pool, invitation);
       expect(await deliverNotification(pool, first.notificationId)).toMatchObject({ ok: true });

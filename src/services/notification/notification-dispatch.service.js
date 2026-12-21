@@ -179,7 +179,7 @@ async function reserveNotification(
     let eventKey = notificationEventKey(data);
     const eventIdentity = explicitEventIdentity(data);
     const oncePerDoctorEvent = eventIdentity.value !== null &&
-      ['doctor_ivr_session', 'doctor_ivr_reply', 'doctor_consultation_accepted'].includes(type);
+      ['doctor_ivr_session', 'doctor_ivr_reply', 'doctor_consultation_accepted', 'doctor_consultation_completed'].includes(type);
     if (type === 'doctor_message' && !data.messageId && !data.message_id) {
       // Older writers may only supply a task ID. Keep distinct message text
       // in that conversation, but coalesce retries of identical content.

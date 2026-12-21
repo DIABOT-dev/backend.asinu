@@ -98,6 +98,26 @@ test('a delayed acceptance for a case that has already ended does not notify the
   expect(reserveNotification).not.toHaveBeenCalled();
 });
 
+test('completion notifies the patient once per event, and ending follow-up does not announce a new completion', async () => {
+  const pool = database();
+  const complete = request('completed');
+  await ingestDoctorLifecycle(pool, complete);
+  expect(reserveNotification).toHaveBeenCalledWith(pool, expect.objectContaining({
+    userId: 42,
+    type: 'doctor_consultation_completed',
+    data: expect.objectContaining({ event_id: complete.body.event_id, task_id: 'synthetic-task' }),
+  }));
+  jest.clearAllMocks();
+  const close = request('completed');
+  close.body.payload.follow_up_closed_by_patient = true;
+  await ingestDoctorLifecycle(pool, close);
+  expect(reserveNotification).not.toHaveBeenCalled();
+  expect(broadcastChatEvent).toHaveBeenCalledWith(expect.objectContaining({
+    type: 'chat.task.status.changed',
+    data: { task_id: 'synthetic-task', status: 'completed' },
+  }));
+});
+
 test('emits only after the new lifecycle INSERT has committed through pool autocommit', async () => {
   let finishInsert;
   let committed = false;

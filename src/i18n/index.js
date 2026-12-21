@@ -48,6 +48,8 @@ function t(key, lang = 'vi', params = {}) {
     'doctor_chat.search_question',
     'notification.doctor_consultation_accepted_title',
     'notification.doctor_consultation_accepted_body',
+    'notification.doctor_consultation_completed_title',
+    'notification.doctor_consultation_completed_body',
   ].includes(key)) {
     text = text.replace(/bác sĩ/gi, 'chuyên gia').replace(/\bdoctor\b/gi, 'specialist');
   }
