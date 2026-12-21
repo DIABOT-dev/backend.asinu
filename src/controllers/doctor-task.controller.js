@@ -1,4 +1,5 @@
 const { t, getLang } = require('../i18n');
+const logger = require('../lib/logger');
 const { z } = require('zod');
 const {
   doctorTaskRequestSchema,
@@ -25,6 +26,7 @@ const {
   listPrivacyReceipts,
   assertTenantAllowed,
   deliverDoctorRequest,
+  flushDoctorTaskOutbox,
 } = require('../services/integrations/doctor-task.service');
 const {
   listMessages,
@@ -100,7 +102,16 @@ const requestDoctorTask = async (pool, req, res) => {
   }
   if (outcome.kind === 'PAYMENT_REQUIRED') {
     res.set('Cache-Control', 'no-store');
-    return res.status(202).json({ ok: true, data: { payment: outcome.payment } });
+    return res.status(202).json({ ok: true, data: {
+      payment: outcome.payment,
+      ...(outcome.tenant_id ? { tenant_id: outcome.tenant_id } : {}),
+    } });
+  }
+  if (parsed.data.auto_assign && outcome.result?.event_id) {
+    // Claim just this committed request. The scheduled outbox worker can retry it if Doctor is unavailable.
+    void flushDoctorTaskOutbox(pool, 1, outcome.result.event_id).catch((error) => {
+      logger.warn('doctor_consultation_dispatch_deferred', { event_id: outcome.result.event_id, code: error.code });
+    });
   }
   return res.status(202).json({ ok: true, data: outcome.result });
 };

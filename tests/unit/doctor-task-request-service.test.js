@@ -11,6 +11,7 @@ jest.mock('../../src/services/integrations/doctor-task.service', () => ({
   stableJson: (input) => input,
   assertDoctorTaskConfig: jest.fn(),
   assertTenantAllowed: jest.fn(),
+  resolveAutomaticConsultationTenant: jest.fn(async () => 'clinic-on-duty'),
   enqueueDoctorTask: jest.fn(async () => ({ task_id: 'task-1' })),
 }));
 jest.mock('../../src/services/payment/consultation-sepay.service', () => ({
@@ -107,6 +108,32 @@ test('requires confirmation of the existing SePay order before queueing a paid c
   await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({ kind: 'CREATED' });
   expect(sepay.prepareConsultationCheckout).toHaveBeenLastCalledWith(pool, 7, 'clinic-demo', 'new-task', false);
   expect(doctorTask.enqueueDoctorTask).toHaveBeenCalledTimes(1);
+});
+
+test('automatic assignment keeps the same clinic across a checkout retry and never supplies a preferred doctor', async () => {
+  const pool = database([{ id: 7, consent_accepted_at: new Date(), consent_version: 'v2' }]);
+  const query = pool.query.getMockImplementation();
+  let savedRoute;
+  pool.query.mockImplementation((sql, ...args) => {
+    if (sql.includes('UNION ALL')) return Promise.resolve({ rows: savedRoute ? [{ tenant_id: savedRoute }] : [] });
+    if (/FROM (doctor_task_outbox|doctor_paid_checkout_drafts)/.test(sql)) return Promise.resolve({ rows: [], rowCount: 0 });
+    return query(sql, ...args);
+  });
+  const input = {
+    ...screenedInput(), task_id: 'auto-task', tenant_id: 'clinic-demo',
+    service_code: 'doctor-consultation', service_flow: 'clinical', source_channel: 'asinu-mobile', auto_assign: true,
+  };
+  sepay.checkoutEnabled.mockReturnValueOnce(true).mockReturnValueOnce(true);
+  sepay.prepareConsultationCheckout.mockResolvedValueOnce(null).mockResolvedValueOnce({ paid: false, amount: 100000 });
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({ kind: 'PAYMENT_REQUIRED', tenant_id: 'clinic-on-duty' });
+  savedRoute = 'clinic-on-duty';
+  sepay.prepareConsultationCheckout.mockResolvedValueOnce({ paid: true, amount: 100000 });
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({ kind: 'CREATED', result: { tenant_id: 'clinic-on-duty' } });
+  expect(doctorTask.resolveAutomaticConsultationTenant).toHaveBeenCalledTimes(1);
+  expect(doctorTask.resolveAutomaticConsultationTenant).toHaveBeenCalledWith('clinic-demo', 'normal');
+  expect(doctorTask.enqueueDoctorTask).toHaveBeenLastCalledWith(pool, expect.objectContaining({
+    input: expect.objectContaining({ tenant_id: 'clinic-on-duty', specialty: 'general', preferred_doctor_id: null }),
+  }));
 });
 
 test.each([undefined, screeningAnswers.slice(0, 3)])(

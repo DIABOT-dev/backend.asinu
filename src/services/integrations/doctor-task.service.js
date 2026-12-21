@@ -459,6 +459,20 @@ const configuredTenantIds = () => {
   return tenantIds;
 };
 
+const resolveAutomaticConsultationTenant = async (requestedTenantId, priority) => {
+  const configured = [...ALLOWED_TENANT_IDS];
+  const tenantIds = configured.length && !ALLOWED_TENANT_IDS.has(requestedTenantId)
+    ? configured
+    : [requestedTenantId, ...configured.filter((tenantId) => tenantId !== requestedTenantId)];
+  const { data } = await deliverDoctorRequest('consultation-routing', { tenant_ids: tenantIds, priority });
+  if (!tenantIds.includes(data?.tenant_id)) {
+    throw Object.assign(new Error('The Doctor consultation route is unavailable.'), {
+      code: 'DOCTOR_INTEGRATION_FAILED', statusCode: 502,
+    });
+  }
+  return data.tenant_id;
+};
+
 const requestDoctorDirectory = async ({ input }) => {
   const tenantIds = configuredTenantIds();
   const responses = await Promise.allSettled(
@@ -635,7 +649,7 @@ const outboxResources = {
   'doctor.consultation.payment_verified': 'paid-consultations',
 };
 
-const flushDoctorTaskOutbox = async (pool, limit = 20) => {
+const flushDoctorTaskOutbox = async (pool, limit = 20, eventId = null) => {
   if (!DOCTOR_TASKS_URL || !DOCTOR_INTEGRATION_SECRET) return { sent: 0, failed: 0, skipped: true };
   const client = await pool.connect();
   let rows = [];
@@ -647,10 +661,11 @@ const flushDoctorTaskOutbox = async (pool, limit = 20) => {
         WHERE ((status IN ('pending', 'failed') AND next_attempt_at <= NOW())
           OR (status = 'processing' AND locked_at < NOW() - INTERVAL '5 minutes'))
           AND attempts < $1
+          AND ($3::text IS NULL OR event_id = $3)
         ORDER BY created_at
         FOR UPDATE SKIP LOCKED
         LIMIT $2`,
-      [MAX_ATTEMPTS, Math.max(1, Math.min(Number(limit) || 20, 100))]
+      [MAX_ATTEMPTS, Math.max(1, Math.min(Number(limit) || 20, 100)), eventId]
     );
     rows = result.rows;
     for (const row of rows) {
@@ -707,6 +722,7 @@ const flushDoctorTaskOutbox = async (pool, limit = 20) => {
 module.exports = {
   stableJson,
   configuredTenantIds,
+  resolveAutomaticConsultationTenant,
   assertDoctorTaskConfig,
   assertTenantAllowed,
   assertPatientOwnsTask,

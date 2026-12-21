@@ -44,6 +44,7 @@ const manualTaskRequestSchema = z
     service_flow: z.enum(['clinical', 'wellness']),
     priority: z.enum(['normal', 'high', 'urgent']).default('normal'),
     preferred_doctor_id: z.string().uuid().nullable().optional(),
+    auto_assign: z.literal(true).optional(),
     source_channel: z.string().trim().min(1).max(40).default('asinu-mobile'),
     service_code: z.string().trim().min(1).max(120).default('doctor-consultation'),
     medical_record_ref: z.string().trim().max(160).nullable().optional(),
@@ -73,7 +74,10 @@ const doctorTaskRequestSchema = z.union([
       service_flow: z.literal('clinical'),
       checkin: checkinReferenceSchema.extend({ share_health_record: z.literal(true) }),
     }).strict(),
-]);
+]).refine((input) => !input.auto_assign || (
+  input.service_flow === 'clinical' && input.source_channel === 'asinu-mobile' &&
+  input.service_code === 'doctor-consultation' && !input.preferred_doctor_id
+), { path: ['auto_assign'], message: 'Automatic assignment is only available for mobile consultations without a preferred doctor.' });
 
 const patientRatingRequestSchema = z
   .object({

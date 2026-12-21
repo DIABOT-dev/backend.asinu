@@ -4,7 +4,10 @@ const { createHash } = require('node:crypto');
 const { encryptHealthField, decryptHealthField } = require('../../security/health-field-encryption');
 const logger = require('../../lib/logger');
 const { normalizeSpecialty } = require('./doctor-task.policy');
-const { enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed, stableJson } = require('./doctor-task.service');
+const {
+  enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed, stableJson,
+  resolveAutomaticConsultationTenant,
+} = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
 const { buildHealthTimeline } = require('../health/health-timeline.service');
@@ -118,6 +121,21 @@ async function enqueueConsultation(db, patient, input, newAttachment) {
   return result;
 }
 
+async function routeAutomaticConsultation(db, userId, input) {
+  if (input.previous_task_id) return { ...input, preferred_doctor_id: null };
+  const { rows: [route] } = await db.query(
+    `SELECT tenant_id FROM doctor_task_outbox WHERE event_id=$1
+        AND payload->'payload'->>'app_user_id'=$2
+     UNION ALL
+     SELECT consultation_tenant_id AS tenant_id FROM payments WHERE consultation_task_id=$3 AND user_id=$2::int
+     LIMIT 1`,
+    [`doctor.task.requested:${input.task_id}`, String(userId), input.task_id]
+  );
+  const tenantId = route?.tenant_id ?? await resolveAutomaticConsultationTenant(input.tenant_id, input.priority);
+  assertTenantAllowed(tenantId);
+  return { ...input, tenant_id: tenantId, specialty: 'general', preferred_doctor_id: null };
+}
+
 const draftField = 'doctor_paid_checkout_drafts.sealed_request';
 
 async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
@@ -227,13 +245,13 @@ async function requestDoctorTask(pool, userId, input) {
   const paidConsultations = !input.checkin && checkoutEnabled();
   if (paidConsultations) {
     assertDoctorTaskConfig();
-    assertTenantAllowed(input.tenant_id);
+    if (!input.auto_assign || input.previous_task_id) assertTenantAllowed(input.tenant_id);
   }
   const db = await pool.connect();
   try {
     await db.query('BEGIN');
     const activePatient = await db.query(
-      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin || paidConsultations ? 'UPDATE' : 'SHARE'}`,
+      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin || paidConsultations || input.auto_assign ? 'UPDATE' : 'SHARE'}`,
       [userId]
     );
     if (!activePatient.rows[0]) {
@@ -245,9 +263,9 @@ async function requestDoctorTask(pool, userId, input) {
       if (input.checkin.share_health_record !== true)
         throw new Error('Check-in sharing consent is required');
       const existing = await db.query(
-        `SELECT checkin_attachment FROM doctor_task_outbox WHERE event_id=$1 AND tenant_id=$2
+        `SELECT checkin_attachment FROM doctor_task_outbox WHERE event_id=$1 AND ($4::boolean OR tenant_id=$2)
            AND payload->'payload'->>'app_user_id'=$3`,
-        [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId)]
+        [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId), input.auto_assign === true]
       );
       let attachment = openAttachment(userId, existing.rows[0]?.checkin_attachment);
       if (
@@ -320,7 +338,10 @@ async function requestDoctorTask(pool, userId, input) {
           statusCode: 409,
           code: 'DOCTOR_PREVIOUS_TASK_OPEN',
         });
+      if (input.auto_assign) input = { ...input, specialty: normalizeSpecialty(previous.rows[0].payload.payload.specialty) };
     }
+    if (input.auto_assign) input = await routeAutomaticConsultation(db, userId, input);
+    const assignedRoute = input.auto_assign ? { tenant_id: input.tenant_id } : {};
     // The form contains versioned consent. Persist it before creating the task
     // so the checkbox remains meaningful across devices and CRM projections.
     if (!patient.consent_accepted_at || patient.consent_version !== input.consent_version) {
@@ -363,13 +384,13 @@ async function requestDoctorTask(pool, userId, input) {
         );
         if (!checkout.paid) {
           await db.query('COMMIT');
-          return { kind: 'PAYMENT_REQUIRED', payment };
+          return { kind: 'PAYMENT_REQUIRED', payment, ...assignedRoute };
         }
         if (draft) {
           const { result, notificationId } = await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
           await db.query('COMMIT');
           deliverPaymentNotice(pool, notificationId);
-          return { kind: 'CREATED', result: { ...result, credit } };
+          return { kind: 'CREATED', result: { ...result, credit, ...assignedRoute } };
         }
       }
     }
@@ -399,7 +420,7 @@ async function requestDoctorTask(pool, userId, input) {
       const { invalidateHouseholdEntitlements } = require('../payment/entitlement.service');
       await invalidateHouseholdEntitlements(pool, credit.householdId);
     }
-    return { kind: 'CREATED', result: { ...result, credit } };
+    return { kind: 'CREATED', result: { ...result, credit, ...assignedRoute } };
   } catch (error) {
     await db.query('ROLLBACK');
     throw error;
