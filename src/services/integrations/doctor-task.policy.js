@@ -45,6 +45,7 @@ const manualTaskRequestSchema = z
     priority: z.enum(['normal', 'high', 'urgent']).default('normal'),
     preferred_doctor_id: z.string().uuid().nullable().optional(),
     auto_assign: z.literal(true).optional(),
+    allow_prepay_without_doctor: z.literal(true).optional(),
     source_channel: z.string().trim().min(1).max(40).default('asinu-mobile'),
     service_code: z.string().trim().min(1).max(120).default('doctor-consultation'),
     medical_record_ref: z.string().trim().max(160).nullable().optional(),
@@ -69,7 +70,9 @@ const manualTaskRequestSchema = z
 
 const doctorTaskRequestSchema = z.union([
   manualTaskRequestSchema,
-  manualTaskRequestSchema.omit({ summary: true, clinical_intake: true, previous_task_id: true, medical_record_ref: true })
+  manualTaskRequestSchema.omit({
+    summary: true, clinical_intake: true, previous_task_id: true, medical_record_ref: true, allow_prepay_without_doctor: true,
+  })
     .extend({
       service_flow: z.literal('clinical'),
       checkin: checkinReferenceSchema.extend({ share_health_record: z.literal(true) }),

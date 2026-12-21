@@ -1,12 +1,12 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { encryptHealthField, decryptHealthField } = require('../../security/health-field-encryption');
 const logger = require('../../lib/logger');
 const { normalizeSpecialty } = require('./doctor-task.policy');
 const {
   enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed, stableJson,
-  resolveAutomaticConsultationTenant,
+  resolveAutomaticConsultationTenant, isConsultationDoctorAvailable,
 } = require('./doctor-task.service');
 const { enqueueCrmEvent } = require('./crm-event.service');
 const { evaluateConsultationScreening } = require('./doctor-screening.service');
@@ -18,7 +18,8 @@ const {
 } = require('./doctor-checkin-attachment.service');
 const { t } = require('../../i18n');
 const { reserveConsultationCredit } = require('../payment/consultation-credit.service');
-const { checkoutEnabled, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
+const { reserveConsultationPaymentReuse, reservePaidConsultationRetry } = require('../payment/consultation-payment-reuse.service');
+const { checkoutEnabled, consultationPrice, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
 const { insertNotificationRecord, deliverNotification } = require('../notification/notification-dispatch.service');
 
 async function loadPatientProjection(pool, userId) {
@@ -122,25 +123,30 @@ async function enqueueConsultation(db, patient, input, newAttachment) {
 }
 
 async function routeAutomaticConsultation(db, userId, input) {
-  if (input.previous_task_id) return { ...input, preferred_doctor_id: null };
+  if (input.previous_task_id) return { input: { ...input, preferred_doctor_id: null } };
   const { rows: [route] } = await db.query(
-    `SELECT tenant_id FROM doctor_task_outbox WHERE event_id=$1
-        AND payload->'payload'->>'app_user_id'=$2
+    `SELECT consultation_tenant_id AS tenant_id, 0 AS priority
+        FROM payments WHERE consultation_task_id=$3 AND user_id=$2::int
      UNION ALL
-     SELECT consultation_tenant_id AS tenant_id FROM payments WHERE consultation_task_id=$3 AND user_id=$2::int
-     LIMIT 1`,
+     SELECT tenant_id, 1 AS priority FROM doctor_task_outbox WHERE event_id=$1
+        AND payload->'payload'->>'app_user_id'=$2
+     ORDER BY priority LIMIT 1`,
     [`doctor.task.requested:${input.task_id}`, String(userId), input.task_id]
   );
-  const tenantId = route?.tenant_id ?? await resolveAutomaticConsultationTenant(input.tenant_id, input.priority);
-  assertTenantAllowed(tenantId);
-  return { ...input, tenant_id: tenantId, specialty: 'general', preferred_doctor_id: null };
+  const resolved = route ?? await resolveAutomaticConsultationTenant(input.tenant_id, input.priority);
+  assertTenantAllowed(resolved.tenant_id);
+  return {
+    input: { ...input, tenant_id: resolved.tenant_id, specialty: 'general', preferred_doctor_id: null },
+    doctorAvailable: resolved.doctor_available,
+  };
 }
 
 const draftField = 'doctor_paid_checkout_drafts.sealed_request';
 
 async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
   const { rows: [draft] } = await db.query(
-    `SELECT request_fingerprint, sealed_request, dispatched_at, cancelled_at
+    `SELECT request_fingerprint, sealed_request, dispatched_at, dispatched_tenant_id,
+            cancelled_at, wait_for_available_doctor
      FROM doctor_paid_checkout_drafts WHERE payment_id = $1 FOR UPDATE`, [checkout.paymentId]
   );
   if (draft) {
@@ -152,20 +158,40 @@ async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
     return draft;
   }
   if (checkout.paid) return null;
+  const waitForDoctor = input.auto_assign === true;
   const sealed = encryptHealthField(patient.id, draftField, JSON.stringify({ patient, input }));
   await db.query(
-    `INSERT INTO doctor_paid_checkout_drafts (payment_id, user_id, sealed_request, request_fingerprint)
-     VALUES ($1,$2,$3,$4)`,
-    [checkout.paymentId, patient.id, sealed, fingerprint]
+    `INSERT INTO doctor_paid_checkout_drafts
+       (payment_id, user_id, sealed_request, request_fingerprint, wait_for_available_doctor)
+     VALUES ($1,$2,$3,$4,$5)`,
+    [checkout.paymentId, patient.id, sealed, fingerprint, waitForDoctor]
   );
-  return { sealed_request: sealed };
+  return { sealed_request: sealed, wait_for_available_doctor: waitForDoctor };
 }
 
 async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
   if (draft.dispatched_at)
-    return { result: { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId } };
+    return {
+      tenantId: draft.dispatched_tenant_id,
+      result: { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId },
+    };
   const { patient, input } = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
-  const result = await enqueueConsultation(db, patient, input);
+  let tenantId = input.tenant_id;
+  if (draft.wait_for_available_doctor) {
+    const route = input.previous_task_id
+      ? { tenant_id: tenantId, doctor_available: await isConsultationDoctorAvailable(input) }
+      : await resolveAutomaticConsultationTenant(tenantId, input.priority);
+    if (!route.doctor_available) {
+      await db.query(
+        `UPDATE doctor_paid_checkout_drafts SET next_attempt_at = NOW() + INTERVAL '15 seconds' WHERE payment_id = $1`,
+        [paymentId]
+      );
+      return { waitingForDoctor: true };
+    }
+    tenantId = route.tenant_id;
+    assertTenantAllowed(tenantId);
+  }
+  const result = await enqueueConsultation(db, patient, { ...input, tenant_id: tenantId });
   const type = 'doctor_consultation_payment_confirmed';
   const lang = patient.language_preference === 'en' ? 'en' : 'vi';
   // The locked draft is dispatched once. Its inbox notice and push job commit with the case.
@@ -173,14 +199,17 @@ async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
     userId,
     type,
     title: t('notification.doctor_consultation_payment_title', lang),
-    body: t('notification.doctor_consultation_payment_body', lang),
-    data: { type, task_id: taskId, tenant_id: input.tenant_id },
+    body: t(draft.wait_for_available_doctor
+      ? 'notification.doctor_consultation_ready_body'
+      : 'notification.doctor_consultation_payment_body', lang),
+    data: { type, task_id: taskId, tenant_id: tenantId },
   });
   await db.query(
-    `UPDATE doctor_paid_checkout_drafts SET dispatched_at = NOW(), sealed_request = NULL WHERE payment_id = $1`,
-    [paymentId]
+    `UPDATE doctor_paid_checkout_drafts
+        SET dispatched_at = NOW(), sealed_request = NULL, dispatched_tenant_id = $2 WHERE payment_id = $1`,
+    [paymentId, tenantId]
   );
-  return { result, notificationId };
+  return { result, notificationId, tenantId };
 }
 
 function deliverPaymentNotice(pool, notificationId) {
@@ -191,12 +220,17 @@ function deliverPaymentNotice(pool, notificationId) {
 }
 
 async function flushPaidConsultationDrafts(pool, limit = 20) {
+  await flushPaidCheckoutDrafts(pool, limit);
+  await flushPaidConsultationRetries(pool, limit);
+}
+
+async function flushPaidCheckoutDrafts(pool, limit) {
   for (let index = 0; index < limit; index++) {
     const db = await pool.connect();
     try {
       await db.query('BEGIN');
       const { rows: [draft] } = await db.query(
-        `SELECT d.payment_id, d.user_id, d.sealed_request, p.consultation_task_id
+        `SELECT d.payment_id, d.user_id, d.sealed_request, d.wait_for_available_doctor, p.consultation_task_id
          FROM doctor_paid_checkout_drafts d JOIN payments p ON p.id = d.payment_id
          JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
          WHERE p.status = 'completed' AND d.sealed_request IS NOT NULL AND d.next_attempt_at <= NOW()
@@ -230,10 +264,182 @@ async function flushPaidConsultationDrafts(pool, limit = 20) {
   }
 }
 
+async function loadRetryConsultation(db, userId, tenantId, taskId) {
+  const { rows: [source] } = await db.query(
+    `SELECT o.payload->'payload' AS intake, lifecycle.status
+       FROM doctor_task_outbox o
+       LEFT JOIN LATERAL (
+         SELECT status FROM doctor_task_lifecycle_events
+          WHERE tenant_id = $1 AND task_id = $2 AND app_user_id = $3::integer
+          ORDER BY occurred_at DESC, created_at DESC LIMIT 1
+       ) lifecycle ON TRUE
+      WHERE o.event_id = 'doctor.task.requested:' || $2 AND o.tenant_id = $1
+        AND o.payload->'payload'->>'app_user_id' = $3::integer::text`,
+    [tenantId, taskId, String(userId)]
+  );
+  return source;
+}
+
+async function retryPaidConsultation(pool, userId, tenantId, sourceTaskId) {
+  assertTenantAllowed(tenantId);
+  const db = await pool.connect();
+  let retry;
+  try {
+    await db.query('BEGIN');
+    const { rows: [user] } = await db.query(
+      'SELECT consent_accepted_at FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE', [userId]
+    );
+    const source = user && await loadRetryConsultation(db, userId, tenantId, sourceTaskId);
+    if (!source) {
+      await db.query('ROLLBACK');
+      return { kind: 'DOCTOR_TASK_NOT_FOUND' };
+    }
+    if (source.status !== 'expired') {
+      await db.query('ROLLBACK');
+      return { kind: 'DOCTOR_PAID_RETRY_UNAVAILABLE' };
+    }
+    const reserved = await reservePaidConsultationRetry(db, userId, tenantId, sourceTaskId, randomUUID());
+    if (reserved.unpaid) {
+      await db.query('COMMIT');
+      return { kind: 'UNPAID' };
+    }
+    if (!reserved.retry || !user.consent_accepted_at || !isRetryableIntake(source)) {
+      await db.query('ROLLBACK');
+      return { kind: 'DOCTOR_PAID_RETRY_UNAVAILABLE' };
+    }
+    retry = reserved.retry;
+    await db.query('COMMIT');
+  } catch (error) {
+    await db.query('ROLLBACK');
+    throw error;
+  } finally {
+    db.release();
+  }
+
+  if (retry.retry_next_attempt_at) await flushPaidConsultationRetries(pool, 1, retry.task_id);
+  const { rows: [current] } = await pool.query(
+    `SELECT r.tenant_id, r.retry_next_attempt_at IS NOT NULL AS waiting_for_doctor,
+            o.event_id
+       FROM doctor_paid_consultation_reuses r
+       JOIN payments p ON p.id = r.payment_id AND p.user_id = $2
+       LEFT JOIN doctor_task_outbox o ON o.event_id = 'doctor.task.requested:' || r.task_id
+      WHERE r.task_id = $1`,
+    [retry.task_id, userId]
+  );
+  if (!current || (!current.event_id && !current.waiting_for_doctor)) return { kind: 'DOCTOR_PAID_RETRY_UNAVAILABLE' };
+  return { kind: 'RETRIED', data: {
+    task_id: retry.task_id,
+    tenant_id: current.tenant_id,
+    waiting_for_doctor: current.waiting_for_doctor,
+    event_id: current.event_id,
+  } };
+}
+
+function isRetryableIntake(source) {
+  return source?.status === 'expired' && source.intake?.service_flow === 'clinical' &&
+    source.intake.clinical_intake?.emergency_confirmation === true &&
+    Boolean(source.intake.legal_screening && source.intake.summary);
+}
+
+async function dispatchPaidConsultationRetry(db, retry, background) {
+  const patient = await loadPatientProjection(db, retry.user_id);
+  const source = await loadRetryConsultation(db, retry.user_id, retry.retry_source_tenant_id, retry.retry_source_task_id);
+  if (!patient?.consent_accepted_at || !isRetryableIntake(source)) {
+    await db.query(
+      `UPDATE doctor_paid_consultation_reuses SET retry_next_attempt_at = NULL, state = 'released', settled_at = NOW()
+        WHERE task_id = $1`, [retry.task_id]
+    );
+    return;
+  }
+  const intake = source.intake;
+  const route = await resolveAutomaticConsultationTenant(retry.retry_source_tenant_id, intake.priority, intake.specialty);
+  if (!route.doctor_available) {
+    await db.query(
+      `UPDATE doctor_paid_consultation_reuses SET retry_next_attempt_at = NOW() + INTERVAL '15 seconds'
+        WHERE task_id = $1`, [retry.task_id]
+    );
+    return;
+  }
+
+  await enqueueConsultation(db, patient, {
+    task_id: retry.task_id,
+    tenant_id: route.tenant_id,
+    summary: intake.summary,
+    clinical_intake: intake.clinical_intake,
+    screening_result: intake.legal_screening,
+    consent_version: patient.consent_version || intake.consent.version,
+    service_code: intake.service_code,
+    source_channel: 'asinu-mobile',
+    specialty: intake.specialty,
+    priority: intake.priority,
+    service_flow: intake.service_flow,
+    medical_record_ref: intake.medical_record_ref,
+    credit_state: 'none',
+  });
+  await db.query(
+    `UPDATE doctor_paid_consultation_reuses SET tenant_id = $2, retry_next_attempt_at = NULL WHERE task_id = $1`,
+    [retry.task_id, route.tenant_id]
+  );
+  if (!background && !retry.waited_for_doctor) return;
+  const type = 'doctor_consultation_retry_ready';
+  const lang = patient.language_preference === 'en' ? 'en' : 'vi';
+  return insertNotificationRecord(db, {
+    userId: retry.user_id,
+    type,
+    title: t('notification.doctor_consultation_retry_title', lang),
+    body: t('notification.doctor_consultation_retry_body', lang),
+    data: { type, task_id: retry.task_id, tenant_id: route.tenant_id },
+  });
+}
+
+async function flushPaidConsultationRetries(pool, limit, taskId = null) {
+  for (let index = 0; index < limit; index++) {
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      const { rows: [retry] } = await db.query(
+        `SELECT r.task_id, r.retry_source_tenant_id, r.retry_source_task_id, p.user_id,
+                r.retry_next_attempt_at > r.created_at AS waited_for_doctor
+           FROM doctor_paid_consultation_reuses r JOIN payments p ON p.id = r.payment_id
+           JOIN users u ON u.id = p.user_id AND u.deleted_at IS NULL
+          WHERE r.state = 'reserved' AND r.retry_next_attempt_at <= NOW()
+            AND ($1::text IS NULL OR r.task_id = $1)
+          ORDER BY r.retry_next_attempt_at, r.task_id LIMIT 1
+          FOR UPDATE OF r SKIP LOCKED FOR KEY SHARE OF u SKIP LOCKED`, [taskId]
+      );
+      if (!retry) {
+        await db.query('COMMIT');
+        return;
+      }
+      await db.query('SAVEPOINT paid_retry');
+      let notificationId;
+      try {
+        notificationId = await dispatchPaidConsultationRetry(db, retry, taskId === null);
+      } catch (error) {
+        await db.query('ROLLBACK TO SAVEPOINT paid_retry');
+        await db.query(
+          `UPDATE doctor_paid_consultation_reuses SET retry_next_attempt_at = NOW() + INTERVAL '1 minute'
+            WHERE task_id = $1`, [retry.task_id]
+        );
+        logger.warn('doctor_paid_retry_deferred', { task_id: retry.task_id, code: error.code });
+      }
+      await db.query('COMMIT');
+      deliverPaymentNotice(pool, notificationId);
+    } catch (error) {
+      await db.query('ROLLBACK');
+      throw error;
+    } finally {
+      db.release();
+    }
+  }
+}
+
 async function requestDoctorTask(pool, userId, input) {
   const patient = await loadPatientProjection(pool, userId);
   if (!patient) return { kind: 'PATIENT_NOT_FOUND' };
 
+  const { allow_prepay_without_doctor: allowPrepay, ...requestInput } = input;
+  input = requestInput;
   const fingerprint = !input.checkin
     ? createHash('sha256').update(JSON.stringify(stableJson(input))).digest('hex')
     : null;
@@ -340,7 +546,8 @@ async function requestDoctorTask(pool, userId, input) {
         });
       if (input.auto_assign) input = { ...input, specialty: normalizeSpecialty(previous.rows[0].payload.payload.specialty) };
     }
-    if (input.auto_assign) input = await routeAutomaticConsultation(db, userId, input);
+    let doctorAvailable;
+    if (input.auto_assign) ({ input, doctorAvailable } = await routeAutomaticConsultation(db, userId, input));
     const assignedRoute = input.auto_assign ? { tenant_id: input.tenant_id } : {};
     // The form contains versioned consent. Persist it before creating the task
     // so the checkbox remains meaningful across devices and CRM projections.
@@ -364,9 +571,15 @@ async function requestDoctorTask(pool, userId, input) {
       );
     }
 
-    const credit = await reserveConsultationCredit(db, userId, input.tenant_id, input.task_id);
-    if (!input.checkin && credit.state === 'none') {
-      let checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, false);
+    let checkout = !input.checkin
+      ? await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, false)
+      : null;
+    const reusedPayment = !input.checkin && !checkout &&
+      await reserveConsultationPaymentReuse(db, userId, input.tenant_id, input.task_id);
+    const credit = checkout || reusedPayment
+      ? { state: 'none' }
+      : await reserveConsultationCredit(db, userId, input.tenant_id, input.task_id);
+    if (!input.checkin && !reusedPayment && credit.state === 'none') {
       if (!checkout && paidConsultations) {
         const existing = await db.query(
           `SELECT 1 FROM doctor_task_outbox WHERE event_id=$1 AND tenant_id=$2
@@ -374,6 +587,10 @@ async function requestDoctorTask(pool, userId, input) {
           [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId)]
         );
         if (!existing.rowCount) {
+          if (input.auto_assign && !allowPrepay && !(doctorAvailable ?? await isConsultationDoctorAvailable(input))) {
+            await db.query('COMMIT');
+            return { kind: 'PREPAY_OFFER', prepay_offer: { amount: consultationPrice }, ...assignedRoute };
+          }
           checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, true);
         }
       }
@@ -387,10 +604,13 @@ async function requestDoctorTask(pool, userId, input) {
           return { kind: 'PAYMENT_REQUIRED', payment, ...assignedRoute };
         }
         if (draft) {
-          const { result, notificationId } = await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
+          const { result, notificationId, waitingForDoctor, tenantId } =
+            await dispatchPaidDraft(db, paymentId, userId, draft, input.task_id);
           await db.query('COMMIT');
+          if (waitingForDoctor)
+            return { kind: 'PAYMENT_REQUIRED', payment: { ...payment, waiting_for_doctor: true }, ...assignedRoute };
           deliverPaymentNotice(pool, notificationId);
-          return { kind: 'CREATED', result: { ...result, credit, ...assignedRoute } };
+          return { kind: 'CREATED', result: { ...result, credit, ...assignedRoute, ...(tenantId && { tenant_id: tenantId }) } };
         }
       }
     }
@@ -420,7 +640,10 @@ async function requestDoctorTask(pool, userId, input) {
       const { invalidateHouseholdEntitlements } = require('../payment/entitlement.service');
       await invalidateHouseholdEntitlements(pool, credit.householdId);
     }
-    return { kind: 'CREATED', result: { ...result, credit, ...assignedRoute } };
+    return {
+      kind: 'CREATED',
+      result: { ...result, credit, ...assignedRoute, ...(reusedPayment && { reused_payment: true }) },
+    };
   } catch (error) {
     await db.query('ROLLBACK');
     throw error;
@@ -429,4 +652,4 @@ async function requestDoctorTask(pool, userId, input) {
   }
 }
 
-module.exports = { requestDoctorTask, loadPatientProjection, flushPaidConsultationDrafts };
+module.exports = { requestDoctorTask, retryPaidConsultation, loadPatientProjection, flushPaidConsultationDrafts };

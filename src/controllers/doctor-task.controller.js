@@ -37,6 +37,7 @@ const {
 } = require('../services/integrations/doctor-messaging.service');
 const {
   requestDoctorTask: createDoctorTask,
+  retryPaidConsultation,
   loadPatientProjection,
 } = require('../services/integrations/doctor-task-request.service');
 const { screeningRequestSchema, evaluateConsultationScreening, presentConsultationScreening } = require('../services/integrations/doctor-screening.service');
@@ -101,10 +102,10 @@ const requestDoctorTask = async (pool, req, res) => {
       code: outcome.kind, data: outcome.screening,
     });
   }
-  if (outcome.kind === 'PAYMENT_REQUIRED') {
+  if (outcome.kind === 'PAYMENT_REQUIRED' || outcome.kind === 'PREPAY_OFFER') {
     res.set('Cache-Control', 'no-store');
     return res.status(202).json({ ok: true, data: {
-      payment: outcome.payment,
+      ...(outcome.kind === 'PAYMENT_REQUIRED' ? { payment: outcome.payment } : { prepay_offer: outcome.prepay_offer }),
       ...(outcome.tenant_id ? { tenant_id: outcome.tenant_id } : {}),
     } });
   }
@@ -205,6 +206,8 @@ const listSpecialistProfiles = async (_pool, req, res) => {
   const parsed = z.object({
     limit: z.coerce.number().int().min(1).max(50).default(24),
     offset: z.coerce.number().int().min(0).default(0),
+    search: z.string().trim().max(120).optional(),
+    specialty: z.string().trim().min(1).max(120).optional(),
   }).strict().safeParse(req.query);
   if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
   const { data } = await deliverDoctorRequest('specialist-directory', { tenant_ids: configuredTenantIds(), ...parsed.data });
@@ -268,6 +271,32 @@ const getConsultationPayment = async (pool, req, res) => {
   const payment = await readConsultationPayment(pool, req.user.id, tenantId, taskId);
   if (!payment) return res.status(404).json({ ok: false, error: t('error.payment_not_found', getLang(req)) });
   return res.json({ ok: true, data: payment });
+};
+
+const retryDoctorConsultation = async (pool, req, res) => {
+  const taskId = req.params.taskId?.trim();
+  const tenantId = typeof req.body?.tenant_id === 'string' ? req.body.tenant_id.trim() : '';
+  res.set('Cache-Control', 'private, no-store');
+  if (!taskId || taskId.length > 160 || !tenantId || tenantId.length > 120)
+    return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+
+  const outcome = await retryPaidConsultation(pool, req.user.id, tenantId, taskId);
+  if (outcome.kind === 'UNPAID') return res.json({ ok: true, data: { unpaid: true } });
+  if (outcome.kind !== 'RETRIED') {
+    const missing = outcome.kind === 'DOCTOR_TASK_NOT_FOUND';
+    return res.status(missing ? 404 : 409).json({
+      ok: false,
+      code: outcome.kind,
+      error: t(missing ? 'error.resource_not_found' : 'doctor.consultation_retry_unavailable', getLang(req)),
+    });
+  }
+  const { event_id: eventId, ...data } = outcome.data;
+  if (eventId) {
+    void flushDoctorTaskOutbox(pool, 1, eventId).catch((error) => {
+      logger.warn('doctor_consultation_dispatch_deferred', { event_id: eventId, code: error.code });
+    });
+  }
+  return res.status(202).json({ ok: true, data });
 };
 
 const listDoctorMessages = async (pool, req, res) => {
@@ -535,6 +564,7 @@ module.exports = {
   listDoctorClinics,
   listDoctorTasks,
   getConsultationPayment,
+  retryDoctorConsultation,
   listDoctorMessages,
   closeConsultationFollowUp,
   requestConsultationCall,

@@ -1313,6 +1313,12 @@ const listPatientTasks = async (pool, userId, tenantId, { status = null, days = 
             payload->'payload'->>'task_id' AS task_id,
             lifecycle.status,
             lifecycle.follow_up_until,
+            CASE WHEN lifecycle.status = 'expired' THEN EXISTS (
+              SELECT 1 FROM doctor_reusable_consultation_payments credit
+              JOIN payments p ON p.id = credit.payment_id
+               WHERE credit.user_id = $1::integer AND credit.tenant_id = o.tenant_id
+                 AND p.consultation_task_id = o.payload->'payload'->>'task_id'
+            ) ELSE FALSE END AS paid_visit_available,
             payload->'payload'->>'summary' AS summary,
             COALESCE((o.payload->>'occurred_at')::timestamptz, o.created_at::timestamptz) AS created_at,
             CASE

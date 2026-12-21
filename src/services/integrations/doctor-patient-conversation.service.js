@@ -39,9 +39,20 @@ async function listPatientConversation(pool, tenantId, taskId, userId) {
   } catch {
     // Keep history available during a temporary Doctor outage.
   }
+  let paidRetryWaiting = false;
+  if (taskStatus?.status === 'expired') {
+    const { rowCount } = await pool.query(
+      `SELECT 1 FROM doctor_paid_consultation_reuses r JOIN payments p ON p.id = r.payment_id
+        WHERE r.retry_source_task_id = $1 AND r.retry_source_tenant_id = $2 AND p.user_id = $3
+          AND r.state = 'reserved' AND r.retry_next_attempt_at IS NOT NULL`,
+      [taskId, tenantId, userId]
+    );
+    paidRetryWaiting = rowCount > 0;
+  }
   return {
     ...data,
     task_status: taskStatus,
+    ...(paidRetryWaiting && { paid_retry_waiting: true }),
     doctor_presence: taskStatus?.doctor?.id
       ? readDoctorPresence(tenantId, taskId, taskStatus.doctor.id)
       : data.doctor_presence ?? null,

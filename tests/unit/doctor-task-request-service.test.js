@@ -3,6 +3,9 @@
 jest.mock('../../src/services/payment/consultation-credit.service', () => ({
   reserveConsultationCredit: jest.fn(async () => ({ state: 'none' })),
 }));
+jest.mock('../../src/services/payment/consultation-payment-reuse.service', () => ({
+  reserveConsultationPaymentReuse: jest.fn(async () => false),
+}));
 
 jest.mock('../../src/services/integrations/doctor-task.policy', () => ({
   normalizeSpecialty: jest.fn((value) => value),
@@ -11,23 +14,32 @@ jest.mock('../../src/services/integrations/doctor-task.service', () => ({
   stableJson: (input) => input,
   assertDoctorTaskConfig: jest.fn(),
   assertTenantAllowed: jest.fn(),
-  resolveAutomaticConsultationTenant: jest.fn(async () => 'clinic-on-duty'),
+  resolveAutomaticConsultationTenant: jest.fn(async () => ({ tenant_id: 'clinic-on-duty', doctor_available: true })),
+  isConsultationDoctorAvailable: jest.fn(async () => true),
   enqueueDoctorTask: jest.fn(async () => ({ task_id: 'task-1' })),
 }));
 jest.mock('../../src/services/payment/consultation-sepay.service', () => ({
   checkoutEnabled: jest.fn(() => false),
+  consultationPrice: 100000,
   prepareConsultationCheckout: jest.fn(async () => null),
 }));
 jest.mock('../../src/services/integrations/crm-event.service', () => ({
   enqueueCrmEvent: jest.fn(async () => {}),
 }));
+jest.mock('../../src/services/notification/notification-dispatch.service', () => ({
+  insertNotificationRecord: jest.fn(async () => 23),
+  deliverNotification: jest.fn(async () => {}),
+}));
 
 const doctorTask = require('../../src/services/integrations/doctor-task.service');
 const crm = require('../../src/services/integrations/crm-event.service');
 const sepay = require('../../src/services/payment/consultation-sepay.service');
+const reuse = require('../../src/services/payment/consultation-payment-reuse.service');
+const notifications = require('../../src/services/notification/notification-dispatch.service');
 const {
-  requestDoctorTask,
+  requestDoctorTask, flushPaidConsultationDrafts,
 } = require('../../src/services/integrations/doctor-task-request.service');
+const { encryptHealthField } = require('../../src/security/health-field-encryption');
 const screeningAnswers = [
   ['red_flags', 'none'],
   ['associated', 'none'],
@@ -56,6 +68,19 @@ function database(rows) {
   return pool;
 }
 beforeEach(() => jest.clearAllMocks());
+
+test('a retained consultation payment queues the next case without issuing another QR', async () => {
+  const pool = database([{ id: 7, consent_accepted_at: new Date(), consent_version: 'v2' }]);
+  const input = { ...screenedInput(), task_id: 'next-task', tenant_id: 'clinic-demo' };
+  sepay.checkoutEnabled.mockReturnValueOnce(true);
+  reuse.reserveConsultationPaymentReuse.mockResolvedValueOnce(true);
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toMatchObject({
+    kind: 'CREATED', result: { task_id: 'task-1', reused_payment: true },
+  });
+  expect(reuse.reserveConsultationPaymentReuse).toHaveBeenCalledWith(pool, 7, 'clinic-demo', 'next-task');
+  expect(sepay.prepareConsultationCheckout).toHaveBeenCalledTimes(1);
+  expect(sepay.prepareConsultationCheckout).toHaveBeenCalledWith(pool, 7, 'clinic-demo', 'next-task', false);
+});
 
 test('stops before creating a task when the patient does not exist', async () => {
   const pool = database([]);
@@ -134,6 +159,69 @@ test('automatic assignment keeps the same clinic across a checkout retry and nev
   expect(doctorTask.enqueueDoctorTask).toHaveBeenLastCalledWith(pool, expect.objectContaining({
     input: expect.objectContaining({ tenant_id: 'clinic-on-duty', specialty: 'general', preferred_doctor_id: null }),
   }));
+});
+
+test('an offline clinic requires explicit consent before creating checkout', async () => {
+  const pool = database([{ id: 7, consent_accepted_at: new Date(), consent_version: 'v2' }]);
+  const query = pool.query.getMockImplementation();
+  pool.query.mockImplementation((sql, ...args) =>
+    /FROM (doctor_task_outbox|doctor_paid_checkout_drafts)/.test(sql)
+      ? Promise.resolve({ rows: [], rowCount: 0 }) : query(sql, ...args)
+  );
+  const input = { ...screenedInput(), task_id: 'prepay-task', tenant_id: 'clinic-demo', auto_assign: true };
+  const offlineRoute = { tenant_id: 'clinic-demo', doctor_available: false };
+  doctorTask.resolveAutomaticConsultationTenant.mockResolvedValueOnce(offlineRoute).mockResolvedValueOnce(offlineRoute);
+  sepay.checkoutEnabled.mockReturnValueOnce(true).mockReturnValueOnce(true);
+
+  await expect(requestDoctorTask(pool, 7, input)).resolves.toEqual({
+    kind: 'PREPAY_OFFER', prepay_offer: { amount: 100000 }, tenant_id: 'clinic-demo',
+  });
+  expect(sepay.prepareConsultationCheckout.mock.calls.every((call) => call[4] === false)).toBe(true);
+
+  sepay.prepareConsultationCheckout.mockResolvedValueOnce(null).mockResolvedValueOnce({
+    paymentId: 50, paid: false, amount: 100000,
+  });
+  await expect(requestDoctorTask(pool, 7, { ...input, allow_prepay_without_doctor: true })).resolves.toMatchObject({
+    kind: 'PAYMENT_REQUIRED',
+  });
+  const inserted = pool.query.mock.calls.find(([sql]) => sql.includes('INSERT INTO doctor_paid_checkout_drafts'));
+  expect(inserted[1][4]).toBe(true);
+  expect(doctorTask.enqueueDoctorTask).not.toHaveBeenCalled();
+});
+
+test('the paid draft worker retries offline cases and releases them when a doctor is available', async () => {
+  const patient = { id: 7, language_preference: 'vi' };
+  const input = {
+    ...screenedInput(), task_id: 'prepay-task', tenant_id: 'clinic-demo', priority: 'normal', credit_state: 'none',
+  };
+  const draft = {
+    payment_id: 50, user_id: 7, consultation_task_id: input.task_id, wait_for_available_doctor: true,
+    sealed_request: encryptHealthField(7, 'doctor_paid_checkout_drafts.sealed_request', JSON.stringify({ patient, input })),
+  };
+  const pool = database([]);
+  pool.query.mockImplementation((sql) => Promise.resolve({
+    rows: sql.includes('FOR UPDATE OF p,d') ? [draft] : [],
+  }));
+  doctorTask.resolveAutomaticConsultationTenant
+    .mockResolvedValueOnce({ tenant_id: 'clinic-demo', doctor_available: false })
+    .mockResolvedValueOnce({ tenant_id: 'clinic-on-duty', doctor_available: true });
+
+  await flushPaidConsultationDrafts(pool, 1);
+  expect(doctorTask.enqueueDoctorTask).not.toHaveBeenCalled();
+  expect(notifications.insertNotificationRecord).not.toHaveBeenCalled();
+  expect(pool.query.mock.calls.some(([sql]) => sql.includes("INTERVAL '15 seconds'"))).toBe(true);
+
+  await flushPaidConsultationDrafts(pool, 1);
+  expect(doctorTask.enqueueDoctorTask).toHaveBeenCalledWith(pool, expect.objectContaining({
+    input: expect.objectContaining({ tenant_id: 'clinic-on-duty' }),
+  }));
+  expect(notifications.insertNotificationRecord).toHaveBeenCalledWith(pool, expect.objectContaining({
+    type: 'doctor_consultation_payment_confirmed', body: expect.stringContaining('phù hợp trực tuyến'),
+    data: expect.objectContaining({ tenant_id: 'clinic-on-duty' }),
+  }));
+  expect(notifications.deliverNotification).toHaveBeenCalledWith(pool, 23);
+  expect(pool.query.mock.calls.find(([sql]) => sql.includes('SET dispatched_at = NOW()'))[1])
+    .toEqual([50, 'clinic-on-duty']);
 });
 
 test.each([undefined, screeningAnswers.slice(0, 3)])(

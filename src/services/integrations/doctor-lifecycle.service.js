@@ -1,5 +1,6 @@
 const { deliverDoctorRequest } = require('./doctor-task.service');
 const { settleConsultationCredit } = require('../payment/consultation-credit.service');
+const { settleConsultationPaymentReuse } = require('../payment/consultation-payment-reuse.service');
 const { encryptHealthField } = require('../../security/health-field-encryption');
 const { z } = require('zod');
 const { assertTenantAllowed } = require('./doctor-task.service');
@@ -265,6 +266,9 @@ const ingestDoctorLifecycle = async (pool, req) => {
       ]
     );
     if (!patientClosedFollowUp) {
+      await settleConsultationPaymentReuse(
+        pool, Number(appUserId), payload.tenant_id, payload.app_order_id, payload.status
+      );
       if (['accepted', 'started', 'completed'].includes(payload.status)) {
         await enqueueVerifiedConsultationReceipts(pool, { tenantId: payload.tenant_id, taskId: payload.app_order_id });
       }

@@ -43,14 +43,15 @@ const paymentService = require('../src/services/payment/payment.service');
 const paymentController = require('../src/controllers/payment.controller');
 const { webhookBodyParsers } = require('../src/routes/payment.routes');
 const doctorTaskRoutes = require('../src/routes/doctor-task.routes');
-const { prepareConsultationCheckout } = require('../src/services/payment/consultation-sepay.service');
+const { prepareConsultationCheckout, readConsultationPayment } = require('../src/services/payment/consultation-sepay.service');
 const { enqueueVerifiedConsultationReceipts } = require('../src/services/integrations/doctor-earnings-projection.service');
 const subscriptionService = require('../src/services/payment/subscription.service');
 const entitlement = require('../src/services/payment/entitlement.service');
 const { assertNotRevoked } = require('../src/services/payment/iap-revocation.service');
 const { cacheDel } = require('../src/lib/redis');
 const { sendAndSave } = require('../src/services/notification/basic.notification.service');
-const { requestDoctorTask, flushPaidConsultationDrafts } = require('../src/services/integrations/doctor-task-request.service');
+const { requestDoctorTask, retryPaidConsultation, flushPaidConsultationDrafts } = require('../src/services/integrations/doctor-task-request.service');
+const { enqueueDoctorTask } = require('../src/services/integrations/doctor-task.service');
 const { deleteAccount } = require('../src/services/profile/profile.service');
 const { reconcileSePay } = require('../scripts/reconcile-sepay');
 const nextSePayId = () => randomBytes(8).readBigUInt64BE().toString();
@@ -435,9 +436,10 @@ describeDatabase('payment security on PostgreSQL', () => {
     }
   });
 
-  test('projects the matched SePay receipt at acceptance and does not send it again on completion', async () => {
-    const scope = { taskId: randomUUID(), tenantId: 'tenant-a' };
-    const checkout = await prepareConsultationCheckout(pool, userId, scope.tenantId, scope.taskId, true);
+  test.each(['tenant-a', 'tenant-b'])('projects the matched receipt once for the clinic that accepts the case (%s)', async (tenantId) => {
+    const checkoutTenant = 'tenant-a';
+    const scope = { taskId: randomUUID(), tenantId };
+    const checkout = await prepareConsultationCheckout(pool, userId, checkoutTenant, scope.taskId, true);
     const lifecycle = (status) => pool.query(
       `INSERT INTO doctor_task_lifecycle_events
          (event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at)
@@ -446,8 +448,22 @@ describeDatabase('payment security on PostgreSQL', () => {
     );
     const transfer = req({ content: checkout.order_code, transferAmount: 100000 });
     expect(await paymentService.handleWebhook(pool, transfer)).toMatchObject({ ok: true, message: 'matched' });
+    if (tenantId !== checkoutTenant) {
+      await pool.query(
+        `INSERT INTO doctor_paid_checkout_drafts
+           (payment_id, user_id, request_fingerprint, dispatched_at, dispatched_tenant_id, wait_for_available_doctor)
+         VALUES ($1,$2,'test',NOW(),$3,TRUE)`,
+        [checkout.paymentId, userId, tenantId]
+      );
+      expect(await readConsultationPayment(pool, userId, checkoutTenant, scope.taskId)).toEqual({
+        confirmed: true, tenant_id: tenantId,
+      });
+    }
     expect((await enqueueVerifiedConsultationReceipts(pool, scope)).rowCount).toBe(0);
     await lifecycle('accepted');
+    if (tenantId !== checkoutTenant) {
+      expect((await enqueueVerifiedConsultationReceipts(pool, { ...scope, tenantId: checkoutTenant })).rowCount).toBe(0);
+    }
     const results = await Promise.all([enqueueVerifiedConsultationReceipts(pool, scope), enqueueVerifiedConsultationReceipts(pool)]);
     const { rows } = await pool.query(
       `SELECT payload FROM doctor_task_outbox
@@ -463,6 +479,69 @@ describeDatabase('payment security on PostgreSQL', () => {
     } }]);
     await lifecycle('completed');
     expect((await enqueueVerifiedConsultationReceipts(pool, scope)).rowCount).toBe(0);
+  });
+
+  test('retries an expired paid consultation with the saved intake and the original receipt', async () => {
+    const taskId = randomUUID();
+    const tenantId = 'tenant-a';
+    const input = {
+      task_id: taskId, tenant_id: tenantId, service_code: 'doctor-consultation', source_channel: 'asinu-mobile',
+      specialty: 'general', service_flow: 'clinical', consent_version: 'v2', priority: 'normal',
+      summary: 'Mô tả kiểm thử đã lưu',
+      clinical_intake: {
+        symptom_onset: 'today', progression: 'stable', severity: 'mild', emergency_confirmation: true,
+      },
+    };
+    await pool.query("UPDATE users SET consent_accepted_at=NOW(), consent_version='v2' WHERE id=$1", [userId]);
+    await enqueueDoctorTask(pool, { user: { id: userId }, input });
+    const checkout = await prepareConsultationCheckout(pool, userId, tenantId, taskId, true);
+    expect(await paymentService.handleWebhook(pool, req({ content: checkout.order_code, transferAmount: 100000 })))
+      .toMatchObject({ ok: true, message: 'matched' });
+    const expire = (expiredTaskId) => pool.query(
+      `INSERT INTO doctor_task_lifecycle_events
+         (event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at)
+       VALUES ($1,$2,$3,$4,'service.expired','expired',NOW())`,
+      [randomUUID(), tenantId, expiredTaskId, userId]
+    );
+    await expire(taskId);
+    let doctorAvailable = false;
+    const routing = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
+      expect(new URL(url).pathname).toMatch(/\/consultation-routing$/);
+      return new Response(JSON.stringify({ ok: true, data: { tenant_id: tenantId, doctor_available: doctorAvailable } }));
+    });
+    try {
+      const [first, repeat] = await Promise.all([
+        retryPaidConsultation(pool, userId, tenantId, taskId),
+        retryPaidConsultation(pool, userId, tenantId, taskId),
+      ]);
+      expect(first).toMatchObject({ kind: 'RETRIED', data: { waiting_for_doctor: true } });
+      expect(repeat).toEqual(first);
+      const retryId = first.data.task_id;
+      expect(retryId).not.toBe(taskId);
+      expect(await retryPaidConsultation(pool, userId + 1, tenantId, taskId)).toEqual({ kind: 'DOCTOR_TASK_NOT_FOUND' });
+      const eventId = `doctor.task.requested:${retryId}`;
+      expect((await pool.query('SELECT 1 FROM doctor_task_outbox WHERE event_id=$1', [eventId])).rowCount).toBe(0);
+      doctorAvailable = true;
+      await pool.query(
+        'UPDATE doctor_paid_consultation_reuses SET retry_next_attempt_at=NOW() WHERE task_id=$1', [retryId]
+      );
+      await flushPaidConsultationDrafts(pool);
+      expect(await retryPaidConsultation(pool, userId, tenantId, taskId)).toMatchObject({
+        kind: 'RETRIED', data: { task_id: retryId, tenant_id: tenantId, waiting_for_doctor: false, event_id: eventId },
+      });
+      const { rows: [routed] } = await pool.query(
+        "SELECT payload->'payload' AS intake FROM doctor_task_outbox WHERE event_id=$1", [eventId]
+      );
+      expect(routed.intake).toMatchObject({ summary: input.summary, clinical_intake: input.clinical_intake });
+      expect((await pool.query(
+        'SELECT id FROM payments WHERE user_id=$1 AND consultation_task_id IS NOT NULL', [userId]
+      )).rows).toEqual([{ id: checkout.paymentId }]);
+      expect((await pool.query(
+        "SELECT data->>'task_id' AS task_id FROM notifications WHERE user_id=$1 AND type='doctor_consultation_retry_ready'", [userId]
+      )).rows).toEqual([{ task_id: retryId }]);
+    } finally {
+      routing.mockRestore();
+    }
   });
 
   test('account closure preserves an outstanding wallet liability', async () => {

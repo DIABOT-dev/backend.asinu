@@ -459,18 +459,28 @@ const configuredTenantIds = () => {
   return tenantIds;
 };
 
-const resolveAutomaticConsultationTenant = async (requestedTenantId, priority) => {
-  const configured = [...ALLOWED_TENANT_IDS];
-  const tenantIds = configured.length && !ALLOWED_TENANT_IDS.has(requestedTenantId)
-    ? configured
-    : [requestedTenantId, ...configured.filter((tenantId) => tenantId !== requestedTenantId)];
-  const { data } = await deliverDoctorRequest('consultation-routing', { tenant_ids: tenantIds, priority });
-  if (!tenantIds.includes(data?.tenant_id)) {
+const requestConsultationRoute = async (tenantIds, priority, specialty) => {
+  const { data } = await deliverDoctorRequest('consultation-routing', { tenant_ids: tenantIds, priority, specialty });
+  if (!tenantIds.includes(data?.tenant_id) || typeof data.doctor_available !== 'boolean') {
     throw Object.assign(new Error('The Doctor consultation route is unavailable.'), {
       code: 'DOCTOR_INTEGRATION_FAILED', statusCode: 502,
     });
   }
-  return data.tenant_id;
+  return data;
+};
+
+const resolveAutomaticConsultationTenant = (requestedTenantId, priority, specialty = 'general') => {
+  const configured = [...ALLOWED_TENANT_IDS];
+  const tenantIds = configured.length && !ALLOWED_TENANT_IDS.has(requestedTenantId)
+    ? configured
+    : [requestedTenantId, ...configured.filter((tenantId) => tenantId !== requestedTenantId)];
+  return requestConsultationRoute(tenantIds, priority, specialty);
+};
+
+const isConsultationDoctorAvailable = async ({ tenant_id, priority, specialty }) => {
+  assertTenantAllowed(tenant_id);
+  const route = await requestConsultationRoute([tenant_id], priority, specialty);
+  return route.doctor_available;
 };
 
 const requestDoctorDirectory = async ({ input }) => {
@@ -723,6 +733,7 @@ module.exports = {
   stableJson,
   configuredTenantIds,
   resolveAutomaticConsultationTenant,
+  isConsultationDoctorAvailable,
   assertDoctorTaskConfig,
   assertTenantAllowed,
   assertPatientOwnsTask,
