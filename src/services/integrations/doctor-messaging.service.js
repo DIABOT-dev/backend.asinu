@@ -1608,16 +1608,27 @@ const sendDoctorMessage = async (pool, req, input) => {
       const systemMessage = isSystemSender(input.sender_ref);
       const doctorName =
         !systemMessage && typeof input.sender_name === 'string' ? input.sender_name.trim() : '';
+      const pushBody = systemMessage
+        ? t('push.doctor_system_lockscreen', lang)
+        : doctorName
+          ? t('push.doctor_lockscreen_named', lang, { name: doctorName })
+          : t('push.doctor_lockscreen_generic', lang);
       const voice = parseVoice(input.content);
       const attachment = parseAttachment(content);
       const preview = voice
         ? t('push.doctor_voice_preview', lang)
         : attachment
           ? t('push.doctor_attachment_preview', lang)
-          : content.slice(0, 180);
-      const messagePreview = doctorName
-        ? t('push.doctor_message_preview', lang, { name: doctorName, preview })
-        : preview;
+          : systemMessage
+            ? content.slice(0, 180)
+            : null;
+      // The notification inbox is stored separately from the conversation.
+      // Keep personal chat text in the conversation where access is checked.
+      const messagePreview = preview === null
+        ? pushBody
+        : doctorName
+          ? t('push.doctor_message_preview', lang, { name: doctorName, preview })
+          : preview;
       await sendAndSave(
         pool,
         user.rows[0],
@@ -1631,15 +1642,7 @@ const sendDoctorMessage = async (pool, req, input) => {
           message_id: String(message.id),
         },
         'high',
-        {
-          waitForPush: false,
-          // Do not put the patient's health details on the device lock screen.
-          pushBody: systemMessage
-            ? t('push.doctor_system_lockscreen', lang)
-            : doctorName
-              ? t('push.doctor_lockscreen_named', lang, { name: doctorName })
-              : t('push.doctor_lockscreen_generic', lang),
-        }
+        { waitForPush: false, pushBody }
       );
     }
   }

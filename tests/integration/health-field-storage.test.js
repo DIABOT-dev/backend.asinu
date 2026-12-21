@@ -90,6 +90,37 @@ const url = process.env.SECURITY_TEST_DATABASE_URL;
     expect(raw).not.toBe(edited);
     expect(fields.decryptHealthField(userId, 'doctor_task_messages.content', raw)).toBe(edited);
   });
+  test('consultation notifications omit private text and open the original message', async () => {
+    const { sendAndSave } = require('../../src/services/notification/basic.notification.service');
+    const { t } = require('../../src/i18n');
+    const content = 'Nội dung tin nhắn riêng tư dùng để kiểm thử';
+    const doctorName = 'Minh Anh';
+    const expectedBody = t('push.doctor_lockscreen_named', 'vi', { name: doctorName });
+    sendAndSave.mockClear();
+
+    const message = await messaging.sendDoctorMessage(pool, {}, {
+      tenant_id: tenant,
+      task_id: taskId,
+      app_user_id: String(userId),
+      sender_ref: crypto.randomUUID(),
+      sender_name: doctorName,
+      message_type: 'consultation',
+      content,
+      client_message_id: crypto.randomUUID(),
+    });
+
+    expect(message.content).toBe(content);
+    expect(sendAndSave).toHaveBeenCalledWith(
+      pool,
+      expect.objectContaining({ id: expect.anything() }),
+      'doctor_message',
+      expect.any(String),
+      expectedBody,
+      { type: 'doctor_message', task_id: taskId, tenant_id: tenant, message_id: message.id },
+      'high',
+      { waitForPush: false, pushBody: expectedBody }
+    );
+  });
   test('consultation history filters the latest owned status and request date before limiting results', async () => {
     const client = await pool.connect();
     try {
