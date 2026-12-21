@@ -2,6 +2,12 @@
 jest.mock('../../src/services/payment/consultation-credit.service', () => ({
   settleConsultationCredit: jest.fn(async () => ({ state: null })),
 }));
+jest.mock('../../src/services/payment/consultation-payment-reuse.service', () => ({
+  settleConsultationPaymentReuse: jest.fn(async () => {}),
+}));
+jest.mock('../../src/services/integrations/doctor-earnings-projection.service', () => ({
+  enqueueVerifiedConsultationReceipts: jest.fn(async () => {}),
+}));
 
 jest.mock('../../src/services/integrations/doctor-task.service', () => ({
   assertTenantAllowed: jest.fn(),
@@ -27,6 +33,8 @@ const {
 } = require('../../src/services/integrations/doctor-lifecycle.service');
 const { broadcastChatEvent } = require('../../src/services/integrations/doctor-chat-realtime');
 const { reserveNotification } = require('../../src/services/notification/notification-dispatch.service');
+const { settleConsultationPaymentReuse } = require('../../src/services/payment/consultation-payment-reuse.service');
+const { enqueueVerifiedConsultationReceipts } = require('../../src/services/integrations/doctor-earnings-projection.service');
 const {
   rebuildPatientHealthTimeline,
 } = require('../../src/services/health/health-timeline.service');
@@ -79,6 +87,11 @@ beforeEach(() => jest.clearAllMocks());
 test('acceptance creates a localized patient notification linked to the correct consultation', async () => {
   const pool = database();
   await ingestDoctorLifecycle(pool, request());
+  expect(settleConsultationPaymentReuse).toHaveBeenCalledWith(pool, 42, 'clinic-demo', 'synthetic-task', 'accepted');
+  expect(enqueueVerifiedConsultationReceipts).toHaveBeenCalledWith(pool, {
+    tenantId: 'clinic-demo',
+    taskId: 'synthetic-task',
+  });
   expect(reserveNotification).toHaveBeenCalledWith(pool, {
     userId: 42,
     title: 'Bác sĩ đã nhận ca tư vấn của bạn',
@@ -112,6 +125,8 @@ test('completion notifies the patient once per event, and ending follow-up does 
   close.body.payload.follow_up_closed_by_patient = true;
   await ingestDoctorLifecycle(pool, close);
   expect(reserveNotification).not.toHaveBeenCalled();
+  expect(settleConsultationPaymentReuse).not.toHaveBeenCalled();
+  expect(enqueueVerifiedConsultationReceipts).not.toHaveBeenCalled();
   expect(broadcastChatEvent).toHaveBeenCalledWith(expect.objectContaining({
     type: 'chat.task.status.changed',
     data: { task_id: 'synthetic-task', status: 'completed' },
