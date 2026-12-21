@@ -27,6 +27,7 @@ const {
   assertTenantAllowed,
   deliverDoctorRequest,
   flushDoctorTaskOutbox,
+  configuredTenantIds,
 } = require('../services/integrations/doctor-task.service');
 const {
   listMessages,
@@ -199,6 +200,16 @@ const listDoctorDirectory = async (_pool, req, res) => {
 
 const listDoctorDirectorySpecialties = async (_pool, _req, res) =>
   res.json({ ok: true, data: await requestDoctorDirectorySpecialties() });
+
+const listSpecialistProfiles = async (_pool, req, res) => {
+  const parsed = z.object({
+    limit: z.coerce.number().int().min(1).max(50).default(24),
+    offset: z.coerce.number().int().min(0).default(0),
+  }).strict().safeParse(req.query);
+  if (!parsed.success) return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
+  const { data } = await deliverDoctorRequest('specialist-directory', { tenant_ids: configuredTenantIds(), ...parsed.data });
+  return res.set('Cache-Control', 'private, no-store').json({ ok: true, data });
+};
 
 const listDoctorReviews = async (_pool, req, res) => {
   const parsed = doctorReviewsRequestSchema.safeParse({
@@ -518,6 +529,7 @@ module.exports = {
   recommendDoctor,
   listDoctorDirectory,
   listDoctorDirectorySpecialties,
+  listSpecialistProfiles,
   listDoctorReviews,
   listDoctorSpecialties,
   listDoctorClinics,

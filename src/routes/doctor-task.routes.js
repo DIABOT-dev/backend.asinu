@@ -22,6 +22,7 @@ const {
   requestDoctorPrivacy,
   listDoctorDirectory,
   listDoctorDirectorySpecialties,
+  listSpecialistProfiles,
   listDoctorReviews,
   listDoctorClinics,
   listDoctorTasks,
@@ -80,6 +81,7 @@ function doctorTaskRoutes(pool) {
   router.post('/tasks/:taskId/rating', requireAuth, bindController(submitDoctorRating, pool));
   router.post('/privacy', requireAuth, bindController(requestDoctorPrivacy, pool));
   router.get('/privacy', requireAuth, bindController(getDoctorPrivacyReceipts, pool));
+  router.get('/specialists', requireAuth, bindController(listSpecialistProfiles, pool));
   router.post('/specialists', requireAuth, bindController(listDoctorDirectory, pool));
   router.get(
     '/specialty-options',
