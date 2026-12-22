@@ -4,7 +4,6 @@ const { assertTenantAllowed } = require('./doctor-task.service');
 const { assertProfileRequest } = require('./doctor-profile.service');
 const {
   buildHealthTimeline,
-  rebuildPatientHealthTimeline,
   stripCheckinAssessments,
 } = require('../health/health-timeline.service');
 const { openSharedCheckin } = require('./doctor-checkin-attachment.service');
@@ -101,8 +100,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
                 END AS age,
                 p.height_cm, p.weight_kg, p.blood_type,
                 p.body_type, p.joint_issues, p.flexibility, p.stairs_performance, p.exercise_freq,
-                p.walking_habit, p.water_intake, p.sleep_duration, p.sleep_hours, p.checkup_freq,
-                p.meals_per_day, p.post_meal_drowsy, p.dinner_time, p.sweet_intake, p.goal, p.user_goal,
+                p.walking_habit, p.sleep_duration, p.sleep_hours, p.checkup_freq, p.goal, p.user_goal,
                 COALESCE(p.raw_profile->'medications', '[]'::jsonb) AS declared_medications` : '';
   const [profile, bloodPressure, glucose, medication, symptoms, records, checkins, messages, ivrIntake] =
     await Promise.all([
@@ -122,7 +120,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
         [appUserId]
       ),
       pool.query(
-        `SELECT logs.value, logs.unit, logs.context, logs.meal_tag, common.occurred_at
+        `SELECT logs.value, logs.unit, logs.context, common.occurred_at
            FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common JOIN glucose_logs logs ON logs.log_id = common.id
           WHERE common.user_id = $1 ORDER BY common.occurred_at DESC LIMIT 30`,
         [appUserId]
@@ -171,9 +169,9 @@ const loadDoctorClinicalContext = async (pool, input) => {
     records.rows
   );
   messages.rows = decryptHealthRows(appUserId, 'doctor_task_messages', ['content'], messages.rows);
-  const timelineMarkdown = patientSummary
-    ? (await buildHealthTimeline(pool, appUserId, { forConsultation: true })).markdown
-    : await rebuildPatientHealthTimeline(pool, appUserId);
+  const { markdown: timelineMarkdown } = await buildHealthTimeline(pool, appUserId, {
+    forConsultation: patientSummary, forDoctor: true,
+  });
   const conversation = clinicalConversation({
     conversation: messages.rows.filter((message) => !patientSummary || message.sender_ref !== 'doctor-ivr-worker').map((message) => ({
       id: String(message.id),
@@ -201,9 +199,7 @@ const loadDoctorClinicalContext = async (pool, input) => {
     : null;
   if (initialPatientStatement && conversation[0]?.message !== initialPatientStatement.message)
     conversation.unshift(initialPatientStatement);
-  const attachment = openSharedCheckin(appUserId, task.rows[0].checkin_attachment);
-  // The longitudinal timeline is already supplied separately for the copilot.
-  if (attachment) delete attachment.health_timeline;
+  const attachment = openSharedCheckin(appUserId, task.rows[0].checkin_attachment, false);
   const context = {
     ...(attachment ? { shared_checkin: attachment } : {}),
     profile: profile.rows[0] || {},

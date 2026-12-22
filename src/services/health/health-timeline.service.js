@@ -1,5 +1,5 @@
 'use strict';
-const { activeLogTypeFilter } = require('../../config/logging-availability');
+const { activeLogTypeFilter, foodAndWaterLoggingEnabled } = require('../../config/logging-availability');
 const { encryptHealthField, decryptHealthRows } = require('../../security/health-field-encryption');
 
 const escapeMarkdown = (value) =>
@@ -42,7 +42,51 @@ const stripCheckinAssessments = (markdown) =>
     )
     .join('');
 
-const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {}) => {
+// Old attachments contain the original rendered timeline. Project it when
+// opening it for Doctor, without rewriting the patient's stored snapshot.
+function projectDoctorHealthTimeline(markdown) {
+  const lifestylePrefix = '- Lifestyle and goals: ';
+  const lifestyleKeys = ['goal', 'exercise_freq', 'walking_habit', 'sleep_hours', 'checkup_freq'];
+  let heading = '';
+  return stripCheckinAssessments(markdown).split(/\r?\n/u).flatMap((line) => {
+    if (line.startsWith('## ')) {
+      heading = line.slice(3);
+    } else if (heading === 'Patient profile and declared health information' && line.startsWith(lifestylePrefix)) {
+      try {
+        const fields = JSON.parse(line.slice(lifestylePrefix.length).replace(/\\([\\|])/gu, '$1'));
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return [];
+        return [lifestylePrefix + escapeMarkdown(JSON.stringify(
+          Object.fromEntries(lifestyleKeys.filter(key => Object.hasOwn(fields, key)).map(key => [key, fields[key]]))
+        ))];
+      } catch {
+        return [];
+      }
+    } else if (heading === 'Health measurements and symptom logs' && line.startsWith('- ') && line !== '- No health logs recorded.') {
+      const separator = line.indexOf(': ');
+      if (separator === -1 || !/^(?:blood pressure|glucose|medication|insulin|symptom) /u.test(line.slice(separator + 2))) {
+        return [];
+      }
+      const metadataStart = line.slice(separator + 2).search(/; (?:note|metadata) /u);
+      if (metadataStart !== -1 && !line.slice(separator + 2).startsWith('symptom ')) {
+        return [line.slice(0, separator + 2 + metadataStart)];
+      }
+    }
+    return [line];
+  }).join('\n');
+}
+
+const buildHealthTimeline = async (
+  pool,
+  userId,
+  { forConsultation = false, forDoctor = false } = {}
+) => {
+  const sharingWithDoctor = forConsultation || forDoctor;
+  const includeFoodAndWater = foodAndWaterLoggingEnabled && !sharingWithDoctor;
+  const logTypeFilter = forConsultation
+    ? "log_type IN ('bp', 'blood_pressure', 'glucose', 'medication', 'insulin')"
+    : forDoctor
+      ? "log_type NOT IN ('weight', 'water', 'meal')"
+      : activeLogTypeFilter;
   const [
     profileResult,
     checkinResult,
@@ -78,11 +122,10 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
               bp.systolic, bp.diastolic, bp.pulse,
               glucose.value AS glucose_value, glucose.unit AS glucose_unit,
               medication.med_name, medication.dose_text, medication.frequency_text,
-              water.volume_ml,
-              meal.calories_kcal, meal.carbs_g, meal.protein_g, meal.fat_g, meal.meal_text,
+              ${includeFoodAndWater ? 'water.volume_ml, meal.calories_kcal, meal.meal_text,' : ''}
               insulin.insulin_type, insulin.dose_units, insulin.unit AS insulin_unit,
               insulin.timing, insulin.injection_site
-         FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) common
+         FROM (SELECT * FROM logs_common WHERE ${logTypeFilter}) common
          -- Each detail has one row per log. Keep the lookups scoped to the selected log IDs.
          LEFT JOIN LATERAL (
            SELECT systolic, diastolic, pulse FROM blood_pressure_logs WHERE log_id = common.id LIMIT 1
@@ -93,19 +136,19 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
          LEFT JOIN LATERAL (
            SELECT med_name, dose_text, frequency_text FROM medication_logs WHERE log_id = common.id LIMIT 1
          ) medication ON TRUE
+         ${includeFoodAndWater ? `
          LEFT JOIN LATERAL (
            SELECT volume_ml FROM water_logs WHERE log_id = common.id LIMIT 1
          ) water ON TRUE
          LEFT JOIN LATERAL (
-           SELECT calories_kcal, carbs_g, protein_g, fat_g, meal_text FROM meal_logs WHERE log_id = common.id LIMIT 1
-         ) meal ON TRUE
+           SELECT calories_kcal, meal_text FROM meal_logs WHERE log_id = common.id LIMIT 1
+         ) meal ON TRUE` : ''}
          LEFT JOIN LATERAL (
            SELECT insulin_type, dose_units, unit, timing, injection_site FROM insulin_logs WHERE log_id = common.id LIMIT 1
          ) insulin ON TRUE
         WHERE common.user_id = $1
-          AND (NOT $2::boolean OR common.log_type IN ('bp', 'blood_pressure', 'glucose', 'medication', 'water', 'meal', 'insulin'))
         ORDER BY common.occurred_at ASC, common.id ASC`,
-      [userId, forConsultation]
+      [userId, sharingWithDoctor]
     ),
     pool.query(
       `SELECT symptom_name, severity, occurred_date, created_at
@@ -174,7 +217,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
         exercise_freq: profile.exercise_freq,
         walking_habit: profile.walking_habit,
         sleep_hours: profile.sleep_hours || profile.sleep_duration,
-        water_intake: profile.water_intake,
+        ...(!sharingWithDoctor && { water_intake: profile.water_intake }),
         checkup_freq: profile.checkup_freq,
       })
     )}`,
@@ -233,7 +276,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
       values.push(
         `insulin ${log.insulin_type || ''} ${log.dose_units}${log.insulin_unit || ' U'}${log.timing ? `, ${log.timing}` : ''}`
       );
-    if (!forConsultation) {
+    if (!sharingWithDoctor) {
       if (log.note) values.push(`note ${log.note}`);
       if (log.metadata && Object.keys(log.metadata).length)
         values.push(`metadata ${JSON.stringify(log.metadata)}`);
@@ -294,4 +337,4 @@ const rebuildPatientHealthTimeline = async (pool, userId) => {
   return markdown;
 };
 
-module.exports = { buildHealthTimeline, rebuildPatientHealthTimeline, stripCheckinAssessments };
+module.exports = { buildHealthTimeline, rebuildPatientHealthTimeline, stripCheckinAssessments, projectDoctorHealthTimeline };

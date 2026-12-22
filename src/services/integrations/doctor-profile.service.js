@@ -261,7 +261,7 @@ const loadPatientProfile = async (pool, req) => {
       [appUserId, before]
     ),
     pool.query(
-      `SELECT common.occurred_at, logs.value, logs.unit, logs.context, logs.meal_tag
+      `SELECT common.occurred_at, logs.value, logs.unit, logs.context
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
          JOIN glucose_logs logs ON logs.log_id = common.id
         WHERE common.user_id = $1

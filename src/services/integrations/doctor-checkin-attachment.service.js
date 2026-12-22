@@ -2,7 +2,7 @@
 
 const { isUnknown, affirmativeParts } = require('../../core/checkin/triage-facts');
 const { isCompletedCheckinResult, phaseIdOf } = require('../checkin/checkin-cancellation.service');
-const { stripCheckinAssessments } = require('../health/health-timeline.service');
+const { projectDoctorHealthTimeline } = require('../health/health-timeline.service');
 const { checkinSectionForStep } = require('./doctor-checkin-form');
 const {
   decryptHealthField,
@@ -40,7 +40,7 @@ function openSharedCheckin(userId, stored, includeHealthTimeline = true) {
     answers,
     // Older Doctor pages read the array even when no symptom summary is shared.
     symptoms: [],
-    ...(includeHealthTimeline && health_timeline && { health_timeline: stripCheckinAssessments(health_timeline) }),
+    ...(includeHealthTimeline && health_timeline && { health_timeline: projectDoctorHealthTimeline(health_timeline) }),
   };
 }
 

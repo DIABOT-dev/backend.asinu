@@ -17,6 +17,7 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
     const secret = 'fixture-checkin-integration';
     const phase = 'fixture-initial';
     beforeAll(() => {
+      process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
       process.env.DOCTOR_TASKS_URL = 'http://doctor.invalid/tasks';
       process.env.DOCTOR_ASINU_INTEGRATION_SECRET = secret;
       process.env.DOCTOR_ALLOWED_TENANT_IDS = 'clinic-demo';
@@ -240,6 +241,21 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
                  now() - interval '3 hours',now() - interval '2 hours',now() - interval '1 hour')`,
         [userId, checkin.checkin_id]
       );
+      await client.query("UPDATE user_onboarding_profiles SET water_intake='Private water habit', meals_per_day='Private meal habit' WHERE user_id=$1", [userId]);
+      const privateRows = await client.query(
+        "INSERT INTO logs_common(user_id,log_type,occurred_at) VALUES ($1,'water',now()),($1,'meal',now()),($1,'glucose',now()) RETURNING id,log_type",
+        [userId]
+      );
+      const byType = Object.fromEntries(privateRows.rows.map(({ id, log_type }) => [log_type, id]));
+      await client.query('INSERT INTO water_logs(log_id,volume_ml) VALUES($1,427)', [byType.water]);
+      await client.query("INSERT INTO meal_logs(log_id,meal_text) VALUES($1,'Private meal entry')", [byType.meal]);
+      await client.query("INSERT INTO glucose_logs(log_id,value,context,meal_tag) VALUES($1,109,'post_meal','Private meal tag')", [byType.glucose]);
+      await client.query("UPDATE logs_common SET note='Private meal note' WHERE id=$1", [byType.glucose]);
+      const { buildHealthTimeline } = require('../src/services/health/health-timeline.service');
+      const patientTimeline = (await buildHealthTimeline(pool, userId)).markdown;
+      expect(patientTimeline).toMatch(/water 427 ml/);
+      expect(patientTimeline).toContain('Private meal entry');
+      expect(patientTimeline).toContain('Private meal note');
       expect(await requestTask(pool, userId, valid)).toMatchObject({ kind: 'CREATED' });
       await client.query(
         "UPDATE health_checkins SET triage_summary='Changed', triage_state='{}' WHERE id=$1",
@@ -302,6 +318,10 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
         health_timeline: expect.stringContaining('Fixture condition'),
       });
       expect(result.medical_conditions).toEqual(['Fixture condition']);
+      expect(result.shared_checkin.health_timeline).toContain('glucose 109.00 mg/dL');
+      expect(result.vitals.glucose[0]).toMatchObject({ context: 'post_meal' });
+      expect(result.vitals.glucose[0]).not.toHaveProperty('meal_tag');
+      expect(result.shared_checkin.health_timeline).not.toMatch(/water_intake|Private (?:water|meal)|427 ml/);
       expect(result.shared_checkin).not.toHaveProperty('conclusion');
       expect(result.shared_checkin).not.toHaveProperty('severity');
       expect(result.shared_checkin.health_timeline).not.toMatch(/Fixture conclusion|Earlier same-day result|^- (Summary|Severity):/m);
@@ -316,6 +336,15 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
         health_timeline: [
           '## Check-in 2026-12-02', '- Summary: Legacy assessment', '- Severity: high',
           '- Answers:', '  - Summary: Patient’s own words',
+          '## Patient profile and declared health information',
+          '- Lifestyle and goals: {"walk":"old format","water_intake":"Private water habit","meals_per_day":"Private meal habit","walking_habit":"every day"}',
+          '## Health measurements and symptom logs',
+          '- Tue Dec 22 2026 16:18:00 GMT+0700: water 427 ml',
+          '- Tue Dec 22 2026 16:19:00 GMT+0700: meal Private meal entry',
+          '- Tue Dec 22 2026 16:20:00 GMT+0700: metadata {"food":"Private meal metadata"}',
+          '- Tue Dec 22 2026 16:21:00 GMT+0700: glucose 109.00 mg/dL; note Private meal note',
+          '## Consultation conversation timeline',
+          '- 2026-12-22T09:00:00Z | task fixture | Patient: Tôi đã uống nước trước khi đo.',
         ].join('\n'),
       };
       await client.query('UPDATE doctor_task_outbox SET checkin_attachment=$2 WHERE event_id=$1', [
@@ -327,13 +356,21 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       });
       expect(legacy.shared_checkin.answers).toEqual(result.shared_checkin.answers);
       expect(legacy.shared_checkin.health_timeline).toContain('Summary: Patient’s own words');
-      expect(JSON.stringify(legacy.shared_checkin)).not.toMatch(/Legacy|Severity:/);
+      expect(legacy.shared_checkin.health_timeline).toContain('glucose 109.00 mg/dL');
+      expect(legacy.shared_checkin.health_timeline).toContain('walking_habit');
+      expect(legacy.shared_checkin.health_timeline).toContain('Tôi đã uống nước trước khi đo.');
+      expect(JSON.stringify(legacy.shared_checkin)).not.toMatch(/Legacy|Severity:|water_intake|meals_per_day|427 ml|Private (?:water|meal)/);
 
       const { loadDoctorClinicalContext } = require('../src/services/integrations/doctor-context.service');
       const context = await loadDoctorClinicalContext(pool, body);
       expect(context.shared_checkin.answers).toEqual(result.shared_checkin.answers);
       expect(context.health_timeline_markdown).not.toMatch(/^- (Summary|Severity):/m);
-      expect(JSON.stringify(context)).not.toMatch(/Legacy conclusion|triage_summary|triage_severity/);
+      expect(JSON.stringify(context)).not.toMatch(/Legacy conclusion|triage_summary|triage_severity|427 ml|Private (?:water|meal)/);
+      expect(context.health_timeline_markdown).toContain('glucose 109.00 mg/dL');
+      expect(context.glucose).toEqual(expect.arrayContaining([expect.objectContaining({ context: 'post_meal' })]));
+      const summary = await loadDoctorClinicalContext(pool, { ...body, touchpoint: 'patient_summary' });
+      expect(summary.health_timeline_markdown).toContain('glucose 109.00 mg/dL');
+      expect(JSON.stringify(summary)).not.toMatch(/water_intake|meals_per_day|427 ml|Private (?:water|meal)/);
     });
 
     test('recovers the original topic for an older matching snapshot', async () => {

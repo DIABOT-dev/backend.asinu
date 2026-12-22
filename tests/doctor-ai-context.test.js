@@ -1,7 +1,3 @@
-jest.mock('../src/services/health/health-timeline.service', () => ({
-  ...jest.requireActual('../src/services/health/health-timeline.service'),
-  rebuildPatientHealthTimeline: jest.fn().mockResolvedValue('Synthetic health timeline'),
-}));
 jest.mock('../src/security/health-field-encryption', () => ({
   decryptHealthRows: jest.fn((_userId, _table, _fields, rows) => rows),
 }));
@@ -41,7 +37,7 @@ const fixturePool = (messages, summary = '', intake = {}) => ({
       return {
         rows: [{ app_user_id: '42', summary, created_at: '2026-10-20T00:00:00Z', ...intake }],
       };
-    if (sql.includes('FROM doctor_task_messages')) {
+    if (sql.includes('FROM doctor_task_messages') && params.length === 3) {
       expect(params).toEqual(['fixture-clinic', 'fixture-task', '42']);
       const limit = Number(sql.match(/LIMIT (\d+)/)?.[1] || messages.length);
       const eligible = sql.includes("'doctor-sla-worker'")
@@ -122,14 +118,17 @@ test('a health overview uses current birth information and typed observations, n
           birth_year_from_date: 1991,
           date_of_birth: '1991-10-20',
           updated_at: profileUpdatedAt,
+          water_intake: 'Private profile water entry',
         }] };
       }
       expect(sql).toContain('COALESCE(EXTRACT(YEAR FROM p.date_of_birth)::int, p.birth_year)');
+      expect(sql).not.toMatch(/water_intake|meals_per_day|dinner_time|sweet_intake|post_meal_drowsy/);
       return { rows: [{ birth_year: 1991, age: 35 }] };
     }
     if (sql.includes('common.log_type, common.source')) {
       expect(params).toEqual(['42', true]);
-      expect(sql).toContain("common.log_type IN ('bp', 'blood_pressure', 'glucose'");
+      expect(sql).toContain("log_type IN ('bp', 'blood_pressure', 'glucose', 'medication', 'insulin')");
+      expect(sql).not.toMatch(/water_logs|meal_logs/);
       return { rows: [{
         occurred_at: '2026-12-04T02:00:00Z',
         systolic,
@@ -144,7 +143,7 @@ test('a health overview uses current birth information and typed observations, n
   const context = await loadDoctorClinicalContext(pool, request);
   expect(context.profile.birth_year).toBe(1991);
   expect(context.health_timeline_markdown).toContain('blood pressure 125/80');
-  expect(context.health_timeline_markdown).not.toMatch(/2003|1991-10-20|PROFILE_EDIT|Profile updated at/);
+  expect(context.health_timeline_markdown).not.toMatch(/2003|1991-10-20|PROFILE_EDIT|Profile updated at|Private profile water entry/);
   expect(pool.query.mock.calls.some(([sql]) => sql.includes('FROM doctor_patient_files'))).toBe(false);
   expect(context.missing_data.join(' ')).not.toContain('giới tính');
   profileUpdatedAt = '2026-12-04T09:00:00Z';
