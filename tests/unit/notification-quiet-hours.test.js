@@ -90,7 +90,7 @@ describe('notification quiet hours, 22:00 to 06:00', () => {
     }
   });
   test('user-selected evening reminder is delivered at night and its spaced retry stays eligible', () => {
-    const reminder = { type: 'reminder_evening_summary', created_at: at('23:15:20') };
+    const reminder = { type: 'reminder_medication_evening', created_at: at('23:15:20') };
     const preferences = { reminders_enabled: true, evening_time: '23:15' };
     expect(hold(reminder, preferences, '23:15:20')).toBeNull();
     expect(hold(reminder, preferences, '23:20:00')).toBeNull();
@@ -98,12 +98,14 @@ describe('notification quiet hours, 22:00 to 06:00', () => {
       getQuietHoursHoldUntil(reminder, preferences, null, new Date('2026-10-08T00:05:00+07:00'))
     ).toBeNull();
   });
-  test('explicit morning and afternoon time selections also support night hours', () => {
+  test('previous routine reminder times cannot override quiet hours', () => {
     for (const [type, slot, time] of [
       ['reminder_morning_summary', 'morning', '05:30'],
       ['reminder_afternoon', 'afternoon', '00:15'],
+      ['reminder_evening_summary', 'evening', '23:15'],
     ]) {
       const reference = at(`${time}:10`);
+      const nextMorning = Number(time.slice(0, 2)) >= 22 ? new Date('2026-10-08T06:00:00+07:00') : at('06:00:00');
       expect(
         getQuietHoursHoldUntil(
           { type, created_at: reference },
@@ -111,7 +113,7 @@ describe('notification quiet hours, 22:00 to 06:00', () => {
           null,
           reference
         )
-      ).toBeNull();
+      ).toEqual(nextMorning);
     }
   });
   test('inferred schedules and global opt-in do not count as an explicit night configuration', () => {

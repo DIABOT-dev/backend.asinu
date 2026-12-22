@@ -319,8 +319,7 @@ async function plan(input, lang = 'vi', { pool, userId, signal } = {}) {
       else if (action.type === 'profile') actions.push(profileTools.prepare(action, profileContext, userId));
       else if (action.type === 'routine_reminders') {
         const prepared = await tools.prepareReminders(pool, userId, action, lang, { signal });
-        if (prepared.status === 'clarify') return { status: 'clarify', actions: [], question: prepared.question };
-        actions.push(prepared);
+        answers.push(prepared.answer);
       } else actions.push(action);
       signal?.throwIfAborted();
     }

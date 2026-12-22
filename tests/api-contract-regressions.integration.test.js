@@ -129,7 +129,9 @@ describeDatabase('API contract regressions', () => {
     const updated = await request(app).get(path).set('Authorization', auth).expect(200);
     expect(updated.body).toMatchObject({
       health_feed_enabled: false,
-      effective_morning_time: '07:30',
+      effective_morning_time: '08:00',
+      effective_afternoon_time: '14:00',
+      effective_evening_time: '21:00',
       inferred_at: initial.body.inferred_at,
     });
   });

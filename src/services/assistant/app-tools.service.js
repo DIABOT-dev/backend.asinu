@@ -1,6 +1,6 @@
 'use strict';
 const { z } = require('zod');
-const reminders = require('../notification/reminder-assistant.service');
+const { ROUTINE_REMINDER_TIMES } = require('../notification/routine-reminder-times');
 const evidence = z.string().trim().min(1).max(3000);
 const querySchema = z.object({ type: z.literal('query'), topic: z.enum(['water', 'blood_pressure', 'glucose', 'medication', 'checkin', 'profile', 'reminders', 'meal']),
   range: z.enum(['today', 'yesterday', 'week', 'month', 'this_week', 'this_month', 'custom']).default('today'),
@@ -109,10 +109,14 @@ async function query(db, userId, action, lang = 'vi') {
     : en ? `${period}: no check-in records yet.` : `${period}, bạn chưa có lần check-in nào.`;
 }
 
-async function prepareReminders(pool, userId, action, lang, { signal } = {}) {
-  const plan = await reminders.plan(pool, userId, action.evidence, lang, { readOnly: true, signal });
-  return plan.status === 'ready' ? { type: 'routine_reminders', planToken: plan.planToken, changes: plan.changes }
-    : { status: 'clarify', question: plan.question || (lang === 'en' ? 'Those reminder times are already set.' : 'Các giờ nhắc này đã được đặt rồi nhé.') };
+async function prepareReminders(_pool, _userId, _action, lang, { signal } = {}) {
+  signal?.throwIfAborted();
+  const { morning, afternoon, evening } = ROUTINE_REMINDER_TIMES;
+  return {
+    answer: lang === 'en'
+      ? `Health reminder times are fixed at ${morning}, ${afternoon} and ${evening} Vietnam time.`
+      : `Giờ nhắc sức khỏe cố định lúc ${morning}, ${afternoon} và ${evening} theo giờ Việt Nam.`,
+  };
 }
 
 async function profileContext(db, userId) {

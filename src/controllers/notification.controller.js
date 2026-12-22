@@ -263,12 +263,7 @@ async function updateNotificationPreferences(pool, req, res) {
 
   try {
     await updatePreferences(pool, req.user.id, {
-      morning_hour: morning_hour ?? null,
-      evening_hour: evening_hour ?? null,
       water_hour: water_hour ?? null,
-      morning_time,
-      afternoon_time,
-      evening_time,
       reminders_enabled: reminders_enabled !== undefined ? Boolean(reminders_enabled) : undefined,
       health_feed_enabled:
         health_feed_enabled !== undefined ? Boolean(health_feed_enabled) : undefined,

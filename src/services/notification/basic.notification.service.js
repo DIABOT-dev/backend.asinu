@@ -1,12 +1,10 @@
 async function isV21MedicationUser(db,userId) { try { return !!(await db.query("SELECT v21_allowed($1,'medication') enabled",[userId])).rows[0]?.enabled; } catch(e) { if(e.code==='42883'||e.code==='42P01')return false;throw e; } }
 /**
- * Basic Notification Service — rule-based notifications with HH:MM support
+ * Basic Notification Service — rule-based notifications
  *
  * 3 time slots: morning / afternoon / evening
  * Personalized: name, symptoms, conditions
- * HH:MM matching: uses morning_time/afternoon_time/evening_time with hour fallback
- *
- * Called by cron every hour. Each function filters users by their effective hour.
+ * Routine reminders use shared Vietnam-time slots.
  */
 
 const { reserveNotification, deliverNotification } = require('./notification-dispatch.service');
@@ -22,6 +20,7 @@ const logger = require('../../lib/logger');
 const { t } = require('../../i18n');
 const { isQuietHour } = require('./notification-quiet-hours.policy');
 const { areHealthMetricRemindersEnabled } = require('./health-metric-reminders.policy');
+const { ROUTINE_REMINDER_HOURS } = require('./routine-reminder-times');
 
 const TZ = 'Asia/Ho_Chi_Minh';
 
@@ -64,26 +63,15 @@ const TYPE_PRIORITY = {
   doctor_message: 'high',
 };
 
-// ─── Exact HH:MM match helpers ────────────────────────────────────
-// Matches both hour AND minute so notifications fire at the exact configured time.
-// When no time is set (NULL), falls back to default HH:00.
+// Streak notices keep their existing timing.
 const safeTime = (field) =>
   `(CASE WHEN ${field} IS NOT NULL
           AND BTRIM(${field}::text) ~ '^(0[0-9]|1[0-9]|2[0-3]):[0-5][0-9](:[0-5][0-9])?$'
          THEN ${field}::time END)`;
 
-const morningMatch = (defH = 8, explicitOnly = false) => `
+const morningMatch = (defH = 8) => `
   COALESCE(EXTRACT(HOUR   FROM ${safeTime('np.morning_time')})::int, np.morning_hour, np.inferred_morning_hour, ${defH}) = $1
-  AND COALESCE(EXTRACT(MINUTE FROM ${safeTime('np.morning_time')})::int, 0) = $2
-  ${explicitOnly ? `AND (${safeTime('np.morning_time')} IS NOT NULL OR np.morning_hour IS NOT NULL)` : ''}`;
-const afternoonMatch = (defH = 14, explicitOnly = false) => `
-  COALESCE(EXTRACT(HOUR   FROM ${safeTime('np.afternoon_time')})::int, EXTRACT(HOUR   FROM ${safeTime('np.inferred_afternoon_time')})::int, ${defH}) = $1
-  AND COALESCE(EXTRACT(MINUTE FROM ${safeTime('np.afternoon_time')})::int, EXTRACT(MINUTE FROM ${safeTime('np.inferred_afternoon_time')})::int, 0) = $2
-  ${explicitOnly ? `AND ${safeTime('np.afternoon_time')} IS NOT NULL` : ''}`;
-const eveningMatch = (defH = 21, explicitOnly = false) => `
-  COALESCE(EXTRACT(HOUR   FROM ${safeTime('np.evening_time')})::int, np.evening_hour, np.inferred_evening_hour, ${defH}) = $1
-  AND COALESCE(EXTRACT(MINUTE FROM ${safeTime('np.evening_time')})::int, 0) = $2
-  ${explicitOnly ? `AND (${safeTime('np.evening_time')} IS NOT NULL OR np.evening_hour IS NOT NULL)` : ''}`;
+  AND COALESCE(EXTRACT(MINUTE FROM ${safeTime('np.morning_time')})::int, 0) = $2`;
 const remindersEnabled = () => `COALESCE(np.reminders_enabled, false) = true`;
 
 function nowVN() {
@@ -230,10 +218,11 @@ const _NO_LOG_TODAY = (logType = null) =>
 
 // ─── 1. Morning summary (merged: log + glucose + bp + medication) ──
 
-async function runMorningSummary(pool, hour, minute, explicitOnly = false) {
+async function runMorningSummary(pool, hour, minute) {
   if (!areHealthMetricRemindersEnabled())
     return { type: 'morning_summary', total: 0, sent: 0, paused: true };
-  // Query all users whose morning time matches, not yet sent today
+  if (hour !== ROUTINE_REMINDER_HOURS.morning || minute !== 0)
+    return { type: 'morning_summary', total: 0, sent: 0 };
   const { rows } = await pool.query(
     `
     SELECT u.id, u.push_token,
@@ -273,14 +262,12 @@ async function runMorningSummary(pool, hour, minute, explicitOnly = false) {
       AND u.deleted_at IS NULL
       AND uop.onboarding_completed_at IS NOT NULL
       AND ${remindersEnabled()}
-      AND ${morningMatch(8, explicitOnly)}
       AND NOT EXISTS (
         SELECT 1 FROM notifications n
         WHERE n.user_id = u.id AND n.type = 'reminder_morning_summary'
           AND DATE(n.created_at AT TIME ZONE '${TZ}') = DATE(NOW() AT TIME ZONE '${TZ}')
       )
-  `,
-    [hour, minute]
+  `
   );
 
   let sent = 0;
@@ -357,18 +344,18 @@ async function runMorningSummary(pool, hour, minute, explicitOnly = false) {
   return { type: 'morning_summary', total: rows.length, sent };
 }
 
-// ─── 2. Afternoon reminder (NEW — uses afternoon_time) ───────────
+// ─── 2. Afternoon reminder ───────────────────────────────────────
 
-async function runAfternoon(pool, hour, minute, explicitOnly = false) {
+async function runAfternoon(pool, hour, minute) {
   if (!areHealthMetricRemindersEnabled())
     return { type: 'afternoon', total: 0, sent: 0, paused: true };
+  if (hour !== ROUTINE_REMINDER_HOURS.afternoon || minute !== 0)
+    return { type: 'afternoon', total: 0, sent: 0 };
   const { rows } = await pool.query(
     `
     ${USER_SELECT}
-    AND ${afternoonMatch(14, explicitOnly)}
     ${NOT_SENT_TODAY('reminder_afternoon')}
-  `,
-    [hour, minute]
+  `
   );
 
   let sent = 0;
@@ -413,9 +400,11 @@ async function runAfternoon(pool, hour, minute, explicitOnly = false) {
 
 // ─── 3. Evening summary (merged: log + medication) ────────────────
 
-async function runEveningSummary(pool, hour, minute, explicitOnly = false) {
+async function runEveningSummary(pool, hour, minute) {
   if (!areHealthMetricRemindersEnabled())
     return { type: 'evening_summary', total: 0, sent: 0, paused: true };
+  if (hour !== ROUTINE_REMINDER_HOURS.evening || minute !== 0)
+    return { type: 'evening_summary', total: 0, sent: 0 };
   const { rows } = await pool.query(
     `
     SELECT u.id, u.push_token,
@@ -442,14 +431,12 @@ async function runEveningSummary(pool, hour, minute, explicitOnly = false) {
       AND u.deleted_at IS NULL
       AND uop.onboarding_completed_at IS NOT NULL
       AND ${remindersEnabled()}
-      AND ${eveningMatch(21, explicitOnly)}
       AND NOT EXISTS (
         SELECT 1 FROM notifications n
         WHERE n.user_id = u.id AND n.type = 'reminder_evening_summary'
           AND DATE(n.created_at AT TIME ZONE '${TZ}') = DATE(NOW() AT TIME ZONE '${TZ}')
       )
-  `,
-    [hour, minute]
+  `
   );
 
   let sent = 0;
@@ -670,15 +657,13 @@ async function runBasicNotifications(pool, forceHour = null, forceMinute = null)
   };
 
   const isQuietHours = isQuietHour(hour);
-  // Explicitly configured reminders still run overnight. Inferred/default
-  // schedules must not masquerade as permission to wake the user.
   const results = [];
   results.push(
-    await runTask('morning_summary', () => runMorningSummary(pool, hour, minute, isQuietHours))
+    await runTask('morning_summary', () => runMorningSummary(pool, hour, minute))
   );
-  results.push(await runTask('afternoon', () => runAfternoon(pool, hour, minute, isQuietHours)));
+  results.push(await runTask('afternoon', () => runAfternoon(pool, hour, minute)));
   results.push(
-    await runTask('evening_summary', () => runEveningSummary(pool, hour, minute, isQuietHours))
+    await runTask('evening_summary', () => runEveningSummary(pool, hour, minute))
   );
   if (isQuietHours) {
     results.push(

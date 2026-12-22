@@ -5,7 +5,7 @@ const { hasAiConsent } = require('../services/ai/ai-consent.service');
 const { getLang } = require('../i18n');
 
 const messages = {
-  REMINDER_ASSISTANT_DISABLED: ['Chức năng cài giờ bằng lời nói chưa được bật.', 'Reminder assistant is not enabled.'],
+  REMINDER_ASSISTANT_DISABLED: ['Giờ nhắc sức khỏe đã cố định.', 'Health reminder times are fixed.'],
   REMINDER_ASSISTANT_INVALID_TEXT: ['Bạn nhập yêu cầu đổi giờ nhắc, tối đa 6.000 ký tự nhé.', 'Enter a reminder request of up to 6,000 characters.'],
   REMINDER_ASSISTANT_REMINDERS_OFF: ['Bạn bật nhắc nhở trước khi đổi giờ nhé.', 'Turn on reminders before changing their times.'],
   REMINDER_ASSISTANT_EXPIRED: ['Yêu cầu đã hết hạn. Bạn gửi lại để Asinu kiểm tra giờ hiện tại nhé.', 'This request expired. Send it again to check the current times.'],

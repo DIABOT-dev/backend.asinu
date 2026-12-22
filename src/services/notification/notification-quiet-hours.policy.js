@@ -5,17 +5,9 @@ const QUIET_START_HOUR = 22;
 const QUIET_END_HOUR = 6;
 const REMINDER_SLOTS = {
   morning_checkin: ['morning'],
-  reminder_morning: ['morning'],
-  reminder_morning_summary: ['morning'],
-  reminder_log_morning: ['morning'],
   reminder_medication_morning: ['morning'],
-  reminder_afternoon: ['afternoon'],
   evening_checkin: ['evening'],
-  reminder_evening_summary: ['evening'],
-  reminder_log_evening: ['evening'],
   reminder_medication_evening: ['evening'],
-  reminder_glucose: ['morning', 'afternoon', 'evening'],
-  reminder_bp: ['morning', 'afternoon', 'evening'],
   reminder_medication: ['morning', 'afternoon', 'evening'],
 };
 

@@ -25,8 +25,33 @@ describe('notification preferences', () => {
 
     const [query, values] = writePool.query.mock.calls[0];
     expect(query).toContain('health_feed_enabled');
-    expect(values[8]).toBe(false);
-    expect(values[13]).toBe(true);
+    expect(values[3]).toBe(false);
+    expect(values[5]).toBe(true);
+  });
+
+  test('old accounts read the shared schedule and old clients cannot change it', async () => {
+    const pool = { query: jest.fn().mockResolvedValue({ rows: [{
+      inferred_at: new Date(),
+      morning_hour: 6,
+      morning_time: '06:15',
+      inferred_afternoon_time: '16:30',
+      evening_time: '23:15',
+      reminders_enabled: true,
+    }] }) };
+    await expect(getPreferences(pool, 42)).resolves.toMatchObject({
+      effective_morning_hour: 8,
+      effective_morning_time: '08:00',
+      effective_afternoon_time: '14:00',
+      effective_evening_hour: 21,
+      effective_evening_time: '21:00',
+      reminders_enabled: true,
+    });
+    pool.query.mockClear();
+    await updatePreferences(pool, 42, { morning_time: '07:30', afternoon_time: '15:00' });
+    expect(pool.query).not.toHaveBeenCalled();
+    await updatePreferences(pool, 42, { evening_time: '23:59', reminders_enabled: false });
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('reminders_enabled'), [42, null, false, true, true, false]);
+    expect(pool.query.mock.calls[0][0]).not.toMatch(/morning_time|afternoon_time|evening_time/);
   });
 
   test('keeps Health Feed enabled for users created before the preference existed', async () => {

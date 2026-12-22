@@ -27,7 +27,7 @@ const { hasReachedDailyCap } = require('../../src/services/notification/notifica
 describe('temporarily hidden health measurement notifications', () => {
   const originalFlag = process.env.HEALTH_METRIC_REMINDERS_ENABLED;
   beforeEach(() => {
-    delete process.env.HEALTH_METRIC_REMINDERS_ENABLED;
+    process.env.HEALTH_METRIC_REMINDERS_ENABLED = 'false';
     jest.clearAllMocks();
   });
   afterAll(() => {
@@ -35,10 +35,10 @@ describe('temporarily hidden health measurement notifications', () => {
     else process.env.HEALTH_METRIC_REMINDERS_ENABLED = originalFlag;
   });
 
-  test.each([undefined, '', 'false', '0', 'yes', 'invalid'])(
-    'the pause is the default, even for invalid configuration %s',
+  test.each(['', 'false', '0', 'yes', 'invalid'])(
+    'an explicit pause or invalid configuration %s suppresses reminders',
     (value) => {
-      if (value !== undefined) process.env.HEALTH_METRIC_REMINDERS_ENABLED = value;
+      process.env.HEALTH_METRIC_REMINDERS_ENABLED = value;
       expect(areHealthMetricRemindersEnabled()).toBe(false);
       expect(getHiddenNotificationTypes()).toEqual(HEALTH_METRIC_REMINDER_TYPES);
     }
@@ -146,8 +146,8 @@ describe('temporarily hidden health measurement notifications', () => {
     expect(types).toContain('reminder_medication');
     for (const type of HEALTH_METRIC_REMINDER_TYPES) expect(types).not.toContain(type);
   });
-  test('the explicit feature switch restores reminders and old inbox visibility', async () => {
-    process.env.HEALTH_METRIC_REMINDERS_ENABLED = ' TRUE ';
+  test('the default enables reminders and inbox visibility', async () => {
+    delete process.env.HEALTH_METRIC_REMINDERS_ENABLED;
     expect(areHealthMetricRemindersEnabled()).toBe(true);
     expect(getHiddenNotificationTypes()).toEqual([]);
     for (const type of HEALTH_METRIC_REMINDER_TYPES)

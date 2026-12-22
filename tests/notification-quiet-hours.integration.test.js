@@ -42,7 +42,7 @@ const {
 } = require('../src/services/notification/notification.service');
 const describeDatabase = process.env.CHECKIN_TEST_DATABASE_URL ? describe : describe.skip;
 
-describeDatabase('quiet hours and configured night reminders (real SQL, fake provider)', () => {
+describeDatabase('quiet hours and routine reminders (real SQL, fake provider)', () => {
   const originalMetricFlag = process.env.HEALTH_METRIC_REMINDERS_ENABLED;
   const pool = new Pool({ connectionString: process.env.CHECKIN_TEST_DATABASE_URL });
   let userId;
@@ -148,9 +148,9 @@ describeDatabase('quiet hours and configured night reminders (real SQL, fake pro
     expect(sendPushNotification).toHaveBeenCalledTimes(1);
     expect(await job(row.notificationId)).toMatchObject({ state: 'SENT', attempts: 1 });
   });
-  test('explicit evening 23:15 reminder can send at night', async () => {
+  test('an existing medication-only notification retains its explicit night setting', async () => {
     await preferences({ evening_time: '23:15' });
-    const row = await reserve('reminder_evening_summary');
+    const row = await reserve('reminder_medication_evening');
     await pool.query('UPDATE notifications SET created_at = $2 WHERE id = $1', [
       row.notificationId,
       new Date('2026-10-07T23:15:00+07:00'),
@@ -175,17 +175,13 @@ describeDatabase('quiet hours and configured night reminders (real SQL, fake pro
     });
     expect(sendPushNotification).not.toHaveBeenCalled();
   });
-  test('changing the configured night time invalidates its queued exception', async () => {
+  test('an old saved evening time cannot exempt a queued routine summary', async () => {
     await preferences({ evening_time: '23:15' });
     const row = await reserve('reminder_evening_summary');
     await pool.query('UPDATE notifications SET created_at = $2 WHERE id = $1', [
       row.notificationId,
       new Date('2026-10-07T23:15:00+07:00'),
     ]);
-    await pool.query(
-      "UPDATE user_notification_preferences SET evening_time = '21:00' WHERE user_id = $1",
-      [userId]
-    );
     expect(await deliverNotification(pool, row.notificationId)).toMatchObject({
       deferred: true,
       reason: 'quiet_hours',
@@ -305,13 +301,13 @@ describeDatabase('quiet hours and configured night reminders (real SQL, fake pro
     expect(sendPushNotification).toHaveBeenCalledTimes(1);
   });
   test.each([
-    ['23:15', 23, 15, 'evening_time', 'reminder_evening_summary', null],
-    ['05:30', 5, 30, 'morning_time', 'reminder_morning_summary', null],
-    ['00:15', 0, 15, 'afternoon_time', 'reminder_afternoon', null],
-    ['23:00 legacy', 23, 0, 'evening_hour', 'reminder_evening_summary', 23],
+    ['23:15', 23, 15, 'evening_time', 'reminder_evening_summary', null, 21],
+    ['05:30', 5, 30, 'morning_time', 'reminder_morning_summary', null, 8],
+    ['00:15', 0, 15, 'afternoon_time', 'reminder_afternoon', null, 14],
+    ['23:00 legacy', 23, 0, 'evening_hour', 'reminder_evening_summary', 23, 21],
   ])(
-    'scheduler creates only explicitly configured %s jobs, not inferred night schedules',
-    async (_label, hour, minute, field, type, legacyHour) => {
+    'the scheduler uses a shared daytime slot instead of a legacy %s night schedule',
+    async (_label, hour, minute, field, type, legacyHour, fixedHour) => {
       const otherId = (
         await pool.query(
           "INSERT INTO users (display_name, push_token) VALUES ('Inferred-only fixture', 'ExpoPushToken[inferred-only-fixture]') RETURNING id"
@@ -346,7 +342,13 @@ describeDatabase('quiet hours and configured night reminders (real SQL, fake pro
             [fixtureIds]
           )
         ).rows
-      ).toEqual([{ user_id: userId, type }]);
+      ).toEqual([]);
+      setClock(`2026-10-07T${String(fixedHour).padStart(2, '0')}:00:00+07:00`);
+      await runBasicNotifications(pool, fixedHour, 0);
+      expect((await pool.query(
+        'SELECT user_id, type FROM notifications WHERE user_id = ANY($1::int[]) AND type = $2 ORDER BY user_id',
+        [[userId, otherId], type]
+      )).rows).toEqual([{ user_id: userId, type }, { user_id: otherId, type }]);
     }
   );
 });

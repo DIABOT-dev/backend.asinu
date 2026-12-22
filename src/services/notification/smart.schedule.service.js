@@ -4,11 +4,11 @@
  * Học từ hành vi thực tế của user (logs_common.occurred_at) để suy ra
  * khung giờ tối ưu cho từng loại thông báo.
  *
- * Effective hour = user-set → inferred → system default
+ * Routine health reminders use the shared system schedule.
  */
 
-const DEFAULTS = { morning: 8, evening: 21, water: 14 };
-const DEFAULT_TIMES = { morning: '08:00', afternoon: '14:00', evening: '21:00' };
+const { ROUTINE_REMINDER_HOURS, ROUTINE_REMINDER_TIMES } = require('./routine-reminder-times');
+const DEFAULTS = { water: ROUTINE_REMINDER_HOURS.afternoon };
 const PREFERENCE_COLUMNS = `morning_hour, evening_hour, water_hour,
   inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
   morning_time, afternoon_time, evening_time,
@@ -142,31 +142,28 @@ async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
     ({ preferences: p } = await inferAndSaveHours(pool, userId));
   }
   return {
-    morning_hour: p.morning_hour ?? null,
-    evening_hour: p.evening_hour ?? null,
+    morning_hour: null,
+    evening_hour: null,
     water_hour: p.water_hour ?? null,
 
-    inferred_morning_hour: p.inferred_morning_hour ?? null,
-    inferred_evening_hour: p.inferred_evening_hour ?? null,
+    inferred_morning_hour: null,
+    inferred_evening_hour: null,
     inferred_water_hour: p.inferred_water_hour ?? null,
     inferred_at: p.inferred_at ?? null,
 
-    // Giờ thực tế sẽ dùng: user-set → inferred → default
-    effective_morning_hour: p.morning_hour ?? p.inferred_morning_hour ?? DEFAULTS.morning,
-    effective_evening_hour: p.evening_hour ?? p.inferred_evening_hour ?? DEFAULTS.evening,
+    effective_morning_hour: ROUTINE_REMINDER_HOURS.morning,
+    effective_evening_hour: ROUTINE_REMINDER_HOURS.evening,
     effective_water_hour: p.water_hour ?? p.inferred_water_hour ?? DEFAULTS.water,
 
-    // HH:MM time strings (new)
-    morning_time: p.morning_time ?? null,
-    afternoon_time: p.afternoon_time ?? null,
-    evening_time: p.evening_time ?? null,
-    inferred_morning_time: p.inferred_morning_time ?? null,
-    inferred_afternoon_time: p.inferred_afternoon_time ?? null,
-    inferred_evening_time: p.inferred_evening_time ?? null,
-    effective_morning_time: p.morning_time ?? p.inferred_morning_time ?? DEFAULT_TIMES.morning,
-    effective_afternoon_time:
-      p.afternoon_time ?? p.inferred_afternoon_time ?? DEFAULT_TIMES.afternoon,
-    effective_evening_time: p.evening_time ?? p.inferred_evening_time ?? DEFAULT_TIMES.evening,
+    morning_time: null,
+    afternoon_time: null,
+    evening_time: null,
+    inferred_morning_time: null,
+    inferred_afternoon_time: null,
+    inferred_evening_time: null,
+    effective_morning_time: ROUTINE_REMINDER_TIMES.morning,
+    effective_afternoon_time: ROUTINE_REMINDER_TIMES.afternoon,
+    effective_evening_time: ROUTINE_REMINDER_TIMES.evening,
 
     reminders_enabled: p.reminders_enabled === true,
     health_feed_enabled: p.health_feed_enabled !== false,
@@ -174,70 +171,36 @@ async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
 }
 
 /**
- * Lưu preferences do user chọn. Truyền null để reset về auto.
+ * Store account preferences. Legacy schedule edits have no effect on the shared schedule.
  */
 async function updatePreferences(
   pool,
   userId,
   {
-    morning_hour,
-    evening_hour,
     water_hour,
     reminders_enabled,
     health_feed_enabled,
-    morning_time,
-    afternoon_time,
-    evening_time,
   }
 ) {
   const hasReminders = reminders_enabled !== undefined;
   const hasHealthFeed = health_feed_enabled !== undefined;
 
-  // Also sync hour from time string for backward compat with cron. Reject
-  // malformed text here as a second line of defence behind the controller.
-  const normalizeTime = (time, name) => {
-    if (time === null || time === undefined) return time;
-    if (typeof time !== 'string' || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-      throw new Error(`Invalid ${name}`);
-    }
-    return time;
-  };
-  const normalizedMorningTime = normalizeTime(morning_time, 'morning_time');
-  const normalizedAfternoonTime = normalizeTime(afternoon_time, 'afternoon_time');
-  const normalizedEveningTime = normalizeTime(evening_time, 'evening_time');
-  const extractHour = (time) => (time ? Number(time.slice(0, 2)) : undefined);
-  const mh = morning_time !== undefined ? extractHour(morning_time) : morning_hour;
-  const eh = evening_time !== undefined ? extractHour(evening_time) : evening_hour;
+  if (!hasReminders && !hasHealthFeed && water_hour == null) return;
 
   await pool.query(
     `INSERT INTO user_notification_preferences
-       (user_id, morning_hour, evening_hour, water_hour,
-        morning_time, afternoon_time, evening_time,
-        reminders_enabled, health_feed_enabled, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+       (user_id, water_hour, reminders_enabled, health_feed_enabled, updated_at)
+     VALUES ($1, $2, $3, $4, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
-       morning_hour      = COALESCE($2, user_notification_preferences.morning_hour),
-       evening_hour      = COALESCE($3, user_notification_preferences.evening_hour),
-       water_hour        = COALESCE($4, user_notification_preferences.water_hour),
-       morning_time      = CASE WHEN $10 THEN $5 ELSE user_notification_preferences.morning_time END,
-       afternoon_time    = CASE WHEN $11 THEN $6 ELSE user_notification_preferences.afternoon_time END,
-       evening_time      = CASE WHEN $12 THEN $7 ELSE user_notification_preferences.evening_time END,
-       reminders_enabled = CASE WHEN $13 THEN $8 ELSE user_notification_preferences.reminders_enabled END,
-       health_feed_enabled = CASE WHEN $14 THEN $9 ELSE user_notification_preferences.health_feed_enabled END,
+       water_hour = COALESCE($2, user_notification_preferences.water_hour),
+       reminders_enabled = CASE WHEN $5 THEN $3 ELSE user_notification_preferences.reminders_enabled END,
+       health_feed_enabled = CASE WHEN $6 THEN $4 ELSE user_notification_preferences.health_feed_enabled END,
        updated_at        = NOW()`,
     [
       userId,
-      mh ?? null,
-      eh ?? null,
       water_hour ?? null,
-      normalizedMorningTime ?? null,
-      normalizedAfternoonTime ?? null,
-      normalizedEveningTime ?? null,
       hasReminders ? reminders_enabled === true : false,
       hasHealthFeed ? health_feed_enabled === true : true,
-      normalizedMorningTime !== undefined,
-      normalizedAfternoonTime !== undefined,
-      normalizedEveningTime !== undefined,
       hasReminders,
       hasHealthFeed,
     ]

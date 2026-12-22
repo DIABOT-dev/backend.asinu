@@ -17,7 +17,7 @@ const metricTypes = new Set(HEALTH_METRIC_REMINDER_TYPES);
 
 function areHealthMetricRemindersEnabled() {
   return (
-    String(process.env.HEALTH_METRIC_REMINDERS_ENABLED || '')
+    String(process.env.HEALTH_METRIC_REMINDERS_ENABLED ?? 'true')
       .trim()
       .toLowerCase() === 'true'
   );

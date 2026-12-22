@@ -183,12 +183,15 @@ test.each(cases.map(value => [value.id, value]))('existing command remains in it
   expect(router.select(request(value.text))).toContain(value.skill);
   profileContext.mockResolvedValue({ name: 'Người thử', chronicDiseases: [], version: 'synthetic:1' });
   const prepared = jest.spyOn(domains, 'prepare').mockImplementation(async (_db, _owner, raw) => ({ action: { ...raw, planToken: 'synthetic-only' } }));
-  jest.spyOn(tools, 'prepareReminders').mockResolvedValue({ type: 'routine_reminders', planToken: 'synthetic-only', changes: [] });
   const {manager} = require('../../src/services/assistant/skills');
   callTextAi.mockResolvedValueOnce({content:JSON.stringify({status:'ready',calls:value.actions.map(action=>manager.callForAction(action))})}).mockResolvedValueOnce({ content: '{"approved":true}' });
   const db = { query: jest.fn(() => { throw Error('Preview must not write'); }) };
   const result = await service.plan(request(value.text), 'vi', { pool: db, userId: 7 });
-  expect(result.status).toBe('ready');
+  if (value.actions.every(action => action.type === 'routine_reminders')) {
+    expect(result).toMatchObject({ status: 'answer', actions: [], answer: expect.stringContaining('08:00') });
+  } else {
+    expect(result.status).toBe('ready');
+  }
   if (value.actions[0].type === 'app_tool') expect(prepared.mock.calls[0][2]).toEqual(value.actions[0]);
   expect(db.query).not.toHaveBeenCalled();
   for (const [options] of callTextAi.mock.calls) {

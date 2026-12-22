@@ -27,6 +27,12 @@ Không ghi hội thoại thật hoặc key vào báo cáo đánh giá.
 
 Backend Node.js/Express cho ứng dụng Asinu - Hỗ trợ theo dõi sức khỏe.
 
+## Tích hợp phòng khám Dr.Asinu
+
+Khi tích hợp EMR ngoại trú, backend cung cấp hồ sơ và chỉ số sức khỏe cần thiết qua API đã phân quyền, kèm nguồn và thời điểm ghi nhận. Liên kết danh tính đã xác minh với mã nội bộ và kiểm tra phạm vi chia sẻ hoặc quyền đại diện trước khi chuyển dữ liệu sang Doctor.
+
+Hệ thống EMR của phòng khám giữ hồ sơ khám đã ký và quản lý dữ liệu gửi ra các cổng liên thông. Backend Asinu trả về cho app đơn thuốc, mã đơn và trạng thái trong phạm vi được phép. Kết quả tiếp nhận của Hệ thống Đơn thuốc Quốc gia và việc hiển thị trên VNeID là hai trạng thái của hai hệ thống. [Yêu cầu EMR, chữ ký và liên thông](https://github.com/Duong-Anh-Duc/asinu-doctor/blob/main/docs/DOCTOR_EMR_REQUIREMENTS.md)
+
 ## Cấu trúc thư mục
 
 ```

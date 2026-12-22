@@ -64,8 +64,10 @@ test.each([
         rows: /AS no_log_today|AS no_evening_log/.test(sql) ? [user] : [],
       })),
     };
-    const result = await runBasicNotifications(pool, 8, 0);
-    expect(result.results.some((entry) => entry.failed)).toBe(false);
+    for (const hour of [8, 21]) {
+      const result = await runBasicNotifications(pool, hour, 0);
+      expect(result.results.some((entry) => entry.failed)).toBe(false);
+    }
     for (const type of ['reminder_morning_summary', 'reminder_evening_summary']) {
       const notification = reserveNotification.mock.calls.find(
         ([, options]) => options.type === type
@@ -84,26 +86,41 @@ test.each([
 );
 
 test.each([22, 23, 0, 5])(
-  'night scheduler at %s only selects explicit reminder slots and safety follow-ups',
+  'night scheduler at %s runs safety follow-ups without scheduling routine reminders',
   async (hour) => {
     jest.clearAllMocks();
     const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
     const result = await runBasicNotifications(pool, hour, 30);
     expect(result.quietHours).toBe(true);
     expect(result.results.some((entry) => entry.failed)).toBe(false);
-    expect(pool.query).toHaveBeenCalledTimes(3);
-    const queries = pool.query.mock.calls.map(([sql]) => sql.replace(/\s+/g, ' '));
-    expect(queries[0]).toContain('IS NOT NULL OR np.morning_hour IS NOT NULL');
-    expect(queries[1]).toContain('THEN np.afternoon_time::time END) IS NOT NULL');
-    expect(queries[2]).toContain('IS NOT NULL OR np.evening_hour IS NOT NULL');
-    expect(
-      pool.query.mock.calls.every(([, values]) => values[0] === hour && values[1] === 30)
-    ).toBe(true);
+    expect(pool.query).not.toHaveBeenCalled();
     expect(runMorningCheckin).not.toHaveBeenCalled();
     expect(runCheckinFollowUps).toHaveBeenCalledTimes(1);
     expect(runAlertConfirmationFollowUps).toHaveBeenCalledTimes(1);
   }
 );
+
+test.each([
+  [8, 0, ['morning_summary']],
+  [8, 15, []],
+  [14, 0, ['afternoon']],
+  [16, 0, []],
+  [21, 0, ['evening_summary']],
+])('runs only the matching routine slot at %s:%s', async (hour, minute, scheduled) => {
+  const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
+  const slots = {
+    morning_summary: /AS no_log_today/,
+    afternoon: /n.type = 'reminder_afternoon'/,
+    evening_summary: /AS no_evening_log/,
+  };
+  await runBasicNotifications(pool, hour, minute);
+  const queries = pool.query.mock.calls.map(([sql]) => sql);
+  expect(Object.keys(slots).filter(slot => queries.some(sql => slots[slot].test(sql)))).toEqual(scheduled);
+  for (const sql of queries.filter(sql => Object.values(slots).some(match => match.test(sql)))) {
+    expect(sql).toContain('reminders_enabled');
+    expect(sql).not.toMatch(/np\.(?:morning|afternoon|evening)_time|np\.inferred_/);
+  }
+});
 
 test('daytime scheduler resumes automatically at 06:00', async () => {
   jest.clearAllMocks();
@@ -118,7 +135,7 @@ test('daytime scheduler resumes automatically at 06:00', async () => {
 test.each([8, 14, 21, 23, 5])(
   'paused measurement reminders do not query profiles or generate scheduled messages at %s',
   async (hour) => {
-    delete process.env.HEALTH_METRIC_REMINDERS_ENABLED;
+    process.env.HEALTH_METRIC_REMINDERS_ENABLED = 'false';
     jest.clearAllMocks();
     const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
     const result = await runBasicNotifications(pool, hour, 0);
@@ -129,7 +146,7 @@ test.each([8, 14, 21, 23, 5])(
     ]);
     expect(
       pool.query.mock.calls.some(([sql]) =>
-        /AS no_log_today|AS no_evening_log|np.afternoon_time/.test(sql)
+        /AS no_log_today|AS no_evening_log|n.type = 'reminder_afternoon'/.test(sql)
       )
     ).toBe(false);
     expect(reserveNotification).not.toHaveBeenCalled();
