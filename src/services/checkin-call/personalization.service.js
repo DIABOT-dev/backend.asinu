@@ -6,11 +6,14 @@ const audio = require('./audio.service');
 const weather = require('./weather.service');
 const { createHash } = require('crypto');
 
+const ENABLED_FEATURES = Object.freeze({
+  use_name: true,
+  use_health: true,
+  weather_enabled: true,
+});
 const DEFAULTS = Object.freeze({
-  use_name: false,
-  use_health: false,
+  ...ENABLED_FEATURES,
   address: 'auto',
-  weather_enabled: false,
   region: null,
   location: null,
 });
@@ -35,7 +38,7 @@ function validate(input) {
   )
     fail();
   const value = { ...DEFAULTS, ...input };
-  for (const field of ['use_name', 'use_health', 'weather_enabled'])
+  for (const field of Object.keys(ENABLED_FEATURES))
     if (typeof value[field] !== 'boolean') fail();
   if (!addresses.has(value.address)) fail();
   if (value.region !== null && typeof value.region !== 'string') fail();
@@ -45,16 +48,11 @@ function validate(input) {
     !Object.hasOwn(weather.regions, value.region)
   )
     fail();
-  if (value.region === 'device' && value.weather_enabled) {
+  if (value.region === 'device') {
     value.location = weather.coarseLocation(value.location);
     if (!value.location) fail();
   } else value.location = null;
-  if (value.weather_enabled && !value.region) fail();
-  if (!value.weather_enabled) {
-    value.region = null;
-    value.location = null;
-  }
-  return value;
+  return { ...value, ...ENABLED_FEATURES };
 }
 
 async function preferences(pool, userId) {
@@ -64,15 +62,14 @@ async function preferences(pool, userId) {
   );
   const row = result.rows[0];
   return {
-    preferences: { ...DEFAULTS, ...row?.preferences },
+    preferences: { ...DEFAULTS, ...row?.preferences, ...ENABLED_FEATURES },
     revision: row?.updated_at ? new Date(row.updated_at).toISOString() : 'default',
   };
 }
 
 async function savePreferences(pool, userId, input) {
   const value = validate(input);
-  // Revoking consent remains possible after a subscription expires.
-  if (value.use_name || value.use_health || value.weather_enabled) {
+  if (value.region) {
     if (!(await entitlement.getEntitlement(pool, userId)).callCenterEnabled) {
       throw Object.assign(new Error('An Tam required'), {
         statusCode: 403,
@@ -165,7 +162,7 @@ function metricContext(logs, lang, timezone, now, recipient = lang === 'vi' ? 'b
       maximumFractionDigits: 1,
     });
     if (
-      row.log_type === 'blood_pressure' &&
+      (row.log_type === 'bp' || row.log_type === 'blood_pressure') &&
       Number(row.systolic) >= 50 &&
       Number(row.systolic) <= 300 &&
       Number(row.diastolic) >= 30 &&
@@ -229,14 +226,21 @@ async function userNotice(pool, attemptId, userId, requestedLanguage = 'vi') {
       "SELECT COALESCE(NULLIF(trim(u.full_name), ''), NULLIF(trim(u.display_name), ''), p.display_name) AS name, p.gender, p.date_of_birth::text AS date_of_birth, p.birth_year, p.age FROM users u LEFT JOIN user_onboarding_profiles p ON p.user_id = u.id WHERE u.id = $1 AND u.deleted_at IS NULL",
       [userId]
     ),
-    prefs.use_health && attempt.severity !== 'URGENT'
+    attempt.severity !== 'URGENT'
       ? pool.query(
-          "SELECT c.log_type, c.occurred_at, bp.systolic, bp.diastolic, g.value AS glucose_value, g.unit AS glucose_unit FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c LEFT JOIN blood_pressure_logs bp ON bp.log_id = c.id LEFT JOIN glucose_logs g ON g.log_id = c.id WHERE c.user_id = $1 AND c.log_type IN ('blood_pressure','glucose') AND c.occurred_at BETWEEN now() - interval '48 hours' AND now() ORDER BY c.occurred_at DESC, c.id DESC LIMIT 5",
+          `SELECT c.log_type, c.occurred_at, bp.systolic, bp.diastolic,
+                  g.value AS glucose_value, g.unit AS glucose_unit
+             FROM logs_common c
+             LEFT JOIN blood_pressure_logs bp ON bp.log_id = c.id
+             LEFT JOIN glucose_logs g ON g.log_id = c.id
+            WHERE c.user_id = $1 AND c.log_type IN ('bp', 'blood_pressure', 'glucose')
+              AND c.occurred_at BETWEEN now() - interval '48 hours' AND now()
+            ORDER BY c.occurred_at DESC, c.id DESC LIMIT 5`,
           [userId]
         )
       : Promise.resolve({ rows: [] }),
     pool.query('SELECT timezone FROM checkin_call_settings WHERE user_id = $1', [userId]),
-    attempt.severity !== 'URGENT' ? weather.forecast(prefs) : Promise.resolve(null),
+    attempt.severity !== 'URGENT' && prefs.region ? weather.forecast(prefs) : Promise.resolve(null),
   ]);
   const profile = profileResult.rows[0];
   let timezone = settingsResult.rows[0]?.timezone || 'Asia/Ho_Chi_Minh';
@@ -246,7 +250,7 @@ async function userNotice(pool, attemptId, userId, requestedLanguage = 'vi') {
     timezone = 'Asia/Ho_Chi_Minh';
   }
   const address = addressFor(prefs, profile, lang, now, timezone);
-  const name = prefs.use_name ? speechName(profile?.name) : '';
+  const name = speechName(profile?.name);
   const recipient = [address, name].filter(Boolean).join(' ');
   const greeting = t(
     recipient ? 'checkinCall.voice.greeting_named' : 'checkinCall.voice.greeting',
@@ -255,7 +259,7 @@ async function userNotice(pool, attemptId, userId, requestedLanguage = 'vi') {
   );
   const shortAddress = lang === 'vi' ? address || t('checkinCall.voice.address_ban', lang) : '';
   const context =
-    prefs.use_health && attempt.severity !== 'URGENT'
+    attempt.severity !== 'URGENT'
       ? metricContext(logsResult.rows, lang, timezone, now, shortAddress)
       : t('checkinCall.voice.general_question', lang, { recipient: shortAddress });
   const weatherText = forecast

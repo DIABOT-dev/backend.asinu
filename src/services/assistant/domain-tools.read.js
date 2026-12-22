@@ -129,7 +129,7 @@ async function read(db, owner, tool, args, lang = 'vi', context = {}) {
     answer = `${en ? 'Check-in calls' : 'Cuộc gọi hỏi thăm'}: ${data.enabled ? en ? 'on' : 'bật' : en ? 'off' : 'tắt'}\n${en ? 'Call time' : 'Giờ gọi'}: ${String(data.checkin_time).slice(0, 5)}\n${en ? 'Grace period' : 'Thời gian chờ'}: ${data.grace_hours} ${en ? 'hours' : 'giờ'}\n${en ? 'User ring' : 'Đổ chuông cho mình'}: ${data.user_timeout_seconds} ${en ? 'seconds' : 'giây'}\n${en ? 'Family ring' : 'Đổ chuông người thân'}: ${data.family_ring_seconds} ${en ? 'seconds' : 'giây'}\n${en ? 'Family confirmation' : 'Chờ người thân xác nhận'}: ${data.family_confirm_minutes} ${en ? 'minutes' : 'phút'}\n${en ? 'Maximum rounds' : 'Số vòng tối đa'}: ${data.max_rounds}`;
   } else if (tool === 'calls.voice') {
     const { preferences: p } = await require('../checkin-call/personalization.service').preferences(db, owner);
-    answer = require('./domain-tools.service').changesLabel(Object.fromEntries(['address', 'use_name', 'use_health', 'weather_enabled', 'region'].map(key => [key, p[key]])), en);
+    answer = require('./domain-tools.service').changesLabel({ address: p.address, region: p.region }, en);
   } else if (tool === 'medication.weekly') {
     const { report } = await require('../v21/medication.service').weekly(db, owner, owner);
     answer = en ? `This week: ${report.total} scheduled medicine reminders, ${report.taken} taken, ${report.skipped} skipped. Health coins earned this week: ${report.coins}.`

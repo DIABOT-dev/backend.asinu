@@ -1,7 +1,7 @@
 ---
 name: calls-personalize
-description: set preferred address (bac/co/chu/anh/chi/ban/auto), use_name,
-  use_health, weather_enabled or named city; never guess region
+description: set preferred address (bac/co/chu/anh/chi/ban/auto)
+  or named city for weather; never guess region
 metadata:
   asinu:
     version: 1.0.0
@@ -15,7 +15,7 @@ metadata:
 ---
 
 # Purpose
-set preferred address (bac/co/chu/anh/chi/ban/auto), use_name, use_health, weather_enabled or named city; never guess region.
+Set the preferred form of address (bac/co/chu/anh/chi/ban/auto) or a named city for weather. Never guess the region.
 
 # Procedure
 1. Retain the current user request and all explicit qualifiers.
@@ -24,7 +24,7 @@ set preferred address (bac/co/chu/anh/chi/ban/auto), use_name, use_health, weath
 
 # Rules
 Call patches flat, only requested exact fields/clocks/minutes/city/address. No guessed locale/GPS or context-based changes. Device weather uses native location flow. Distinguish medicine/routine/call times. Personalization does not place a call.
-address is a form of address, NOT a postal address: bác=bac,cô=co,chú=chu,anh=anh,chị=chi,bạn=ban,tự động=auto. "Từ giờ xưng hô với tôi là chú" explicitly authorizes calls.personalize parameters:{address:"chu"}; no city, phone or use_name field is required or implied.
+address is a form of address, NOT a postal address: bác=bac,cô=co,chú=chu,anh=anh,chị=chi,bạn=ban,tự động=auto. "Từ giờ xưng hô với tôi là chú" explicitly authorizes calls.personalize parameters:{address:"chu"}. The request does not imply a city or phone number.
 
 # Example
 User: Từ giờ xưng hô với tôi là chú

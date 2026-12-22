@@ -543,10 +543,10 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       const next = await tools.prepare(db, id, { ...args, parameters: { checkin_time: '10:30' } });
       await db.query("UPDATE checkin_call_settings SET checkin_time='11:00' WHERE user_id=$1", [id]);
       await expect(tools.execute(db, id, next.action.planToken)).rejects.toMatchObject({ code: 'APP_ASSISTANT_TOOL_CONFLICT' });
-      const voice = await tools.prepare(db, id, { type: 'app_tool', tool: 'calls.personalize', parameters: { address: 'chu', use_name: true }, evidence: 'gọi chú và dùng tên' });
+      const voice = await tools.prepare(db, id, { type: 'app_tool', tool: 'calls.personalize', parameters: { address: 'chu' }, evidence: 'gọi chú' });
       await tools.execute(db, id, voice.action.planToken);
       expect((await require('../../src/services/checkin-call/personalization.service').preferences(db, id)).preferences)
-        .toMatchObject({ address: 'chu', use_name: true, use_health: false, weather_enabled: false });
+        .toMatchObject({ address: 'chu', use_name: true, use_health: true, weather_enabled: true });
     } finally { spy.mockRestore(); }
   });
   test('assistant app tools: renaming and notes retain dose history and medicine group companions', async () => {

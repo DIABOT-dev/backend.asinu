@@ -38,8 +38,7 @@ const humanFields = {
   enabled: ['Cuộc gọi hỏi thăm', 'Check-in calls'], checkin_time: ['Giờ gọi', 'Call time'], grace_hours: ['Thời gian chờ (giờ)', 'Grace period (hours)'],
   user_timeout_seconds: ['Chuông của mình (giây)', 'User ring (seconds)'], family_ring_seconds: ['Chuông người thân (giây)', 'Family ring (seconds)'],
   family_confirm_minutes: ['Chờ xác nhận (phút)', 'Confirmation wait (minutes)'], max_rounds: ['Số vòng', 'Rounds'],
-  use_name: ['Gọi tên', 'Use name'], use_health: ['Dùng thông tin sức khỏe', 'Use health context'], address: ['Xưng hô', 'Address'],
-  weather_enabled: ['Thời tiết', 'Weather'], region: ['Khu vực', 'Region'], reminders_enabled: ['Nhắc nhiệm vụ', 'Task reminders'], health_feed_enabled: ['Bản tin sức khỏe', 'Health feed'],
+  address: ['Xưng hô', 'Address'], region: ['Khu vực', 'Region'], reminders_enabled: ['Nhắc nhiệm vụ', 'Task reminders'], health_feed_enabled: ['Bản tin sức khỏe', 'Health feed'],
   can_receive_alerts: ['Nhận cảnh báo', 'Receive alerts'], can_ack_escalation: ['Xác nhận cảnh báo', 'Acknowledge alerts'],
   note: ['Ghi chú', 'Note'], meal_anchor: ['Bữa ăn', 'Meal association'],
 };
@@ -96,11 +95,9 @@ async function prepare(db, owner, raw, lang = 'vi', context = {}) {
     const current = tool === 'calls.configure' ? await require('../checkin-call/checkin-call.service').settings(db, owner)
       : tool === 'calls.personalize' ? (await require('../checkin-call/personalization.service').preferences(db, owner)).preferences
         : await require('../notification/smart.schedule.service').getPreferences(db, owner, { refreshInferred: false });
-    if ((tool === 'calls.configure' || tool === 'calls.personalize' && ['use_name', 'use_health', 'weather_enabled'].some(key => ({ ...current, ...args })[key])) &&
+    if ((tool === 'calls.configure' || tool === 'calls.personalize' && (args.region ?? current.region)) &&
         !(await require('../payment/entitlement.service').getEntitlement(db, owner)).callCenterEnabled)
       return question('Cài đặt hỏi thăm này cần gói An Tâm. Bạn có thể xem các gói chăm sóc nhé.', 'These check-in call settings require an An Tam plan. You can view the available care plans.', lang);
-    if (tool === 'calls.personalize' && args.weather_enabled === true && !args.region && !current.region)
-      return question('Bạn muốn nghe thời tiết ở tỉnh, thành nào nhé?', 'Which city would you like weather for?', lang);
     payload = { patch: args, before: fields(current, args) }; detail = changesLabel(args, en);
   } else if (tool.startsWith('family.')) {
     if (tool === 'family.invite') {

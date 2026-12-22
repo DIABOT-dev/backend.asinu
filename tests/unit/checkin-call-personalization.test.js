@@ -20,6 +20,7 @@ function poolFor({
   profile = {},
   logs = [],
   timezone = 'Asia/Ho_Chi_Minh',
+  userId = 7,
 } = {}) {
   let value = prefs;
   let revision = '2026-10-06T00:00:00Z';
@@ -41,8 +42,9 @@ function poolFor({
       if (sql.includes('FROM users u'))
         return { rows: [{ name: 'Nguyễn Thị Lan', gender: 'Nữ', birth_year: 1956, ...profile }] };
       if (sql.includes('FROM logs_common')) {
-        expect(args).toEqual([7]);
+        expect(args).toEqual([userId]);
         expect(sql).toContain('c.user_id = $1');
+        expect(sql).toContain("c.log_type IN ('bp', 'blood_pressure', 'glucose')");
         expect(sql).toContain('LIMIT 5');
         expect(sql).toContain("interval '48 hours'");
         return { rows: logs };
@@ -70,13 +72,15 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-test('consents start off and no schedule values are accepted', () => {
+test('personalization stays enabled without an area and ignores legacy off switches', () => {
   expect(service.validate({})).toEqual(service.DEFAULTS);
   expect(service.DEFAULTS).toMatchObject({
-    use_name: false,
-    use_health: false,
-    weather_enabled: false,
+    use_name: true,
+    use_health: true,
+    weather_enabled: true,
   });
+  expect(service.validate({ use_name: false, use_health: false, weather_enabled: false }))
+    .toEqual(service.DEFAULTS);
   for (const bad of [
     null,
     [],
@@ -87,7 +91,6 @@ test('consents start off and no schedule values are accepted', () => {
     { region: 'constructor' },
     { weather_enabled: true, region: ['hanoi'] },
     { region: {} },
-    { weather_enabled: true },
     { enabled: true },
     { user_id: 8 },
     JSON.parse('{"__proto__": {"use_name": true}}'),
@@ -96,13 +99,13 @@ test('consents start off and no schedule values are accepted', () => {
     expect(() => service.validate(bad)).toThrow('Invalid voice preferences');
   }
 });
-test('device location is coarse and removed when weather is revoked or a city is selected', () => {
+test('device location is coarse and removed when its region is cleared or a city is selected', () => {
   const location = { latitude: 10.762622, longitude: 106.660172, user: 'not-stored' };
   expect(service.validate({ weather_enabled: true, region: 'device', location }).location).toEqual({
     latitude: 10.8,
     longitude: 106.7,
   });
-  expect(service.validate({ weather_enabled: false, region: 'device', location })).toMatchObject({
+  expect(service.validate({ region: null, location })).toMatchObject({
     region: null,
     location: null,
   });
@@ -110,10 +113,10 @@ test('device location is coarse and removed when weather is revoked or a city is
     service.validate({ weather_enabled: true, region: 'hanoi', location }).location
   ).toBeNull();
 });
-test('expired packages cannot enable optional data use but can revoke all consents', async () => {
+test('expired packages cannot set a region but can clear one', async () => {
   entitlement.getEntitlement.mockResolvedValue({ callCenterEnabled: false });
   const pool = poolFor();
-  await expect(service.savePreferences(pool, 7, { use_name: true })).rejects.toMatchObject({
+  await expect(service.savePreferences(pool, 7, { region: 'hanoi' })).rejects.toMatchObject({
     statusCode: 403,
   });
   expect(pool.query).not.toHaveBeenCalled();
@@ -230,23 +233,25 @@ test('ownership is verified before private data, weather or synthesis is accesse
   expect(weather.forecast).not.toHaveBeenCalled();
   expect(audio.synthesizeText).not.toHaveBeenCalled();
 });
-test('disabled health consent never queries health logs and disabled name never appears', async () => {
-  const pool = poolFor();
+test('older off flags do not override personalization and no forecast is fetched without a region', async () => {
+  const pool = poolFor({ prefs: { use_name: false, use_health: false, weather_enabled: false } });
   const notice = await service.userNotice(pool, 'attempt-7', 7);
   expect(notice.greeting).toContain('Asinu');
-  expect(notice.greeting).not.toContain('Lan');
-  expect(pool.query.mock.calls.some(([sql]) => sql.includes('FROM logs_common'))).toBe(false);
+  expect(notice.greeting).toContain('Lan');
+  expect(pool.query.mock.calls.some(([sql]) => sql.includes('FROM logs_common'))).toBe(true);
+  expect(weather.forecast).not.toHaveBeenCalled();
   expect(notice.weather).toBeNull();
   expect(notice.version).toMatch(/^[a-f0-9]{64}$/);
 });
-test('consented measurements are own-user scoped, cached as one snapshot and never included in weather requests', async () => {
+test.each(['bp', 'blood_pressure'])('%s readings are own-user scoped and cached as one snapshot', async (logType) => {
   const pool = poolFor({
-    prefs: { use_name: true, use_health: true },
-    logs: [{ log_type: 'blood_pressure', occurred_at: recent, systolic: 125, diastolic: 80 }],
+    prefs: { region: 'hanoi' },
+    logs: [{ log_type: logType, occurred_at: recent, systolic: 125, diastolic: 80 }],
   });
   const first = await service.userNotice(pool, 'attempt-7', 7);
   expect(first.prompts.user_prompt).toContain('bác Nguyễn Thị Lan');
   expect(first.context).toContain('125');
+  expect(first.prompts.user_prompt).toContain(first.context);
   const second = await service.userNotice(pool, 'attempt-7', 7);
   expect(second).toBe(first);
   expect(pool.query.mock.calls.filter(([sql]) => sql.includes('FROM logs_common'))).toHaveLength(1);
@@ -306,14 +311,14 @@ test('personalized synthesis matches the displayed version and coalesces concurr
     statusCode: 404,
   });
 });
-test('revoked consent invalidates snapshots; old transcript is not synthesized or served', async () => {
-  const pool = poolFor({ prefs: { use_name: true, use_health: true } });
+test('changing the form of address invalidates stale transcripts and recordings', async () => {
+  const pool = poolFor();
   const before = await service.userNotice(pool, 'attempt', 7);
   await service.userAudio(pool, 'attempt', 7, 'user_prompt', 'vi', before.version);
-  await service.savePreferences(pool, 7, {});
+  await service.savePreferences(pool, 7, { address: 'co' });
   const after = await service.userNotice(pool, 'attempt', 7);
   expect(after.version).not.toBe(before.version);
-  expect(after.greeting).not.toContain('Lan');
+  expect(after.greeting).toContain('cô Nguyễn Thị Lan');
   await expect(
     service.userAudio(pool, 'attempt', 7, 'user_prompt', 'vi', before.version)
   ).rejects.toMatchObject({ statusCode: 409 });
@@ -323,7 +328,7 @@ test('personalized recordings are not reused across attempts or recipients', asy
   const pool = poolFor();
   await service.userAudio(pool, 'first', 7, 'user_ok');
   await service.userAudio(pool, 'second', 7, 'user_ok');
-  await service.userAudio(pool, 'first', 8, 'user_ok');
+  await service.userAudio(poolFor({ userId: 8 }), 'first', 8, 'user_ok');
   expect(audio.synthesizeText).toHaveBeenCalledTimes(3);
 });
 
