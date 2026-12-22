@@ -287,7 +287,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       expect(after.items[0].purpose_tags).toEqual(stored.purpose_tags);
     } finally { lookup.mockRestore(); fetcher.mockRestore(); }
   });
-  test('assistant medication: expired/revoked previews never write and a failed batch rolls back all new medicines', async () => {
+  test('assistant medication: expired or revoked previews never write, and a valid preview can add five reminder times', async () => {
     const assistant = require('../../src/services/assistant/medication-assistant.service');
     const ai = require('../../src/services/ai/ai-consent.service');
     const id = await user(); await ai.grantAiConsent(db, id);
@@ -302,10 +302,13 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     await ai.grantAiConsent(db, id);
     const existing = await item(id);
     for (const time_local of ['07:00', '12:00', '19:00']) await med.saveSchedule(db, id, id, null, { time_local, item_ids: [existing.id] });
-    const full = assistant.prepare([{ ...create, times: ['08:00', '09:00'] }], await assistant.contextForPlan(db, id), id);
-    await expect(assistant.execute(db, id, full.planToken)).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
+    const times = ['08:00', '09:00', '10:00', '16:00', '18:00'];
+    const action = assistant.createSchema.parse({ ...create, times, evidence: `Hapacol mỗi ngày lúc ${times.join(', ')}` });
+    const full = assistant.prepare([action], await assistant.contextForPlan(db, id), id);
+    await assistant.execute(db, id, full.planToken);
     const overview = await med.overview(db, id, id);
-    expect(overview.items).toHaveLength(1); expect(overview.schedules).toHaveLength(3);
+    expect(overview.items).toHaveLength(2);
+    expect(overview.schedules).toHaveLength(8);
   });
   test('assistant draft management: read-only list, scoped resume, revision conflicts, confirmed deletion and replay', async () => {
     const tools = require('../../src/services/assistant/domain-tools.service');
@@ -824,6 +827,11 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     const id = await user(),
       draftId = randomUUID(),
       snapshot = draftSnapshot();
+    snapshot.slots = Array.from({ length: 21 }, (_, minute) => ({
+      time_local: `07:${String(minute).padStart(2, '0')}`,
+      meal_anchor: null,
+      item_indexes: [0],
+    }));
     const first = await request(app)
       .put('/api/mobile/medication/draft')
       .set(auth(id))
@@ -1267,7 +1275,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
         .rows[0].state
     ).toBe('QUEUED');
   });
-  test('resuming still enforces four active times and current Care Circle access', async () => {
+  test('resuming a fifth reminder still requires current Care Circle access', async () => {
     const id = await user(),
       child = await user(),
       i = await item(id);
@@ -1276,9 +1284,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       await med.saveSchedule(db, id, id, null, { time_local, item_ids: [i.id] });
     const body = { time_local: '19:00', item_ids: [i.id], active: false };
     const paused = (await med.saveSchedule(db, id, id, null, body)).schedule;
-    await expect(
-      med.saveSchedule(db, id, id, paused.id, { ...body, active: true })
-    ).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
+    await med.saveSchedule(db, id, id, paused.id, { ...body, active: true });
     await db.query(
       "UPDATE user_connections SET status='rejected' WHERE requester_id=$1 AND addressee_id=$2",
       [id, child]
@@ -1288,7 +1294,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     });
     expect(
       (await db.query('SELECT active FROM med_schedules WHERE id=$1', [paused.id])).rows[0].active
-    ).toBe(false);
+    ).toBe(true);
   });
   test('setup persists encrypted notes and rejects dosage or long notes before creating schedules', async () => {
     const id = await user();
@@ -1607,14 +1613,18 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       fetchMock.mockRestore();
     }
   });
-  test('maximum four enabled daily schedules is enforced', async () => {
+  test('saving a fifth daily reminder creates a schedule and its dose', async () => {
     const id = await user(),
       i = await item(id);
     for (const time of ['07:00', '11:00', '18:00', '20:00'])
       await med.saveSchedule(db, id, id, null, { time_local: time, item_ids: [i.id] });
-    await expect(
-      med.saveSchedule(db, id, id, null, { time_local: '21:30', item_ids: [i.id] })
-    ).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
+    const { schedule } = await med.saveSchedule(db, id, id, null, {
+      time_local: '21:30',
+      item_ids: [i.id],
+    });
+    expect(schedule).toMatchObject({ active: true, time_local: '21:30' });
+    expect((await med.overview(db, id, id)).schedules).toHaveLength(5);
+    expect((await db.query('SELECT 1 FROM med_dose_events WHERE schedule_id=$1', [schedule.id])).rowCount).toBeGreaterThan(0);
   });
   test.each([
     [1, 'TAKEN'],
@@ -1857,7 +1867,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     await request(app).post('/api/mobile/medication/setup').set(auth(id)).send(body).expect(200);
     expect((await med.overview(db, id, id)).schedules).toHaveLength(2);
   });
-  test('adding medicine to one of four existing times is allowed, while a fifth time and foreign medicine roll back', async () => {
+  test('adding medicine can merge an existing reminder and create a fifth time; a foreign medicine still rolls back', async () => {
     const id = await user(),
       a = await item(id),
       stranger = await user(),
@@ -1872,16 +1882,14 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     await med.setup(db, id, id, {
       ...base,
       request_id: randomUUID(),
-      slots: [{ time_local: '07:00', item_indexes: [0] }],
+      slots: [
+        { time_local: '07:00', item_indexes: [0] },
+        { time_local: '21:00', item_indexes: [0] },
+      ],
     });
     const before = await med.overview(db, id, id);
-    await expect(
-      med.setup(db, id, id, {
-        ...base,
-        request_id: randomUUID(),
-        slots: [{ time_local: '21:00', item_indexes: [0] }],
-      })
-    ).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
+    expect(before.schedules).toHaveLength(5);
+    expect(before.schedules.find((row) => row.time_local === '07:00').item_ids).toHaveLength(2);
     await expect(
       med.setup(db, id, id, {
         ...base,
@@ -1891,7 +1899,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       })
     ).rejects.toMatchObject({ code: 'MED_ITEM_NOT_FOUND' });
     expect((await med.overview(db, id, id)).items).toHaveLength(before.items.length);
-    expect((await med.overview(db, id, id)).schedules).toHaveLength(4);
+    expect((await med.overview(db, id, id)).schedules).toHaveLength(5);
   });
   test('moving one medicine merges into the target, keeps other memberships and replays the same request once', async () => {
     const id = await user(),
@@ -1933,7 +1941,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       .send({ ...body, request_id: randomUUID() })
       .expect(403);
   });
-  test('moving the last medicine replaces its group at the four-time cap; a failed split leaves every group unchanged', async () => {
+  test('moving the last medicine replaces its group; moving one out of a shared group can create a fifth time', async () => {
     const id = await user(),
       a = await item(id),
       b = await item(id);
@@ -1951,17 +1959,18 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     expect(moved.schedules).toHaveLength(4);
     const group = moved.schedules.find((row) => row.time_local === '08:00');
     await med.saveSchedule(db, id, id, group.id, { time_local: '08:00', item_ids: [a.id, b.id] });
-    await expect(
-      med.moveItem(db, id, id, group.id, {
-        item_id: a.id,
-        time_local: '09:00',
-        request_id: randomUUID(),
-      })
-    ).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
-    expect(
-      (await med.overview(db, id, id)).schedules.find((row) => row.id === group.id).item_ids.sort()
-    ).toEqual([a.id, b.id].sort());
-    expect((await med.overview(db, id, id)).schedules).toHaveLength(4);
+    const split = await med.moveItem(db, id, id, group.id, {
+      item_id: a.id,
+      time_local: '09:00',
+      request_id: randomUUID(),
+    });
+    const overview = await med.overview(db, id, id);
+    expect(overview.schedules).toHaveLength(5);
+    expect(overview.schedules.find((row) => row.id === group.id).item_ids).toEqual([b.id]);
+    expect(overview.schedules.find((row) => row.id === split.targetScheduleId)).toMatchObject({
+      time_local: '09:00',
+      item_ids: [a.id],
+    });
   });
   test('a family member moving medicine to a new group still requires patient consent', async () => {
     const patient = await user(),
@@ -2060,7 +2069,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       med.setup(db, id, id, { ...body, meals: { ...body.meals, lunch: '12:00' } })
     ).rejects.toMatchObject({ code: 'MED_REQUEST_CHANGED' });
   });
-  test('disabled schedule cannot be reactivated past the four-time cap', async () => {
+  test('a paused reminder can resume when four reminders are already active', async () => {
     const id = await user(),
       i = await item(id),
       old = (
@@ -2074,7 +2083,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       await med.saveSchedule(db, id, id, null, { time_local: time, item_ids: [i.id] });
     await expect(
       med.saveSchedule(db, id, id, old.id, { time_local: '06:00', item_ids: [i.id] })
-    ).rejects.toMatchObject({ code: 'MED_SCHEDULE_LIMIT' });
+    ).resolves.toMatchObject({ schedule: { id: old.id, active: true } });
   });
   test('all health answers earn the same check-in award', async () => {
     const balances = [];
@@ -2534,7 +2543,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
         .reverse().map((row) => row.id)
     );
   });
-  test('two remote reminder hours have one invitation, one call, and an explicit atomic consent review', async () => {
+  test('five remote reminder hours have one invitation, one call, and an explicit atomic consent review', async () => {
     const id = await user(),
       child = await user(),
       stranger = await user();
@@ -2547,6 +2556,9 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
       meals: { breakfast: '06:30', lunch: '11:30', dinner: '18:00', bedtime: '21:30' },
       slots: [
         { time_local: '07:00', item_indexes: [0] },
+        { time_local: '09:00', item_indexes: [0] },
+        { time_local: '11:00', item_indexes: [0] },
+        { time_local: '15:00', item_indexes: [0] },
         { time_local: '19:00', item_indexes: [0] },
       ],
     });
@@ -2592,7 +2604,7 @@ describeDb('V2.1 on isolated real PostgreSQL tables', () => {
     await calls.prepare(db);
     expect(
       (await db.query('SELECT 1 FROM med_dose_events WHERE patient_user_id=$1', [id])).rowCount
-    ).toBe(2);
+    ).toBe(5);
   });
   test('native cancellation status is read-only, scoped, expires and stops after schedule deletion', async () => {
     const id = await user(),

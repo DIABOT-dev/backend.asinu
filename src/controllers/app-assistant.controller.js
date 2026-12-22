@@ -51,7 +51,7 @@ async function applyMedication(pool, req, res) {
   if (!input.success) return res.status(400).json({ ok: false, code: 'APP_ASSISTANT_INVALID_REQUEST' });
   try { return res.json({ ok: true, ...(await medication.execute(pool, req.user.id, input.data.planToken)) }); }
   catch (error) {
-    const known = ['APP_ASSISTANT_PLAN_EXPIRED', 'APP_ASSISTANT_MEDICATION_CONFLICT', 'MED_SCHEDULE_LIMIT',
+    const known = ['APP_ASSISTANT_PLAN_EXPIRED', 'APP_ASSISTANT_MEDICATION_CONFLICT',
       'MED_ITEM_NOT_FOUND', 'MED_SCHEDULE_NOT_FOUND', 'V21_FEATURE_DISABLED', 'AI_CONSENT_REQUIRED', 'MED_REQUEST_CHANGED', '23505'].includes(error.code);
     return res.status(known ? error.code === '23505' ? 409 : error.statusCode || 409 : 503)
       .json({ ok: false, code: known ? error.code === '23505' ? 'MED_TIME_EXISTS' : error.code : 'APP_ASSISTANT_UNAVAILABLE' });

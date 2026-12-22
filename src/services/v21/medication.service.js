@@ -228,17 +228,6 @@ async function saveSchedule(pool, actor, patient, id, body, { notify = true } = 
       ).rowCount
     )
       throw c.error('MED_CONSENT_COOLDOWN', 409);
-    if (
-      x.active &&
-      (!old || !old.active || old.consent_state === 'DECLINED') &&
-      (
-        await db.query(
-          "SELECT count(*)::int n FROM med_schedules WHERE patient_user_id=$1 AND active AND consent_state<>'DECLINED' AND id<>$2",
-          [patient, id || c.randomUUID()]
-        )
-      ).rows[0].n >= 4
-    )
-      throw c.error('MED_SCHEDULE_LIMIT', 409);
     const selected = (
       await db.query(
         'SELECT * FROM med_items WHERE id=ANY($1::uuid[]) AND patient_user_id=$2 AND active',
@@ -451,8 +440,7 @@ async function setup(pool, actor, patient, body) {
             })
             .strict()
         )
-        .min(1)
-        .max(4),
+        .min(1),
     })
     .strict()
     .parse(body);
@@ -679,7 +667,6 @@ async function consentMany(pool, patient, body) {
       schedule_ids: c.z
         .array(c.uuid)
         .min(1)
-        .max(4)
         .refine((a) => new Set(a).size === a.length),
       accept: c.z.boolean(),
     })

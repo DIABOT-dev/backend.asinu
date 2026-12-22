@@ -63,19 +63,17 @@ const snapshotSchema = c.z
         bedtime: c.z.string().max(5),
       })
       .strict(),
-    slots: c.z
-      .array(
-        c.z
-          .object({
-            time_local: c.z.string().max(5),
-            meal_anchor: c.z.enum(p.anchors).nullable(),
-            item_indexes: c.z.array(c.z.number().int().min(0).max(19)).max(20),
-            note: c.z.string().max(1200).refine(med.noDose).optional(),
-            sourceKeys: c.z.array(c.z.string().max(100)).max(20).optional(),
-          })
-          .strict()
-      )
-      .max(20),
+    slots: c.z.array(
+      c.z
+        .object({
+          time_local: c.z.string().max(5),
+          meal_anchor: c.z.enum(p.anchors).nullable(),
+          item_indexes: c.z.array(c.z.number().int().min(0).max(19)).max(20),
+          note: c.z.string().max(1200).refine(med.noDose).optional(),
+          sourceKeys: c.z.array(c.z.string().max(100)).max(20).optional(),
+        })
+        .strict()
+    ),
     photoMediaId: c.uuid.nullable(),
   })
   .strict();

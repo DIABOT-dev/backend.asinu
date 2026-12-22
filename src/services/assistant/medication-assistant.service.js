@@ -15,7 +15,7 @@ const createSchema = z.object({
   type: z.literal('medication_create'), name: medication.itemSchema.shape.display_name,
   kind: z.enum(['MEDICINE', 'SUPPLEMENT']).optional(),
   purpose_codes: z.array(z.enum(purpose.TAG_CODES)).max(9).refine(codes => new Set(codes).size === codes.length).optional(),
-  times: z.array(time).min(1).max(4).refine(values => new Set(values).size === values.length),
+  times: z.array(time).min(1).refine(values => new Set(values).size === values.length),
   evidence,
 }).strict();
 const moveSchema = z.object({
