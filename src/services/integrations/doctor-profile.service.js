@@ -110,6 +110,13 @@ const patientAvatarUrl = (value) => {
 const loadPatientProfile = async (pool, req) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(req.body);
+  const requestedBefore = req.body.history_before;
+  const historyBefore = typeof requestedBefore === 'string' ? Date.parse(requestedBefore) : null;
+  if (requestedBefore !== undefined && (historyBefore === null || !Number.isFinite(historyBefore) ||
+      new Date(historyBefore).toISOString() !== requestedBefore)) {
+    throw integrationError(400, 'INVALID_DOCTOR_PROFILE_REQUEST', 'Invalid patient profile cutoff.');
+  }
+  const before = typeof requestedBefore === 'string' ? requestedBefore : null;
   const requestedHistory = req.body.history_task_ids;
   if (requestedHistory !== undefined && (!Array.isArray(requestedHistory) || requestedHistory.length > 50 ||
       requestedHistory.some((id) => typeof id !== 'string' || !id.trim() || id.length > 160))) {
@@ -117,7 +124,7 @@ const loadPatientProfile = async (pool, req) => {
   }
   const historyTaskIds = requestedHistory ? [...new Set([taskId, ...requestedHistory])] : null;
   const task = await pool.query(
-    `SELECT payload->'payload'->>'app_user_id' AS app_user_id, checkin_attachment
+    `SELECT payload->'payload'->>'app_user_id' AS app_user_id, checkin_attachment, created_at AS shared_at
        FROM doctor_task_outbox
       WHERE tenant_id = $1 AND payload->>'event_type' = 'doctor.task.requested'
         AND payload->'payload'->>'task_id' = $2
@@ -144,28 +151,30 @@ const loadPatientProfile = async (pool, req) => {
             COALESCE(p.updated_at, u.updated_at, u.created_at) AS profile_version
        FROM users u
        LEFT JOIN user_onboarding_profiles p ON p.user_id = u.id
+         AND ($2::timestamptz IS NULL OR p.updated_at < $2)
        LEFT JOIN LATERAL (
          SELECT w.weight_kg, l.occurred_at
            FROM logs_common l JOIN weight_logs w ON w.log_id = l.id
           WHERE l.user_id = u.id AND l.log_type = 'weight'
+            AND ($2::timestamptz IS NULL OR GREATEST(l.occurred_at, l.created_at) < $2)
           ORDER BY l.occurred_at DESC, l.id DESC LIMIT 1
        ) latest_weight ON TRUE
       WHERE u.id = $1 AND u.deleted_at IS NULL`,
-    [appUserId]
+    [appUserId, before]
   );
   const patient = result.rows[0];
   if (!patient) throw integrationError(404, 'PATIENT_NOT_FOUND', 'Patient not found.');
 
   let age = null;
+  const ageOn = historyBefore === null ? new Date() : new Date(historyBefore - 1);
   if (patient.date_of_birth) {
     const birthDate = new Date(patient.date_of_birth);
     if (!Number.isNaN(birthDate.getTime())) {
-      age = Math.max(0, new Date().getUTCFullYear() - birthDate.getUTCFullYear());
-      const today = new Date();
+      age = Math.max(0, ageOn.getUTCFullYear() - birthDate.getUTCFullYear());
       if (
-        today.getUTCMonth() < birthDate.getUTCMonth() ||
-        (today.getUTCMonth() === birthDate.getUTCMonth() &&
-          today.getUTCDate() < birthDate.getUTCDate())
+        age > 0 && (ageOn.getUTCMonth() < birthDate.getUTCMonth() ||
+        (ageOn.getUTCMonth() === birthDate.getUTCMonth() &&
+          ageOn.getUTCDate() < birthDate.getUTCDate()))
       )
         age -= 1;
     }
@@ -174,9 +183,9 @@ const loadPatientProfile = async (pool, req) => {
     if (
       Number.isInteger(birthYear) &&
       birthYear > 1900 &&
-      birthYear <= new Date().getUTCFullYear()
+      birthYear <= ageOn.getUTCFullYear()
     ) {
-      age = new Date().getUTCFullYear() - birthYear;
+      age = ageOn.getUTCFullYear() - birthYear;
     }
   }
   const reportedAge = String(patient.age ?? '').trim();
@@ -191,8 +200,9 @@ const loadPatientProfile = async (pool, req) => {
             doctor_ref, source_task_id, recorded_at, created_at, updated_at
        FROM doctor_patient_medical_records
       WHERE user_id = $1 AND ($2::text[] IS NULL OR source_task_id IS NULL OR source_task_id = ANY($2::text[]))
+        AND ($3::timestamptz IS NULL OR GREATEST(recorded_at, created_at, updated_at) < $3)
       ORDER BY recorded_at DESC LIMIT 100`,
-    [appUserId, historyTaskIds]
+    [appUserId, historyTaskIds, before]
   );
   records.rows = decryptHealthRows(appUserId, 'doctor_patient_medical_records', ['title', 'diagnosis', 'summary', 'treatment', 'notes'], records.rows);
   const files = await pool.query(
@@ -200,8 +210,9 @@ const loadPatientProfile = async (pool, req) => {
             source_task_id, uploaded_by, created_at
        FROM doctor_patient_files
       WHERE user_id = $1 AND source_task_id = $2
+        AND ($3::timestamptz IS NULL OR created_at < $3)
       ORDER BY created_at DESC, id DESC LIMIT 100`,
-    [appUserId, taskId]
+    [appUserId, taskId, before]
   );
   const consultationHistory = historyTaskIds ? { rows: [] } : await pool.query(
     `WITH request_history AS (
@@ -233,11 +244,11 @@ const loadPatientProfile = async (pool, req) => {
         FROM doctor_task_lifecycle_events
        WHERE tenant_id = $1 AND app_user_id = $2::integer
     )
-    SELECT * FROM request_history
+    SELECT * FROM request_history WHERE ($3::timestamptz IS NULL OR date < $3)
     UNION ALL
-    SELECT * FROM lifecycle_history
+    SELECT * FROM lifecycle_history WHERE ($3::timestamptz IS NULL OR date < $3)
     ORDER BY date DESC LIMIT 100`,
-    [tenantId, appUserId]
+    [tenantId, appUserId, before]
   );
   const [bloodPressure, glucose, medications, symptoms, historicalCheckins] = await Promise.all([
     pool.query(
@@ -245,16 +256,18 @@ const loadPatientProfile = async (pool, req) => {
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
          JOIN blood_pressure_logs logs ON logs.log_id = common.id
         WHERE common.user_id = $1
+          AND ($2::timestamptz IS NULL OR GREATEST(common.occurred_at, common.created_at) < $2)
         ORDER BY common.occurred_at DESC LIMIT 90`,
-      [appUserId]
+      [appUserId, before]
     ),
     pool.query(
       `SELECT common.occurred_at, logs.value, logs.unit, logs.context, logs.meal_tag
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
          JOIN glucose_logs logs ON logs.log_id = common.id
         WHERE common.user_id = $1
+          AND ($2::timestamptz IS NULL OR GREATEST(common.occurred_at, common.created_at) < $2)
         ORDER BY common.occurred_at DESC LIMIT 90`,
-      [appUserId]
+      [appUserId, before]
     ),
     pool.query(
       `SELECT logs.med_name, logs.dose_text,
@@ -262,14 +275,19 @@ const loadPatientProfile = async (pool, req) => {
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
          JOIN medication_logs logs ON logs.log_id = common.id
         WHERE common.user_id = $1
+          AND ($2::timestamptz IS NULL OR GREATEST(common.occurred_at, common.created_at) < $2)
         ORDER BY common.occurred_at DESC LIMIT 150`,
-      [appUserId]
+      [appUserId, before]
     ),
     pool.query(
       `SELECT symptom_name, severity, occurred_date
          FROM symptom_logs WHERE user_id = $1
+          AND ($2::timestamptz IS NULL OR (
+            occurred_date < ($2 AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+            AND (created_at IS NULL OR created_at < $2)
+          ))
         ORDER BY occurred_date DESC, id DESC LIMIT 50`,
-      [appUserId]
+      [appUserId, before]
     ),
     historyTaskIds && historyTaskIds.length > 1 ? pool.query(
       `SELECT payload->'payload'->>'task_id' AS task_id, checkin_attachment
@@ -278,8 +296,9 @@ const loadPatientProfile = async (pool, req) => {
           AND payload->'payload'->>'app_user_id' = $2
           AND payload->'payload'->>'task_id' = ANY($3::text[])
           AND checkin_attachment IS NOT NULL
+          AND ($4::timestamptz IS NULL OR created_at < $4)
         ORDER BY created_at DESC LIMIT 20`,
-      [tenantId, appUserId, historyTaskIds.filter((id) => id !== taskId)]
+      [tenantId, appUserId, historyTaskIds.filter((id) => id !== taskId), before]
     ) : { rows: [] },
   ]);
 
@@ -295,12 +314,19 @@ const loadPatientProfile = async (pool, req) => {
         .map((item) => item.trim()).filter(Boolean))].slice(0, 50)
     : [];
 
+  const checkinInScope = (checkin) =>
+    checkin && (historyBefore === null || Date.parse(checkin.completed_at) < historyBefore);
+  const sharedBeforeCutoff = historyBefore === null || new Date(task.rows[0].shared_at).getTime() < historyBefore;
+  const sharedCheckin = sharedBeforeCutoff
+    ? await loadSharedCheckin(pool, appUserId, task.rows[0].checkin_attachment)
+    : null;
   return {
-    shared_checkin: await loadSharedCheckin(pool, appUserId, task.rows[0].checkin_attachment),
+    ...(before ? { history_before: before } : {}),
+    shared_checkin: checkinInScope(sharedCheckin) ? sharedCheckin : null,
     history_checkins: historicalCheckins.rows.flatMap(({ task_id, checkin_attachment }) => {
       try {
         const snapshot = openSharedCheckin(appUserId, checkin_attachment, false);
-        return snapshot ? [{ ...snapshot, task_id }] : [];
+        return checkinInScope(snapshot) ? [{ ...snapshot, task_id }] : [];
       } catch {
         return [];
       }

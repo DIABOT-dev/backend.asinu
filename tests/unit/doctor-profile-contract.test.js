@@ -68,7 +68,7 @@ test('doctor patient profile includes the assigned patient avatar from the profi
   };
 
   await expect(loadPatientProfile(pool, req)).resolves.toMatchObject({ avatar_url: avatarUrl });
-  expect(pool.query).toHaveBeenNthCalledWith(2, expect.stringContaining('u.avatar_url'), ['42']);
+  expect(pool.query).toHaveBeenNthCalledWith(2, expect.stringContaining('u.avatar_url'), ['42', null]);
 });
 
 test('profile history fetches only shared check-ins from the signed consultation scope', async () => {
@@ -92,9 +92,9 @@ test('profile history fetches only shared check-ins from the signed consultation
           raw_profile: { medications: ['  Thuốc mẫu ', 'Thuốc mẫu', { name: 'Thuốc mẫu khác', private_note: 'Do not return' }, 12] },
         }],
       };
-      if (sql.includes('doctor_patient_medical_records')) expect(args).toEqual(['42', ['task-1', 'task-2']]);
+      if (sql.includes('doctor_patient_medical_records')) expect(args).toEqual(['42', ['task-1', 'task-2'], null]);
       if (sql.includes('AND checkin_attachment IS NOT NULL')) {
-        expect(args).toEqual(['clinic-demo', '42', ['task-2']]);
+        expect(args).toEqual(['clinic-demo', '42', ['task-2'], null]);
         return { rows: [{ task_id: 'task-2', checkin_attachment: JSON.stringify(snapshot) }] };
       }
       return { rows: [] };

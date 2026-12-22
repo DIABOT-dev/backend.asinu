@@ -103,6 +103,76 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       }
     });
 
+    test('a dated Doctor profile excludes newer measurements, entries, files and edits', async () => {
+      const before = '2026-12-17T17:00:00.000Z';
+      const sameDay = '2026-12-17T16:59:59.999Z';
+      await client.query('UPDATE health_checkins SET triage_completed_at=$2 WHERE id=$1', [checkin.checkin_id, sameDay]);
+      expect(await requestTask(pool, userId, schema.parse(input))).toMatchObject({ kind: 'CREATED' });
+      await client.query('UPDATE doctor_task_outbox SET created_at=$2 WHERE event_id=$1', [
+        `doctor.task.requested:${input.task_id}`, sameDay,
+      ]);
+      await client.query(
+        `UPDATE user_onboarding_profiles SET height_cm=178, weight_kg=90, updated_at=$2 WHERE user_id=$1`,
+        [userId, before],
+      );
+      const addLog = async (type, occurredAt, createdAt = occurredAt) => (
+        await client.query(
+          'INSERT INTO logs_common(user_id,log_type,occurred_at,created_at) VALUES($1,$2,$3,$4) RETURNING id',
+          [userId, type, occurredAt, createdAt],
+        )
+      ).rows[0].id;
+      await client.query('INSERT INTO weight_logs(log_id,weight_kg) VALUES($1,70),($2,75),($3,80)', [
+        await addLog('weight', '2026-12-17T16:00:00.000Z'),
+        await addLog('weight', before),
+        await addLog('weight', sameDay, before),
+      ]);
+      await client.query('INSERT INTO blood_pressure_logs(log_id,systolic,diastolic) VALUES($1,120,80),($2,130,85)', [
+        await addLog('blood_pressure', sameDay), await addLog('blood_pressure', before),
+      ]);
+      await client.query('INSERT INTO glucose_logs(log_id,value) VALUES($1,110),($2,120)', [
+        await addLog('glucose', sameDay), await addLog('glucose', before),
+      ]);
+      await client.query('INSERT INTO medication_logs(log_id,med_name,dose_text) VALUES($1,\'Earlier medicine\',\'Fixture\'),($2,\'Later medicine\',\'Fixture\')', [
+        await addLog('medication', sameDay), await addLog('medication', before),
+      ]);
+      await client.query(
+        `INSERT INTO symptom_logs(user_id,symptom_name,occurred_date,created_at)
+         VALUES($1,'Same-day symptom','2026-12-17',$2),($1,'Next-day symptom','2026-12-18',$3)`,
+        [userId, sameDay, before],
+      );
+      await client.query(
+        `INSERT INTO doctor_patient_medical_records(user_id,source_task_id,title,recorded_at,created_at,updated_at)
+         VALUES($1,$2,'Same-day record',$3,$3,$3),($1,$2,'Later edit',$3,$3,$4),($1,$2,'Later record',$4,$4,$4)`,
+        [userId, input.task_id, sameDay, before],
+      );
+      await client.query(
+        `INSERT INTO doctor_patient_files(user_id,source_task_id,name,mime_type,size_bytes,secure_url,created_at)
+         VALUES($1,$2,'same-day.pdf','application/pdf',12,'https://fixture.invalid/same.pdf',$3),
+               ($1,$2,'next-day.pdf','application/pdf',12,'https://fixture.invalid/next.pdf',$4)`,
+        [userId, input.task_id, sameDay, before],
+      );
+      const fetchProfile = async (cutoff) => {
+        const body = { task_id: input.task_id, app_user_id: String(userId), tenant_id: input.tenant_id,
+          history_task_ids: [input.task_id], ...(cutoff && { history_before: cutoff }) };
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const signature = crypto.createHmac('sha256', secret).update(timestamp + '.' + JSON.stringify(body)).digest('hex');
+        return profile(pool, { body, headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature } });
+      };
+      const historical = await fetchProfile(before);
+      expect(historical).toMatchObject({ history_before: before, height_cm: null, declared_weight_kg: null,
+        medical_conditions: [], shared_checkin: { checkin_id: checkin.checkin_id } });
+      expect(Number(historical.weight_kg)).toBe(70);
+      expect(historical.vitals.blood_pressure.map(({ systolic }) => systolic)).toEqual([120]);
+      expect(historical.vitals.glucose.map(({ value }) => Number(value))).toEqual([110]);
+      expect(historical.medications.map(({ med_name }) => med_name)).toEqual(['Earlier medicine']);
+      expect(historical.recent_symptoms.map(({ symptom_name }) => symptom_name)).toEqual(['Same-day symptom']);
+      expect(historical.medical_records.map(({ title }) => title)).toEqual(['Same-day record']);
+      expect(historical.attachments.map(({ name }) => name)).toEqual(['same-day.pdf']);
+      const live = await fetchProfile();
+      expect(Number(live.height_cm)).toBe(178);
+      expect(live.medical_records).toHaveLength(3);
+    });
+
     test('an expired follow-up accepts only a signed Doctor reply to a patient message', async () => {
       const { sendDoctorMessage, sendPatientMessage } = require('../src/services/integrations/doctor-messaging.service');
       const { doctorMessageSendSchema } = require('../src/services/integrations/doctor-task.policy');
