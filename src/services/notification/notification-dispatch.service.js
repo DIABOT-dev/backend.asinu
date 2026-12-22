@@ -154,7 +154,7 @@ async function reserveNotification(
     if (await isStaleCheckinReminder(client, { user_id: userId, type, data })) return null;
     // Check family alert policy before creating the private inbox entry.
     if (
-      ['med_result', 'weekly_v21'].includes(type) &&
+      ['med_result', 'weekly_v21', 'early_signal'].includes(type) &&
       !(await hasCurrentRecipientPermission(client, { user_id: userId, type, data }))
     ) return null;
     if (type === INACTIVITY_NOTICE_TYPE) {
@@ -178,8 +178,8 @@ async function reserveNotification(
     }
     let eventKey = notificationEventKey(data);
     const eventIdentity = explicitEventIdentity(data);
-    const oncePerDoctorEvent = eventIdentity.value !== null &&
-      ['doctor_ivr_session', 'doctor_ivr_reply', 'doctor_consultation_accepted', 'doctor_consultation_completed'].includes(type);
+    const oncePerEvent = eventIdentity.value !== null &&
+      ['doctor_ivr_session', 'doctor_ivr_reply', 'doctor_consultation_accepted', 'doctor_consultation_completed', 'subscription_expiring_soon'].includes(type);
     if (type === 'doctor_message' && !data.messageId && !data.message_id) {
       // Older writers may only supply a task ID. Keep distinct message text
       // in that conversation, but coalesce retries of identical content.
@@ -189,7 +189,7 @@ async function reserveNotification(
     }
     // Different patients/events must not suppress each other's alerts. Retrying
     // a failed push reuses the same inbox row rather than consuming the cap again.
-    if ((cooldownMinutes > 0 || oncePerDoctorEvent) && type !== INACTIVITY_NOTICE_TYPE) {
+    if ((cooldownMinutes > 0 || oncePerEvent) && type !== INACTIVITY_NOTICE_TYPE) {
       const recent = await client.query(
         `SELECT id FROM notifications WHERE user_id = $1 AND type = $2
            AND (event_key IS NOT DISTINCT FROM $3 OR EXISTS (
@@ -209,7 +209,7 @@ async function reserveNotification(
           cooldownMinutes,
           eventIdentity.aliases,
           eventIdentity.value,
-          oncePerDoctorEvent,
+          oncePerEvent,
         ]
       );
       if (recent.rows[0]) {
@@ -301,12 +301,34 @@ async function hasCurrentRecipientPermission(client, notification) {
     );
     if (preferences.rows[0]?.health_feed_enabled === false) return false;
   }
+  if (notification.type === 'early_signal') {
+    const assessmentId = String(data.assessmentId || '');
+    if (!/^[0-9]{1,19}$/.test(assessmentId) || BigInt(assessmentId) > 9223372036854775807n)
+      return false;
+    const result = await client.query(
+      `SELECT 1 FROM early_signal_assessments a
+       JOIN user_connections c ON c.status = 'accepted'
+         AND LEAST(c.requester_id, c.addressee_id) = LEAST(a.user_id, $1::integer)
+         AND GREATEST(c.requester_id, c.addressee_id) = GREATEST(a.user_id, $1::integer)
+         AND c.permissions->'can_receive_alerts' = 'true'::jsonb
+       JOIN users subject ON subject.id = a.user_id AND subject.deleted_at IS NULL
+       WHERE a.id = $2 AND (
+         a.is_red_flag OR EXISTS (
+           SELECT 1 FROM subscription_household_members m
+           JOIN subscription_households h ON h.id = m.household_id
+           WHERE m.user_id = a.user_id AND m.status = 'active' AND h.plan_code <> 'free'
+             AND h.status IN ('active', 'grace_period') AND h.current_period_end > NOW()
+         )
+       ) LIMIT 1`,
+      [notification.user_id, assessmentId]
+    );
+    return result.rowCount > 0;
+  }
   const subjectId =
     data.patientId ||
     data.patient_id ||
     data.reengage_patient_id ||
-    data.sourceUserId ||
-    (notification.type === 'early_signal' ? data.userId : null);
+    data.sourceUserId;
   if (!subjectId || String(subjectId) === String(notification.user_id)) return true;
   if (data.alertId && ['caregiver_alert', 'emergency'].includes(notification.type)) {
     const alert = await client.query(
@@ -327,14 +349,8 @@ async function hasCurrentRecipientPermission(client, notification) {
        AND ((c.requester_id = $1 AND c.addressee_id = $2)
          OR (c.requester_id = $2 AND c.addressee_id = $1))
        AND COALESCE((c.permissions->>'can_receive_alerts')::boolean, false) = true
-     UNION ALL
-     SELECT 1 FROM subscription_household_members m
-      JOIN subscription_households h ON h.id = m.household_id
-      JOIN users subject ON subject.id = m.user_id AND subject.deleted_at IS NULL
-     WHERE $3 = 'early_signal' AND h.owner_user_id = $1 AND m.user_id = $2
-       AND m.status = 'active'
      LIMIT 1`,
-    [notification.user_id, subjectId, notification.type]
+    [notification.user_id, subjectId]
   );
   return result.rows.length > 0;
 }

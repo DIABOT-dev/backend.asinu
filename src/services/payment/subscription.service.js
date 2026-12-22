@@ -26,6 +26,8 @@ async function getStatus(pool, userId) {
   if (
     cached &&
     validCount &&
+    Number.isInteger(cached.consultationCreditsAvailable) &&
+    Object.hasOwn(cached, 'expiredPlanCode') &&
     (!cached.isAnTam || Date.parse(cached.expiresAt || '') > Date.now())
   ) {
     return cached;
@@ -136,12 +138,17 @@ async function activateFromIap(pool, userId, options) {
   if (plan.code === 'free') {
     return { ok: false, code: 'UNKNOWN_PRODUCT', error: 'Unknown An Tam plan' };
   }
-  const periodMonths = options.billingPeriod === 'yearly' ? 12 : 1;
-  const fallbackExpiry = new Date();
-  fallbackExpiry.setMonth(fallbackExpiry.getMonth() + periodMonths);
-  const expiresAt = options.expiresAt ? new Date(options.expiresAt) : fallbackExpiry;
+  const expiresAt = new Date(options.expiresAt);
+  if (!Number.isFinite(expiresAt.getTime()) || expiresAt <= new Date())
+    return { ok: false, code: 'IAP_SUBSCRIPTION_EXPIRED', error: 'This subscription has expired' };
+
+  const grantReference = options.billingPeriod === 'yearly'
+    ? `iap:${options.platform}:${options.transactionId}`
+    : null;
   const db = await pool.connect();
   let household;
+  let applied;
+  let granted = false;
   try {
     await db.query('BEGIN');
     await revocations.lockPurchaseChain(db, options);
@@ -155,13 +162,15 @@ async function activateFromIap(pool, userId, options) {
       originalTransactionId: options.originalTransactionId,
       startsAt: new Date(),
       expiresAt,
+      grantReference,
     });
-    if (options.billingPeriod === 'yearly') {
-      await entitlementService.grantAnnualConsultationCredits(
+    applied = new Date(household.current_period_end).getTime() === expiresAt.getTime();
+    if (applied && grantReference) {
+      granted = await entitlementService.grantAnnualConsultationCredits(
         db,
         household.id,
         plan.annualConsultationCredits,
-        `iap:${options.platform}:${options.transactionId}`,
+        grantReference,
         {
           productId: options.productId,
           offerId: options.offerId || null,
@@ -169,7 +178,7 @@ async function activateFromIap(pool, userId, options) {
         }
       );
     }
-    await emitSubscriptionEvent(db, options.crmEventType || 'subscription.started', {
+    if (applied) await emitSubscriptionEvent(db, options.crmEventType || 'subscription.started', {
       userId,
       planCode: plan.code,
       productId: options.productId,
@@ -182,10 +191,10 @@ async function activateFromIap(pool, userId, options) {
       currency: options.currency,
     });
     await publishVerifiedPayment(db, userId, options);
-    await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(
-      db,
-      household.id
-    );
+    if (applied)
+      await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(
+        db, household.id, household.affectedUserIds
+      );
     await db.query('COMMIT');
   } catch (error) {
     await db.query('ROLLBACK');
@@ -198,16 +207,15 @@ async function activateFromIap(pool, userId, options) {
     db.release();
   }
   await entitlementService.invalidateHouseholdEntitlements(pool, household.id);
-  notifyActivated(pool, userId, expiresAt).catch(() => {});
+  if (applied) notifyActivated(pool, userId, expiresAt).catch(() => {});
   return {
     ok: true,
-    planCode: plan.code,
-    planName: localizedPlanName(plan.code),
-    billingPeriod: options.billingPeriod,
-    protectedMemberLimit: plan.protectedMemberLimit,
-    consultationCreditsGranted:
-      options.billingPeriod === 'yearly' ? plan.annualConsultationCredits : 0,
-    expiresAt,
+    planCode: household.plan_code,
+    planName: localizedPlanName(household.plan_code),
+    billingPeriod: household.billing_period,
+    protectedMemberLimit: household.protected_member_limit,
+    consultationCreditsGranted: granted ? plan.annualConsultationCredits : 0,
+    expiresAt: household.current_period_end,
     platform: options.platform,
   };
 }
@@ -380,6 +388,7 @@ async function activateSubscription(db, userId, subscription, transfer) {
   const base = currentEnd > new Date() ? currentEnd : new Date();
   const expiresAt = new Date(base);
   expiresAt.setMonth(expiresAt.getMonth() + months);
+  const grantReference = months >= 12 ? `legacy:${subscription.order_code}` : null;
   const household = await entitlementService.activateHouseholdPlan(db, userId, {
     planCode: 'antam_2',
     billingPeriod: months >= 12 ? 'yearly' : 'monthly',
@@ -388,7 +397,12 @@ async function activateSubscription(db, userId, subscription, transfer) {
     originalTransactionId: subscription.order_code,
     startsAt: new Date(),
     expiresAt,
+    grantReference,
   });
+  if (grantReference)
+    await entitlementService.grantAnnualConsultationCredits(
+      db, household.id, planDefinition('antam_2').annualConsultationCredits, grantReference
+    );
   await db.query(
     `INSERT INTO vnd_payment_journal
        (transaction_id, legacy_subscription_id, kind, debit_account, credit_account, amount_vnd)
@@ -411,7 +425,9 @@ async function activateSubscription(db, userId, subscription, transfer) {
     amountMinor: transfer.amount,
     currency: 'VND',
   });
-  await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(db, household.id);
+  await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(
+    db, household.id, household.affectedUserIds
+  );
   return { ok: true, planCode: 'antam_2', expiresAt, householdId: household.id };
 }
 

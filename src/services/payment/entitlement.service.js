@@ -1,5 +1,7 @@
 'use strict';
 
+const { t } = require('../../i18n');
+const { insertNotificationRecord } = require('../notification/notification-dispatch.service');
 const { cacheDel } = require('../../lib/redis');
 const { planDefinition, localizedPlanName } = require('./subscription-catalog');
 const { lockPurchaseOwner } = require('./iap-revocation.service');
@@ -124,7 +126,6 @@ async function ensureHousehold(pool, ownerUserId) {
 async function householdOwnedBy(pool, ownerUserId) {
   const result = await pool.query(
     `SELECT h.*,
-            GREATEST(0,COALESCE((SELECT SUM(delta) FROM consultation_credit_ledger l WHERE l.household_id = h.id), 0) - (SELECT COUNT(*) FROM doctor_consultation_credit_reservations r WHERE r.household_id=h.id AND r.state='reserved'))::integer AS consultation_credits,
             (SELECT COUNT(*)::integer FROM subscription_household_members m WHERE m.household_id = h.id AND m.status = 'active') AS protected_member_count,
             EXISTS (SELECT 1 FROM subscription_household_members m WHERE m.household_id = h.id AND m.user_id = $1 AND m.status = 'active') AS is_protected_member
        FROM subscription_households h
@@ -138,7 +139,6 @@ async function householdOwnedBy(pool, ownerUserId) {
 async function householdProtecting(pool, userId) {
   const result = await pool.query(
     `SELECT h.*, m.added_at, true AS is_protected_member,
-            GREATEST(0,COALESCE((SELECT SUM(delta) FROM consultation_credit_ledger l WHERE l.household_id = h.id), 0) - (SELECT COUNT(*) FROM doctor_consultation_credit_reservations r WHERE r.household_id=h.id AND r.state='reserved'))::integer AS consultation_credits,
             (SELECT COUNT(*)::integer FROM subscription_household_members x WHERE x.household_id = h.id AND x.status = 'active') AS protected_member_count
        FROM subscription_household_members m
        JOIN subscription_households h ON h.id = m.household_id
@@ -150,7 +150,32 @@ async function householdProtecting(pool, userId) {
   return result.rows[0] || null;
 }
 
-function toEntitlement(household, userId) {
+async function getConsultationAllowance(db, household, userId) {
+  if (!isActiveHousehold(household) || household.plan_code === 'free' ||
+      household.billing_period !== 'yearly' || !household.current_consultation_grant)
+    return { available: 0, reserved: 0, personalAvailable: false };
+
+  const { rows: [allowance] } = await db.query(
+    `SELECT GREATEST(0, LEAST(g.delta, $4::int) - COUNT(r.task_id)::int) AS available,
+            COUNT(*) FILTER (WHERE r.state='reserved')::int AS reserved,
+            COALESCE(BOOL_OR(r.user_id=$3), false) AS already_used
+       FROM consultation_credit_ledger g
+       LEFT JOIN doctor_consultation_credit_reservations r
+         ON r.household_id=g.household_id AND r.grant_reference=g.reference_id
+        AND r.state IN ('reserved','consumed')
+      WHERE g.household_id=$1 AND g.reference_id=$2 AND g.reason='annual_grant'
+      GROUP BY g.delta`,
+    [household.id, household.current_consultation_grant, userId, planDefinition(household.plan_code).annualConsultationCredits]
+  );
+  const available = allowance?.available || 0;
+  return {
+    available,
+    reserved: allowance?.reserved || 0,
+    personalAvailable: household.is_protected_member === true && available > 0 && !allowance.already_used,
+  };
+}
+
+function toEntitlement(household, userId, allowance) {
   const active = isActiveHousehold(household);
   const planCode = active ? household.plan_code : 'free';
   const plan = planDefinition(planCode);
@@ -169,7 +194,10 @@ function toEntitlement(household, userId) {
     connectionLimit: plan.connectionLimit,
     billingPeriod: planCode === 'free' ? null : household?.billing_period || null,
     expiresAt: planCode === 'free' ? null : household?.current_period_end || null,
-    consultationCredits: Number(household?.consultation_credits || 0),
+    expiredPlanCode: planCode === 'free' ? household?.expired_plan_code || null : null,
+    expiredAt: planCode === 'free' ? household?.expired_at || null : null,
+    consultationCredits: allowance?.available || 0,
+    consultationCreditsAvailable: allowance?.personalAvailable ? 1 : 0,
     callCenterEnabled: planCode !== 'free' && isProtectedMember,
     automaticEarlySignals: planCode !== 'free' && isProtectedMember,
   };
@@ -185,19 +213,23 @@ async function getEntitlement(pool, userId) {
     household = await householdProtecting(pool, userId);
     if (!household) household = await householdOwnedBy(pool, userId);
   }
-  return toEntitlement(household, userId);
+  return toEntitlement(household, userId, await getConsultationAllowance(pool, household, userId));
 }
 
 async function activateHouseholdPlan(
   db,
   ownerUserId,
-  { planCode, billingPeriod, platform, productId, originalTransactionId, startsAt, expiresAt }
+  { planCode, billingPeriod, platform, productId, originalTransactionId, startsAt, expiresAt, grantReference }
 ) {
   const plan = planDefinition(planCode);
   if (plan.code === 'free')
     throw new Error('A paid Store transaction cannot activate the free plan');
 
   const household = await ensureHousehold(db, ownerUserId);
+  // Renewal webhooks and restored receipts may arrive out of order.
+  if (isActiveHousehold(household) && household.plan_code !== 'free' &&
+      new Date(household.current_period_end) > new Date(expiresAt))
+    return household;
   const updated = await db.query(
     `UPDATE subscription_households
         SET plan_code = $2,
@@ -209,6 +241,9 @@ async function activateHouseholdPlan(
             original_transaction_id = COALESCE($7, original_transaction_id),
             current_period_start = COALESCE($8, current_period_start, NOW()),
             current_period_end = $9,
+            current_consultation_grant = $10,
+            expired_plan_code = NULL,
+            expired_at = NULL,
             updated_at = NOW()
       WHERE id = $1
       RETURNING *`,
@@ -222,9 +257,11 @@ async function activateHouseholdPlan(
       originalTransactionId || null,
       startsAt || null,
       expiresAt,
+      grantReference || null,
     ]
   );
-  return updated.rows[0];
+  const affectedUserIds = await trimProtectedMembership(db, household.id, ownerUserId, plan.protectedMemberLimit);
+  return { ...updated.rows[0], affectedUserIds };
 }
 
 async function downgradeHouseholdToFree(db, ownerUserId, status = 'expired') {
@@ -232,29 +269,16 @@ async function downgradeHouseholdToFree(db, ownerUserId, status = 'expired') {
   const updated = await db.query(
     `UPDATE subscription_households
         SET plan_code = 'free', status = $2, billing_period = NULL,
-            protected_member_limit = 1, current_period_end = NULL, updated_at = NOW()
+            protected_member_limit = 1,
+            expired_plan_code = CASE WHEN $2 = 'expired' AND plan_code <> 'free' THEN plan_code ELSE expired_plan_code END,
+            expired_at = CASE WHEN $2 = 'expired' AND plan_code <> 'free' THEN current_period_end ELSE expired_at END,
+            current_period_end = NULL, current_consultation_grant = NULL, updated_at = NOW()
       WHERE owner_user_id = $1
       RETURNING *`,
     [ownerUserId, status]
   );
 
-  const excess = await db.query(
-    `UPDATE subscription_household_members m
-        SET status = 'removed', removed_at = NOW()
-      WHERE m.household_id = $1 AND m.status = 'active' AND m.user_id <> $2
-      RETURNING m.user_id`,
-    [household.id, ownerUserId]
-  );
-  for (const row of excess.rows) {
-    const own = await ensureHousehold(db, Number(row.user_id));
-    await db.query(
-      `INSERT INTO subscription_household_members (household_id, user_id, added_by)
-       VALUES ($1, $2, $2)
-       ON CONFLICT (household_id, user_id) DO UPDATE
-         SET status = 'active', added_at = NOW(), removed_at = NULL`,
-      [own.id, row.user_id]
-    );
-  }
+  const affectedUserIds = await trimProtectedMembership(db, household.id, ownerUserId, 1, true);
   await db.query(
     `INSERT INTO subscription_household_members (household_id, user_id, added_by)
      SELECT $1, $2, $2
@@ -269,12 +293,52 @@ async function downgradeHouseholdToFree(db, ownerUserId, status = 'expired') {
   await require('../integrations/crm-domain-events.service').enqueueHouseholdEntitlements(
     db,
     household.id,
-    excess.rows.map((row) => Number(row.user_id))
+    affectedUserIds
   );
-  return {
-    ...updated.rows[0],
-    affectedUserIds: excess.rows.map((row) => Number(row.user_id)),
-  };
+  if (status === 'expired' && household.plan_code !== 'free' && household.current_period_end) {
+    const { rows: [owner] } = await db.query(
+      'SELECT language_preference FROM users WHERE id=$1 AND deleted_at IS NULL',
+      [ownerUserId]
+    );
+    if (owner) {
+      const lang = owner.language_preference || 'vi';
+      await insertNotificationRecord(db, {
+        userId: ownerUserId,
+        type: 'subscription_expired',
+        priority: 'high',
+        title: t('push.subscription_expired_title', lang),
+        body: t('push.subscription_expired_body', lang),
+        data: { type: 'subscription_expired', expiresAt: new Date(household.current_period_end).toISOString() },
+      });
+    }
+  }
+  return { ...updated.rows[0], affectedUserIds };
+}
+
+async function trimProtectedMembership(db, householdId, ownerUserId, limit, keepOwnerOnly = false) {
+  const excess = await db.query(
+    `UPDATE subscription_household_members m
+        SET status = 'removed', removed_at = NOW()
+      WHERE m.household_id = $1 AND m.status = 'active'
+        AND m.user_id IN (
+          SELECT user_id FROM subscription_household_members
+           WHERE household_id = $1 AND status = 'active'
+           ORDER BY (user_id = $2) DESC, added_at, id OFFSET $3
+        ) AND m.user_id <> $2
+      RETURNING m.user_id`,
+    [householdId, ownerUserId, keepOwnerOnly ? 0 : limit]
+  );
+  for (const row of excess.rows) {
+    const own = await ensureHousehold(db, Number(row.user_id));
+    await db.query(
+      `INSERT INTO subscription_household_members (household_id, user_id, added_by)
+       VALUES ($1, $2, $2)
+       ON CONFLICT (household_id, user_id) DO UPDATE
+         SET status = 'active', added_at = NOW(), removed_at = NULL`,
+      [own.id, row.user_id]
+    );
+  }
+  return excess.rows.map((row) => Number(row.user_id));
 }
 
 async function grantAnnualConsultationCredits(
@@ -317,6 +381,7 @@ module.exports = {
   householdOwnedBy,
   householdProtecting,
   getEntitlement,
+  getConsultationAllowance,
   activateHouseholdPlan,
   downgradeHouseholdToFree,
   grantAnnualConsultationCredits,

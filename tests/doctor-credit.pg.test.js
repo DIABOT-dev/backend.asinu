@@ -33,6 +33,9 @@ suite('consultation credit policy on isolated PostgreSQL', () => {
     });
     await pool.query('CREATE TABLE users(id INTEGER PRIMARY KEY, deleted_at TIMESTAMPTZ)');
     await pool.query(
+      fs.readFileSync(path.join(__dirname, '../db/migrations/072_iap_receipts.sql'), 'utf8')
+    );
+    await pool.query(
       "CREATE TABLE doctor_task_outbox(tenant_id TEXT,payload JSONB,status TEXT DEFAULT 'pending')"
     );
     const migration = fs
@@ -48,10 +51,13 @@ suite('consultation credit policy on isolated PostgreSQL', () => {
         'utf8'
       )
     );
+    await pool.query(
+      fs.readFileSync(path.join(__dirname, '../db/migrations/154_subscription_lifecycle_allowances.sql'), 'utf8')
+    );
     await pool.query('INSERT INTO users(id) VALUES(1),(2),(3)');
     household = (
       await pool.query(
-        "INSERT INTO subscription_households(owner_user_id,plan_code,status,billing_period,protected_member_limit,current_period_end) VALUES(1,'antam_2','active','yearly',2,NOW()+INTERVAL '1 year') RETURNING id"
+        "INSERT INTO subscription_households(owner_user_id,plan_code,status,billing_period,protected_member_limit,current_period_end,current_consultation_grant) VALUES(1,'antam_2','active','yearly',2,NOW()+INTERVAL '1 year','demo-yearly') RETURNING id"
       )
     ).rows[0].id;
     await pool.query(
@@ -143,6 +149,22 @@ suite('consultation credit policy on isolated PostgreSQL', () => {
     ).toBe(1);
     expect(await balance()).toBe(2);
   });
+  test('renewal starts a fresh allowance even with a case still held in the prior period', async () => {
+    await reserve(1, 'prior');
+    await pool.query(
+      "INSERT INTO consultation_credit_ledger(household_id,delta,reason,reference_id) VALUES($1,2,'annual_grant','renewal')",
+      [household]
+    );
+    await pool.query("UPDATE subscription_households SET current_consultation_grant='renewal' WHERE id=$1", [household]);
+    const { getEntitlement } = require('../src/services/payment/entitlement.service');
+    expect(await getEntitlement(pool, 1)).toMatchObject({ consultationCredits: 2, consultationCreditsAvailable: 1 });
+    await settleConsultationCredit(pool, 1, 'demo-clinic', 'prior', 'completed');
+    expect(await getEntitlement(pool, 1)).toMatchObject({ consultationCredits: 2, consultationCreditsAvailable: 1 });
+    await reserve(1, 'new');
+    expect(await getEntitlement(pool, 1)).toMatchObject({ consultationCredits: 1, consultationCreditsAvailable: 0 });
+    expect(await getEntitlement(pool, 2)).toMatchObject({ consultationCredits: 1, consultationCreditsAvailable: 1 });
+  });
+
   test('duplicate task id is stable and cannot be claimed by another patient or tenant', async () => {
     const [a, b] = await Promise.all([reserve(1, 'demo-duplicate'), reserve(1, 'demo-duplicate')]);
     expect(a.state).toBe('reserved');

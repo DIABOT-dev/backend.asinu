@@ -347,6 +347,83 @@ describeDatabase('API contract regressions', () => {
     expect(result.profile.dateOfBirth).toBe('1960-01-02');
   });
 
+  test('concurrent acceptances respect the sender’s Free connection limit', async () => {
+    const sender = await createUser('concurrent-invite-sender');
+    const first = await createUser('concurrent-invite-first');
+    const second = await createUser('concurrent-invite-second');
+    const { rows: invites } = await pool.query(
+      `INSERT INTO user_connections (requester_id, addressee_id, requested_by, status)
+       VALUES ($1,$2,$1,'pending'), ($1,$3,$1,'pending') RETURNING id, addressee_id`,
+      [sender, first, second]
+    );
+    const accepted = await Promise.all(invites.map(row =>
+      careCircleService.acceptInvitation(pool, row.id, row.addressee_id)
+    ));
+    expect(accepted.filter(result => result.ok)).toHaveLength(1);
+    expect(accepted.find(result => !result.ok)).toMatchObject({ code: 'CARE_CIRCLE_LIMIT', statusCode: 403 });
+    expect((await pool.query(
+      "SELECT id FROM user_connections WHERE requester_id=$1 AND status='accepted'", [sender]
+    )).rowCount).toBe(1);
+  });
+
+  test('an invitation sent by an An Tam account is rechecked after the sender expires', async () => {
+    const sender = await createUser('expiring-invite-sender');
+    const initial = await createUser('expiring-invite-connected');
+    const addressee = await createUser('expiring-invite-pending');
+    await connectUsers(sender, initial);
+    const { activateHouseholdPlan } = require('../src/services/payment/entitlement.service');
+    await activateHouseholdPlan(pool, sender, {
+      planCode: 'antam_2', billingPeriod: 'monthly', platform: 'legacy',
+      expiresAt: new Date(Date.now() + 86400000),
+    });
+    const invitation = await careCircleService.createInvitation(pool, sender, { addressee_id: addressee });
+    expect(invitation.ok).toBe(true);
+    await pool.query("UPDATE subscription_households SET current_period_end=NOW()-INTERVAL '1 minute' WHERE owner_user_id=$1", [sender]);
+    expect(await careCircleService.acceptInvitation(pool, invitation.invitation.id, addressee))
+      .toMatchObject({ ok: false, code: 'CARE_CIRCLE_LIMIT' });
+  });
+
+  test('family Early Signals use directional consent and stop routine alerts after expiry', async () => {
+    const owner = await createUser('paid-signal-owner');
+    const person = await createUser('paid-signal-member');
+    const connectionId = await connectUsers(owner, person);
+    const { activateHouseholdPlan } = require('../src/services/payment/entitlement.service');
+    const { addProtectedMember } = require('../src/services/payment/household.service');
+    const { latest, familyLatest } = require('../src/services/early-signal/early-signal.service');
+    const { hasCurrentRecipientPermission } = require('../src/services/notification/notification-dispatch.service');
+    await activateHouseholdPlan(pool, owner, {
+      planCode: 'antam_2', billingPeriod: 'monthly', platform: 'legacy',
+      expiresAt: new Date(Date.now() + 86400000),
+    });
+    await addProtectedMember(pool, owner, person);
+    const createAssessment = async (trigger, severity, redFlag) => (await pool.query(
+      `INSERT INTO early_signal_assessments (user_id, requested_by, trigger_type,
+         window_start, window_end, input_snapshot, severity, is_red_flag, summary, disclaimer,
+         output_snapshot, audit_hash)
+       VALUES ($1,$1,$2,CURRENT_DATE-29,CURRENT_DATE,'{}',$3,$4,'Fixture','Fixture','{}','fixture')
+       RETURNING id`, [person, trigger, severity, redFlag]
+    )).rows[0];
+    const assessment = await createAssessment('weekly', 'monitor', false);
+    const notification = { user_id: owner, type: 'early_signal', data: {
+      assessmentId: String(assessment.id), userId: String(person),
+    } };
+    await expect(latest(pool, person, owner)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await familyLatest(pool, owner)).toEqual([]);
+    await careCircleService.updateHealthAccess(pool, connectionId, person, true);
+    expect(await latest(pool, person, owner)).toMatchObject({ id: assessment.id });
+    expect(await familyLatest(pool, owner)).toHaveLength(1);
+    expect(await hasCurrentRecipientPermission(pool, notification)).toBe(true);
+    await pool.query("UPDATE subscription_households SET current_period_end=NOW()-INTERVAL '1 minute' WHERE owner_user_id=$1", [owner]);
+    expect(await hasCurrentRecipientPermission(pool, notification)).toBe(false);
+    await expect(latest(pool, person, owner)).rejects.toMatchObject({ statusCode: 403 });
+    expect(await latest(pool, person, person)).toMatchObject({ id: assessment.id });
+    const urgent = await createAssessment('manual', 'urgent', true);
+    const urgentNotice = { ...notification, data: { ...notification.data, assessmentId: String(urgent.id) } };
+    expect(await hasCurrentRecipientPermission(pool, urgentNotice)).toBe(true);
+    await pool.query('DELETE FROM user_connections WHERE id=$1', [connectionId]);
+    expect(await hasCurrentRecipientPermission(pool, urgentNotice)).toBe(false);
+  });
+
   test('rejected invitation response does not report the deleted row as pending', async () => {
     const requesterId = await createUser('invite-requester');
     const addresseeId = await createUser('invite-addressee');

@@ -40,10 +40,8 @@ async function enqueueUserEntitlements(db, userIds, options = {}) {
   ]);
   const rows = await db.query(
     `SELECT u.id,h.id household_id,h.owner_user_id,h.plan_code,h.status,h.billing_period,
-    h.protected_member_limit,h.current_period_end,m.user_id IS NOT NULL AS is_protected_member,
-    (SELECT COUNT(*)::int FROM subscription_household_members x WHERE x.household_id=h.id AND x.status='active') protected_member_count,
-    COALESCE((SELECT SUM(delta)::int FROM consultation_credit_ledger WHERE household_id=h.id),0) credits,
-    (SELECT COUNT(*)::int FROM doctor_consultation_credit_reservations WHERE household_id=h.id AND state='reserved') reserved
+    h.protected_member_limit,h.current_period_end,h.current_consultation_grant,m.user_id IS NOT NULL AS is_protected_member,
+    (SELECT COUNT(*)::int FROM subscription_household_members x WHERE x.household_id=h.id AND x.status='active') protected_member_count
     FROM users u LEFT JOIN subscription_household_members m ON m.user_id=u.id AND m.status='active'
     LEFT JOIN subscription_households h ON h.id=m.household_id OR (m.household_id IS NULL AND h.owner_user_id=u.id)
     WHERE u.id=ANY($1::integer[]) AND u.deleted_at IS NULL ORDER BY u.id`,
@@ -55,6 +53,9 @@ async function enqueueUserEntitlements(db, userIds, options = {}) {
       row.plan_code !== 'free' &&
       row.current_period_end &&
       new Date(row.current_period_end) > new Date();
+    const allowance = await require('../payment/entitlement.service').getConsultationAllowance(
+      db, { ...row, id: row.household_id }, row.id
+    );
     await enqueueProjection(
       db,
       'entitlement.updated',
@@ -70,8 +71,8 @@ async function enqueueUserEntitlements(db, userIds, options = {}) {
         is_protected_member: row.is_protected_member === true,
         protected_member_limit: active ? Number(row.protected_member_limit) : 1,
         protected_member_count: Number(row.protected_member_count || 0),
-        credit_available: active ? Math.max(0, Number(row.credits) - Number(row.reserved)) : 0,
-        credit_reserved: Number(row.reserved || 0),
+        credit_available: allowance.available,
+        credit_reserved: allowance.reserved,
         expires_at: active ? new Date(row.current_period_end).toISOString() : null,
       },
       options

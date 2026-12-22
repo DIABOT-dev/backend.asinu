@@ -1,7 +1,6 @@
 'use strict';
 
-const { isActiveHousehold } = require('./entitlement.service');
-const { invalidateHouseholdEntitlements } = require('./entitlement.service');
+const { getConsultationAllowance, invalidateHouseholdEntitlements } = require('./entitlement.service');
 
 const conflict = () =>
   Object.assign(new Error('The consultation id belongs to another request.'), {
@@ -12,51 +11,24 @@ const conflict = () =>
 async function loadEligibleWallet(db, userId, lock = false) {
   const household = (
     await db.query(
-      `SELECT h.* FROM subscription_households h
+      `SELECT h.*, true AS is_protected_member FROM subscription_households h
     JOIN subscription_household_members m ON m.household_id=h.id AND m.status='active'
     WHERE m.user_id=$1 ORDER BY (h.owner_user_id=$1) ASC,h.updated_at DESC LIMIT 1 ${lock ? 'FOR UPDATE OF h' : ''}`,
       [userId]
     )
   ).rows[0];
-  if (
-    !household ||
-    !isActiveHousehold(household) ||
-    household.billing_period !== 'yearly' ||
-    household.plan_code === 'free'
-  )
-    return null;
-  const grant = (
-    await db.query(
-      `SELECT reference_id,delta FROM consultation_credit_ledger WHERE household_id=$1
-    AND reason='annual_grant' ORDER BY created_at DESC,id DESC LIMIT 1`,
-      [household.id]
-    )
-  ).rows[0];
-  if (!grant) return null;
-  const balance = (
-    await db.query(
-      `SELECT
-    COALESCE((SELECT SUM(delta) FROM consultation_credit_ledger WHERE household_id=$1),0)::int
-      -(SELECT COUNT(*) FROM doctor_consultation_credit_reservations WHERE household_id=$1 AND state='reserved')::int AS available,
-    EXISTS(SELECT 1 FROM doctor_consultation_credit_reservations WHERE user_id=$2 AND grant_reference=$3 AND state IN ('reserved','consumed')) AS used,
-    (SELECT COUNT(*)::int FROM doctor_consultation_credit_reservations WHERE grant_reference=$3 AND state IN ('reserved','consumed')) AS grant_used`,
-      [household.id, userId, grant.reference_id]
-    )
-  ).rows[0];
+  if (!household) return null;
+  const allowance = await getConsultationAllowance(db, household, userId);
   return {
     householdId: household.id,
-    grantReference: grant.reference_id,
-    available: Math.max(0, Number(balance.available)),
-    personalAvailable:
-      !balance.used &&
-      Number(balance.available) > 0 &&
-      Number(balance.grant_used) < Number(grant.delta),
+    grantReference: household.current_consultation_grant,
+    personalAvailable: allowance.personalAvailable,
   };
 }
 
 // Called inside the same transaction as task/outbox creation. Holding the
 // household row serializes simultaneous requests from protected members.
-async function reserveConsultationCredit(db, userId, tenantId, taskId) {
+async function reserveConsultationCredit(db, userId, tenantId, taskId, { persistNone = true } = {}) {
   let existing = (
     await db.query(
       'SELECT * FROM doctor_consultation_credit_reservations WHERE task_id=$1 FOR UPDATE',
@@ -92,6 +64,7 @@ async function reserveConsultationCredit(db, userId, tenantId, taskId) {
     return { state: existing.state, householdId: existing.household_id };
   }
   const reserved = wallet?.personalAvailable === true;
+  if (!reserved && !persistNone) return { state: 'none', householdId: null };
   const result = await db.query(
     `INSERT INTO doctor_consultation_credit_reservations(task_id,tenant_id,user_id,household_id,grant_reference,state)
     VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(task_id) DO NOTHING RETURNING state`,

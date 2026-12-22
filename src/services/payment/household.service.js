@@ -65,7 +65,7 @@ async function assertConnected(pool, ownerUserId, memberUserId) {
       WHERE status = 'accepted'
         AND ((requester_id = $1 AND addressee_id = $2)
           OR (requester_id = $2 AND addressee_id = $1))
-      LIMIT 1`,
+      LIMIT 1 FOR SHARE`,
     [ownerUserId, memberUserId]
   );
   if (!connection.rowCount) {
@@ -77,26 +77,21 @@ async function addProtectedMember(pool, ownerUserId, memberUserId, lang = 'vi') 
   if (!Number.isInteger(Number(memberUserId)) || Number(memberUserId) <= 0) {
     throw serviceError('error.household_invalid_member', 400, 'INVALID_MEMBER');
   }
-  await assertConnected(pool, ownerUserId, Number(memberUserId));
   const priorHousehold = await entitlementService.householdProtecting(pool, Number(memberUserId));
   if (entitlementService.isExpiredHousehold(priorHousehold)) {
     await entitlementService.reconcileExpiredHousehold(pool, priorHousehold);
   }
 
   await transaction(pool, async (db) => {
-    const household = await entitlementService.householdOwnedBy(db, ownerUserId);
-    await db.query('SELECT id FROM subscription_households WHERE id = $1 FOR UPDATE', [
-      household.id,
-    ]);
-    const plan = planDefinition(
-      ['active', 'grace_period'].includes(household.status) &&
-        (household.plan_code === 'free' ||
-          Boolean(
-            household.current_period_end && new Date(household.current_period_end) > new Date()
-          ))
-        ? household.plan_code
-        : 'free'
+    await assertConnected(db, ownerUserId, Number(memberUserId));
+    const owned = await entitlementService.householdOwnedBy(db, ownerUserId);
+    const { rows: [household] } = await db.query(
+      'SELECT * FROM subscription_households WHERE id = $1 FOR UPDATE', [owned.id]
     );
+    const plan = planDefinition(entitlementService.isActiveHousehold(household) ? household.plan_code : 'free');
+    if (plan.code === 'free' && Number(memberUserId) !== Number(ownerUserId)) {
+      throw serviceError('error.an_tam_required', 403, 'AN_TAM_REQUIRED');
+    }
     const current = await db.query(
       `SELECT m.household_id, h.owner_user_id, h.plan_code, h.status
          FROM subscription_household_members m
@@ -116,22 +111,7 @@ async function addProtectedMember(pool, ownerUserId, memberUserId, lang = 'vi') 
         WHERE household_id = $1 AND status = 'active'`,
       [household.id]
     );
-    let memberCount = Number(countResult.rows[0]?.count || 0);
-    if (
-      memberCount >= plan.protectedMemberLimit &&
-      plan.code !== 'free' &&
-      Number(memberUserId) !== Number(ownerUserId)
-    ) {
-      const removedOwner = await db.query(
-        `UPDATE subscription_household_members
-            SET status = 'removed', removed_at = NOW()
-          WHERE household_id = $1 AND user_id = $2 AND status = 'active'
-          RETURNING id`,
-        [household.id, ownerUserId]
-      );
-      if (removedOwner.rowCount) memberCount -= 1;
-    }
-    if (memberCount >= plan.protectedMemberLimit) {
+    if (Number(countResult.rows[0]?.count || 0) >= plan.protectedMemberLimit) {
       throw serviceError('error.household_limit', 409, 'PROTECTED_MEMBER_LIMIT', {
         plan: localizedPlanName(plan.code, lang),
         count: plan.protectedMemberLimit,

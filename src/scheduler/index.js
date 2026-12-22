@@ -17,6 +17,7 @@ const { runNightlyCycle } = require('../services/checkin/rnd-cycle.service');
 const { updateAllSegments } = require('../services/profile/lifecycle.service');
 const {
   runDailyLifecycleNotifications,
+  runSubscriptionExpiringSoon,
 } = require('../services/notification/lifecycle.notification.service');
 const {
   dispatchPendingNotifications,
@@ -73,6 +74,7 @@ function startScheduler(pool) {
   safeCron('* * * * *', 'subscription_expiry', () =>
     require('../services/payment/entitlement.service').expireDueSubscriptions(pool)
   );
+  safeCron('*/15 * * * *', 'subscription_renewal_reminders', () => runSubscriptionExpiringSoon(pool));
   safeCron('*/15 * * * * *', 'v21_medication_and_coins', async () => {
     const maintenance = require('../services/v21/maintenance.service');
     await maintenance.endPausedCalls(pool);

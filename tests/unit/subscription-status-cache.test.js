@@ -59,7 +59,10 @@ describe('subscription status cache', () => {
   });
 
   test('retains a valid free 1/1 cached snapshot', async () => {
-    const cached = { isAnTam: false, protectedMemberCount: 1, protectedMemberLimit: 1 };
+    const cached = {
+      isAnTam: false, protectedMemberCount: 1, protectedMemberLimit: 1,
+      consultationCreditsAvailable: 0, expiredPlanCode: null,
+    };
     cacheGet.mockResolvedValue(cached);
     expect(await getStatus({}, 7)).toEqual(cached);
     expect(entitlementService.getEntitlement).not.toHaveBeenCalled();

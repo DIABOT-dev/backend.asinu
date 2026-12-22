@@ -11,6 +11,11 @@ function localizedPlanName(planCode, lang = 'vi') {
   }
 }
 
+const configuredConnectionLimit = Number(process.env.CARE_CIRCLE_AN_TAM_LIMIT);
+const paidConnectionLimit = Number.isSafeInteger(configuredConnectionLimit) && configuredConnectionLimit > 0
+  ? configuredConnectionLimit
+  : 20;
+
 const PLAN_DEFINITIONS = Object.freeze({
   free: Object.freeze({
     code: 'free',
@@ -23,7 +28,7 @@ const PLAN_DEFINITIONS = Object.freeze({
   antam_2: Object.freeze({
     code: 'antam_2',
     protectedMemberLimit: 2,
-    connectionLimit: Number(process.env.CARE_CIRCLE_AN_TAM_LIMIT || 20),
+    connectionLimit: paidConnectionLimit,
     monthlyPriceVnd: 149000,
     yearlyPriceVnd: 1199000,
     annualConsultationCredits: 2,
@@ -31,7 +36,7 @@ const PLAN_DEFINITIONS = Object.freeze({
   antam_4: Object.freeze({
     code: 'antam_4',
     protectedMemberLimit: 4,
-    connectionLimit: Number(process.env.CARE_CIRCLE_AN_TAM_LIMIT || 20),
+    connectionLimit: paidConnectionLimit,
     monthlyPriceVnd: 199000,
     yearlyPriceVnd: 1499000,
     annualConsultationCredits: 4,
@@ -39,7 +44,7 @@ const PLAN_DEFINITIONS = Object.freeze({
   antam_8: Object.freeze({
     code: 'antam_8',
     protectedMemberLimit: 8,
-    connectionLimit: Number(process.env.CARE_CIRCLE_AN_TAM_LIMIT || 20),
+    connectionLimit: paidConnectionLimit,
     monthlyPriceVnd: 249000,
     yearlyPriceVnd: 1799000,
     annualConsultationCredits: 8,

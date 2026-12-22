@@ -52,6 +52,9 @@ describe('subscription household service', () => {
     const client = { release: jest.fn(), query: jest.fn(async sql => {
       if (['BEGIN', 'COMMIT', 'ROLLBACK'].includes(sql)) throw Error('Do not end the caller transaction');
       if (sql.includes('COUNT(*)')) return { rows: [{ count: 1 }], rowCount: 1 };
+      if (sql.includes('SELECT * FROM subscription_households')) return { rows: [{
+        id: 14, plan_code: 'antam_2', status: 'active', current_period_end: new Date(Date.now() + 86400000),
+      }], rowCount: 1 };
       if (sql.includes('SELECT m.household_id')) return { rows: [], rowCount: 0 };
       if (sql.includes('u.phone_number')) return { rows: [{ user_id: 8, name: 'Người thử' }], rowCount: 1 };
       return { rows: [], rowCount: 1 };

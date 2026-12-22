@@ -675,6 +675,7 @@
   "voice.ai_parse_error": "AI không thể phân tích dữ liệu. Vui lòng thử lại.",
   "voice.invalid_data": "Không nhận ra số liệu hợp lệ. Vui lòng nói rõ hơn.",
   "voice.invalid_log_type": "log_type không hợp lệ. Phải là: {{types}}.",
+  "careCircle.requester_limit_reached": "Người gửi lời mời đã đạt giới hạn kết nối hiện tại.",
   "careCircle.premium_limit_reached": "Đã đạt giới hạn tối đa {{limit}} kết nối",
   "careCircle.upgrade_premium": "Tài khoản miễn phí chỉ kết nối được 1 người. Nâng cấp An Tâm để kết nối nhiều người thân/người chăm sóc hơn.",
   "careCircle.upgrade_premium_accept": "Tài khoản miễn phí chỉ kết nối được 1 người. Nâng cấp An Tâm để chấp nhận thêm lời mời.",

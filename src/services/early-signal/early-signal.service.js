@@ -165,23 +165,8 @@ async function assertCanView(pool, targetUserId, actorUserId) {
   if (!entitlement.automaticEarlySignals) {
     throw serviceError('Early signal access denied', 403, 'FORBIDDEN', 'early_signal.no_access');
   }
-  const allowed = await pool.query(
-    `SELECT 1
-       FROM subscription_households h
-       JOIN subscription_household_members m ON m.household_id = h.id
-      WHERE h.owner_user_id = $1 AND m.user_id = $2 AND m.status = 'active'
-      UNION ALL
-     SELECT 1
-       FROM user_connections c
-      WHERE c.status = 'accepted'
-        AND ((c.requester_id = $1 AND c.addressee_id = $2)
-          OR (c.addressee_id = $1 AND c.requester_id = $2))
-        AND (COALESCE((c.permissions->>'can_view_logs')::boolean, false)
-          OR COALESCE((c.permissions->>'can_receive_alerts')::boolean, false))
-      LIMIT 1`,
-    [actorUserId, targetUserId]
-  );
-  if (!allowed.rowCount) {
+  const { verifyCaregiverAccess } = require('../care-circle/careCircle.service');
+  if (!(await verifyCaregiverAccess(pool, actorUserId, targetUserId))) {
     throw serviceError('Early signal access denied', 403, 'FORBIDDEN', 'early_signal.no_access');
   }
 }
@@ -496,11 +481,6 @@ async function notifyFamily(pool, userId, assessment) {
       `SELECT DISTINCT u.id, u.push_token, COALESCE(u.language_preference, 'vi') AS lang
        FROM users u
        JOIN (
-         SELECT h.owner_user_id AS family_id
-           FROM subscription_household_members m
-           JOIN subscription_households h ON h.id = m.household_id
-          WHERE m.user_id = $1 AND m.status = 'active' AND h.owner_user_id <> $1
-         UNION
          SELECT CASE WHEN c.requester_id = $1 THEN c.addressee_id ELSE c.requester_id END
            FROM user_connections c
           WHERE c.status = 'accepted' AND (c.requester_id = $1 OR c.addressee_id = $1)
@@ -694,6 +674,14 @@ async function familyLatest(pool, ownerUserId, lang = 'vi') {
       WHERE h.owner_user_id = $1 AND a.id IS NOT NULL
         AND h.plan_code <> 'free' AND h.status IN ('active', 'grace_period')
         AND h.current_period_end > NOW()
+        AND (m.user_id = $1 OR EXISTS (
+          SELECT 1 FROM user_connections c WHERE c.status = 'accepted'
+            AND LEAST(c.requester_id, c.addressee_id) = LEAST(m.user_id, $1)
+            AND GREATEST(c.requester_id, c.addressee_id) = GREATEST(m.user_id, $1)
+            AND CASE WHEN c.requester_id = m.user_id
+              THEN c.permissions->'can_view_logs' = 'true'::jsonb
+              ELSE c.addressee_can_view_logs END
+        ))
       ORDER BY a.user_id, a.created_at DESC`,
     [ownerUserId, t('early_signal.subject_fallback', normalizeLang(lang))]
   );

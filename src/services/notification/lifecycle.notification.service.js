@@ -3,21 +3,20 @@
  *
  * Bao gồm:
  *  - subscription_expiring_soon (3 ngày trước hết hạn, dedup theo expires_at)
- *  - subscription_expired (sau khi hết hạn, một lần duy nhất)
  *  - weekly_wellness_summary (Chủ nhật)
  *  - profile_incomplete (3 ngày sau signup, chỉ 1 lần)
  */
 
 const { sendAndSave } = require('./basic.notification.service');
 const { t } = require('../../i18n');
-const { emitCrmEventAsync } = require('../integrations/crm-event.service');
+const { enqueueCrmEvent } = require('../integrations/crm-event.service');
 
 const EXPIRING_DAYS_BEFORE = 3;
 const PROFILE_INCOMPLETE_DAYS_AFTER_SIGNUP = 3;
 
 /**
  * Notify An Tam plan owners whose subscription expires soon.
- * Dedup via notifications table (same-type 24h check).
+ * One reminder per paid period.
  */
 async function runSubscriptionExpiringSoon(pool) {
   const { rows } = await pool.query(
@@ -34,7 +33,7 @@ async function runSubscriptionExpiringSoon(pool) {
          SELECT 1 FROM notifications n
          WHERE n.user_id = u.id
            AND n.type = 'subscription_expiring_soon'
-           AND n.created_at >= NOW() - INTERVAL '24 hours'
+           AND n.data->>'expiresAt' = to_char(h.current_period_end AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
        )`
   );
 
@@ -50,7 +49,7 @@ async function runSubscriptionExpiringSoon(pool) {
     // The notification scheduler is also the source of truth for the CRM
     // lifecycle event. A stable event id prevents duplicate CRM rows while
     // this 3-day window is scanned on every scheduler run.
-    emitCrmEventAsync(
+    await enqueueCrmEvent(
       pool,
       'subscription.expiring',
       {
@@ -68,60 +67,9 @@ async function runSubscriptionExpiringSoon(pool) {
       'subscription_expiring_soon',
       t('push.subscription_expiring_title', lang),
       t('push.subscription_expiring_body', lang, { days }),
-      { expiresAt, days: String(days) }
-    );
-    if (ok) sent++;
-  }
-  return { checked: rows.length, sent };
-}
-
-/**
- * Notify owners whose An Tam plan just expired (within last 24 hours), once.
- * Note: backend logic should already downgrade them at expires_at.
- */
-async function runSubscriptionExpired(pool) {
-  const { rows } = await pool.query(
-    `SELECT u.id, u.push_token, h.current_period_end AS subscription_expires_at,
-            COALESCE(u.language_preference, 'vi') AS lang
-     FROM subscription_households h
-     JOIN users u ON u.id = h.owner_user_id
-     WHERE h.plan_code <> 'free'
-       AND h.current_period_end IS NOT NULL
-       AND h.current_period_end <= NOW()
-       AND h.current_period_end >= NOW() - INTERVAL '24 hours'
-       AND u.deleted_at IS NULL
-       AND NOT EXISTS (
-         SELECT 1 FROM notifications n
-         WHERE n.user_id = u.id
-           AND n.type = 'subscription_expired'
-           AND n.created_at >= u.subscription_expires_at
-       )`
-  );
-
-  let sent = 0;
-  for (const u of rows) {
-    const lang = u.lang;
-    const ok = await sendAndSave(
-      pool,
-      { id: u.id, push_token: u.push_token },
-      'subscription_expired',
-      t('push.subscription_expired_title', lang),
-      t('push.subscription_expired_body', lang),
-      {}
-    );
-    const expiresAt = u.subscription_expires_at
-      ? new Date(u.subscription_expires_at).toISOString()
-      : null;
-    emitCrmEventAsync(
-      pool,
-      'subscription.expired',
-      {
-        user_id: String(u.id),
-        state: 'churn',
-        status: 'expired',
-        expires_at: expiresAt,
-      },
-      { event_id: `subscription.expired:${u.id}:${expiresAt ?? 'unknown'}` }
+      { expiresAt, days: String(days), eventId: `subscription.expiring:${u.id}:${expiresAt}` },
+      null,
+      { waitForPush: false }
     );
     if (ok) sent++;
   }
@@ -212,8 +160,6 @@ async function runProfileIncomplete(pool) {
  */
 async function runDailyLifecycleNotifications(pool, { dayOfWeek = null } = {}) {
   const results = {
-    expiringSoon: await runSubscriptionExpiringSoon(pool).catch((e) => ({ error: e.message })),
-    expired: await runSubscriptionExpired(pool).catch((e) => ({ error: e.message })),
     profileIncomplete: await runProfileIncomplete(pool).catch((e) => ({ error: e.message })),
   };
   // Weekly summary only on Sunday (dayOfWeek=0)
@@ -227,7 +173,6 @@ async function runDailyLifecycleNotifications(pool, { dayOfWeek = null } = {}) {
 
 module.exports = {
   runSubscriptionExpiringSoon,
-  runSubscriptionExpired,
   runWeeklyWellnessSummary,
   runProfileIncomplete,
   runDailyLifecycleNotifications,

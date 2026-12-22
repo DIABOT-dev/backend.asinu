@@ -392,26 +392,42 @@ async function acceptInvitation(pool, invitationId, userId, lang = 'vi') {
   try {
     await client.query('BEGIN');
 
-    // Lock user's connections to prevent concurrent accepts exceeding limit.
-    // Postgres disallows FOR UPDATE with aggregates, so lock rows in a subselect
-    // and count in the outer query.
-    const { rows: addresseeCount } = await client.query(
-      `SELECT COUNT(*) AS count FROM (
-         SELECT id FROM user_connections
-         WHERE (requester_id = $1 OR addressee_id = $1) AND status = 'accepted'
-         FOR UPDATE
-       ) locked`,
-      [userId]
+    const { rows: [pending] } = await client.query(
+      `SELECT requester_id FROM user_connections
+        WHERE id = $1 AND addressee_id = $2 AND status = 'pending' FOR UPDATE`,
+      [invitationId, userId]
     );
-    const addresseeEntitlement = await entitlementService.getEntitlement(client, userId);
-    const addresseeLimit = addresseeEntitlement.connectionLimit;
-    if (Number(addresseeCount[0].count) >= addresseeLimit) {
+    if (!pending) {
       await client.query('ROLLBACK');
+      return { ok: false, error: t('careCircle.invitation_not_found', lang), statusCode: 404 };
+    }
+
+    const participants = [Number(pending.requester_id), Number(userId)].sort((a, b) => a - b);
+    // Existing accepted rows cannot lock the empty range for a first connection.
+    // Serialize every acceptance involving either account before counting slots.
+    for (const participant of participants) {
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1), $2::integer)', [
+        'care-circle-connection', participant,
+      ]);
+    }
+    const { rows: counts } = await client.query(
+      `SELECT participant.id, COUNT(c.id) AS count
+         FROM unnest($1::integer[]) AS participant(id)
+         LEFT JOIN user_connections c
+           ON c.status = 'accepted' AND participant.id IN (c.requester_id, c.addressee_id)
+        GROUP BY participant.id`,
+      [participants]
+    );
+    for (const { id, count } of counts) {
+      const entitlement = await entitlementService.getEntitlement(client, id);
+      if (Number(count) < entitlement.connectionLimit) continue;
+      await client.query('ROLLBACK');
+      const key = id === Number(pending.requester_id)
+        ? 'careCircle.requester_limit_reached'
+        : entitlement.isAnTam ? 'careCircle.premium_limit_reached' : 'careCircle.upgrade_premium_accept';
       return {
         ok: false,
-        error: addresseeEntitlement.isAnTam
-          ? t('careCircle.premium_limit_reached', lang, { limit: addresseeLimit })
-          : t('careCircle.upgrade_premium_accept', lang),
+        error: t(key, lang, { limit: entitlement.connectionLimit }),
         code: 'CARE_CIRCLE_LIMIT',
         statusCode: 403,
       };

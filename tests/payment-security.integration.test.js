@@ -721,6 +721,43 @@ describeDatabase('payment security on PostgreSQL', () => {
     expect((await entitlement.getEntitlement(pool, userId)).planCode).toBe('antam_2');
   });
 
+  test.each([
+    ['antam_2', 'asinu.premium.yearly', 2],
+    ['antam_4', 'asinu.antam4.yearly', 4],
+    ['antam_8', 'asinu.antam8.yearly', 8],
+  ])('%s activates its allowance once, expires, then enables benefits after a new purchase', async (planCode, productId, credits) => {
+    const purchase = await seedPurchase({ planCode, productId });
+    expect(await subscriptionService.activateFromIap(pool, userId, purchase))
+      .toMatchObject({ ok: true, consultationCreditsGranted: credits });
+    expect(await subscriptionService.activateFromIap(pool, userId, purchase))
+      .toMatchObject({ ok: true, consultationCreditsGranted: 0 });
+    expect(await entitlement.getEntitlement(pool, userId)).toMatchObject({
+      planCode, consultationCredits: credits, consultationCreditsAvailable: 1,
+      callCenterEnabled: true, automaticEarlySignals: true,
+    });
+    await pool.query(
+      "UPDATE subscription_households SET current_period_end=NOW()-INTERVAL '1 minute' WHERE owner_user_id=$1",
+      [userId]
+    );
+    expect(await entitlement.getEntitlement(pool, userId)).toMatchObject({
+      planCode: 'free', expiredPlanCode: planCode, consultationCredits: 0, consultationCreditsAvailable: 0,
+      callCenterEnabled: false, automaticEarlySignals: false,
+    });
+    const [monthlyId] = productId.split('.yearly');
+    const repurchase = await seedPurchase({
+      planCode, productId: `${monthlyId}.monthly`, billingPeriod: 'monthly',
+      expiresAt: new Date(Date.now() + 86_400_000 * 2).toISOString(),
+    });
+    expect(await subscriptionService.activateFromIap(pool, userId, repurchase))
+      .toMatchObject({ ok: true, consultationCreditsGranted: 0 });
+    expect(await entitlement.getEntitlement(pool, userId)).toMatchObject({
+      planCode, billingPeriod: 'monthly', expiredPlanCode: null, consultationCredits: 0,
+      consultationCreditsAvailable: 0, callCenterEnabled: true, automaticEarlySignals: true,
+    });
+    await subscriptionService.activateFromIap(pool, userId, purchase);
+    expect(await entitlement.getEntitlement(pool, userId)).toMatchObject({ planCode, billingPeriod: 'monthly' });
+  });
+
   test('revocations are durable even when the webhook arrives before any receipt', async () => {
     const purchase = {
       platform: 'apple',

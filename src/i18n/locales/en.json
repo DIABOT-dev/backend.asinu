@@ -675,6 +675,7 @@
   "voice.ai_parse_error": "AI could not analyze the data. Please try again.",
   "voice.invalid_data": "Could not recognize valid data. Please speak more clearly.",
   "voice.invalid_log_type": "Invalid log_type. Must be: {{types}}.",
+  "careCircle.requester_limit_reached": "The person who sent this invitation has reached their connection limit.",
   "careCircle.premium_limit_reached": "Maximum connection limit of {{limit}} reached",
   "careCircle.upgrade_premium": "Free accounts can connect with 1 person only. Upgrade to An Tam to connect with more family or caregivers.",
   "careCircle.upgrade_premium_accept": "Free accounts can connect with 1 person only. Upgrade to An Tam to accept more invitations.",
