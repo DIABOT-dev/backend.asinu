@@ -58,11 +58,12 @@ suite('personalized check-in speech, real PostgreSQL', () => {
     }
   });
 
-  test('migration is idempotent and creates a private per-user default, not consent for existing users', async () => {
+  test('the migration is idempotent and defaults work without preference rows', async () => {
     expect(
       (await db.query('SELECT count(*) FROM checkin_call_voice_preferences')).rows[0].count
     ).toBe('0');
     expect((await service.preferences(db, 7)).preferences).toEqual(service.DEFAULTS);
+    expect((await service.preferences(db, 8)).preferences).toEqual(service.DEFAULTS);
   });
   test('real upsert and health query produce an own-user context with the declared schema', async () => {
     const saved = await service.savePreferences(db, 7, {
@@ -74,7 +75,7 @@ suite('personalized check-in speech, real PostgreSQL', () => {
     const notice = await service.userNotice(db, '20000000-0000-4000-8000-000000000001', 7);
     expect(notice.prompts.user_prompt).toContain('bác Nguyễn Thị Lan');
     expect(notice.context).toContain('125');
-    expect((await service.preferences(db, 8)).preferences.use_name).toBe(false);
+    expect((await service.preferences(db, 8)).preferences).toEqual(service.DEFAULTS);
   });
   test('neither a different user nor a family recipient can fetch private user prompts', async () => {
     await expect(
@@ -84,7 +85,7 @@ suite('personalized check-in speech, real PostgreSQL', () => {
       service.userNotice(db, '20000000-0000-4000-8000-000000000002', 8)
     ).rejects.toMatchObject({ statusCode: 404 });
   });
-  test('turning optional fields off deletes coordinates and updates the next spoken snapshot', async () => {
+  test('clearing the weather region removes coordinates and preserves personalized speech', async () => {
     await service.savePreferences(db, 7, {
       use_name: true,
       weather_enabled: true,
@@ -95,11 +96,11 @@ suite('personalized check-in speech, real PostgreSQL', () => {
       latitude: 10.8,
       longitude: 106.7,
     });
-    await service.savePreferences(db, 7, {});
-    expect((await service.preferences(db, 7)).preferences.location).toBeNull();
-    expect(
-      (await service.userNotice(db, '20000000-0000-4000-8000-000000000001', 7)).greeting
-    ).not.toContain('Lan');
+    await service.savePreferences(db, 7, { region: null, location: null });
+    expect((await service.preferences(db, 7)).preferences).toEqual(service.DEFAULTS);
+    const notice = await service.userNotice(db, '20000000-0000-4000-8000-000000000001', 7);
+    expect(notice.greeting).toContain('Lan');
+    expect(notice.weather).toBeNull();
   });
   test('deleting a user cascades to optional voice preferences', async () => {
     await service.savePreferences(db, 8, {});
