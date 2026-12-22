@@ -1,5 +1,8 @@
 'use strict';
 
+// Exercise sharing meal records when logging is enabled.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
+
 const fs = require('fs');
 const path = require('path');
 const { Client } = require('pg');
