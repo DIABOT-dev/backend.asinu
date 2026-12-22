@@ -1,3 +1,4 @@
+const { foodAndWaterLoggingEnabled, isLogTypeEnabled } = require('../../config/logging-availability');
 /**
  * Wellness Monitoring Service
  * Hệ thống theo dõi sức khỏe và thói quen người dùng
@@ -78,7 +79,9 @@ const scoreToStatus = (score, config = DEFAULT_CONFIG) => {
  * @param {string} sessionId - Session ID (optional)
  */
 async function logUserActivity(client, userId, activityType, activityData = {}, sessionId = null) {
-  if (activityType === 'HEALTH_MEASUREMENT' && activityData.type === 'weight') return null;
+  if (activityType === 'HEALTH_MEASUREMENT' && (activityData.type === 'weight' || !isLogTypeEnabled(activityData.type))) {
+    return null;
+  }
   const result = await client.query(
     `INSERT INTO user_activity_logs (user_id, activity_type, activity_data, session_id)
      VALUES ($1, $2, $3, $4)
@@ -294,7 +297,12 @@ async function calculateWellnessScore(client, userId) {
     `SELECT activity_type, activity_data, occurred_at
      FROM user_activity_logs
      WHERE user_id = $1 AND occurred_at >= NOW() - INTERVAL '7 days'
-       AND NOT (activity_type = 'HEALTH_MEASUREMENT' AND COALESCE(activity_data->>'type', '') = 'weight')
+       AND NOT (
+         activity_type = 'HEALTH_MEASUREMENT' AND (
+           COALESCE(activity_data->>'type', '') = 'weight'
+           OR (NOT ${foodAndWaterLoggingEnabled} AND COALESCE(activity_data->>'type', '') IN ('water', 'meal'))
+         )
+       )
      ORDER BY occurred_at DESC`,
     [userId]
   );

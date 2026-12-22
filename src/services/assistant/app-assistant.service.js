@@ -1,4 +1,5 @@
 'use strict';
+const { isAssistantActionEnabled } = require('../../config/logging-availability');
 
 const { z } = require('zod');
 const { callTextAi } = require('../ai/ai.service');
@@ -91,7 +92,7 @@ function heightMatches(value, evidence) {
 }
 function validatePlan(raw, request, medicationContext, profileContext) {
   const parsed = responseSchema.safeParse(raw);
-  if (!parsed.success) return null;
+  if (!parsed.success || parsed.data.actions.some(action => !isAssistantActionEnabled(action))) return null;
   const result = parsed.data;
   if (result.status !== 'ready') return result.actions.length === 0 && result.question.trim() ? result : null;
   if (!result.actions.length || result.question.trim()) return null;

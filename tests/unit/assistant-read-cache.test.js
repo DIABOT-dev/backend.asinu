@@ -1,4 +1,7 @@
 'use strict';
+
+// Exercise the retained logging paths with the temporary pause lifted.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
 jest.mock('../../src/services/ai/ai.service', () => ({ callTextAi: jest.fn() }));
 jest.mock('../../src/services/ai/ai-consent.service', () => ({
   ...jest.requireActual('../../src/services/ai/ai-consent.service'),

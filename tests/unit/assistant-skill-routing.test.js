@@ -1,3 +1,7 @@
+// Exercise the retained logging paths with the temporary pause lifted.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
+process.env.JOURNAL_SCREEN_ENABLED = 'true';
+
 jest.mock('../../src/services/ai/ai.service', () => ({ callTextAi: jest.fn() }));
 const { callTextAi } = require('../../src/services/ai/ai.service');
 const service = require('../../src/services/assistant/app-assistant.service');

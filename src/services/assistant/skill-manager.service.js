@@ -1,4 +1,5 @@
 'use strict';
+const { isAssistantActionEnabled } = require('../../config/logging-availability');
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -93,6 +94,7 @@ class SkillManager {
         const parsed = frontmatterSchema.parse(YAML.parse(header, { maxAliasCount: 0, uniqueKeys: true }));
         const meta = parsed.metadata.asinu;
         if (parsed.name !== entry.name || meta.group !== group.name || this.manifests.has(parsed.name)) throw new Error('Invalid or duplicate skill');
+        if (!isAssistantActionEnabled(meta.selector)) continue;
         const key = actionKey(meta.selector);
         if (this.actions.has(key)) throw new Error('Capability belongs to multiple skills');
         const manifest = { name: parsed.name, description: parsed.description, group: group.name, version: meta.version,

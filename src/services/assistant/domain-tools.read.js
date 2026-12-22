@@ -1,4 +1,5 @@
 'use strict';
+const { isMissionEnabled } = require('../../config/logging-availability');
 const c = require('../v21/common');
 const { t } = require('../../i18n');
 const taskLabel = (code, lang) => ({ CHECKIN: lang === 'en' ? 'Daily check-in' : 'Check-in hằng ngày', MED_ANSWER: lang === 'en' ? 'Medication response' : 'Phản hồi nhắc thuốc', VITAL: lang === 'en' ? 'Record a reading' : 'Ghi chỉ số', GIFT_OPEN: lang === 'en' ? 'Open fortune' : 'Mở lộc', WEEKLY: lang === 'en' ? 'Weekly routine' : 'Duy trì mỗi tuần' }[code] || (lang === 'en' ? 'Health activity' : 'Hoạt động sức khỏe'));
@@ -66,7 +67,7 @@ async function read(db, owner, tool, args, lang = 'vi', context = {}) {
     answer = rows.slice(0, 20).map((row, i) => `${i + 1}. ${row.title}\n${row.message}\n${local(row.created_at)}`).join('\n\n');
   } else if (tool === 'missions.status') {
     const rows = await require('../missions/missions.service').getMissions(db, owner);
-    answer = rows.filter(row => ['daily_checkin', 'log_bp', 'log_glucose', 'log_water'].includes(row.mission_key)).map(row => `${t(`mission.${row.mission_key}`, lang)}: ${Math.min(Number(row.progress), Number(row.goal))}/${row.goal}${row.status === 'completed' ? en ? ' (completed)' : ' (đã hoàn thành)' : ''}`).join('\n');
+    answer = rows.filter(row => isMissionEnabled(row.mission_key) && ['daily_checkin', 'log_bp', 'log_glucose', 'log_water'].includes(row.mission_key)).map(row => `${t(`mission.${row.mission_key}`, lang)}: ${Math.min(Number(row.progress), Number(row.goal))}/${row.goal}${row.status === 'completed' ? en ? ' (completed)' : ' (đã hoàn thành)' : ''}`).join('\n');
   } else if (tool === 'coins.balance') {
     const coins = await require('../v21/coins.service').today(db, owner);
     const earned = (await db.query(`SELECT COALESCE(sum(delta),0)::int value FROM coin_ledger WHERE user_id=$1

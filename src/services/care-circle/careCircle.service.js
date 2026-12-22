@@ -1,3 +1,4 @@
+const { foodAndWaterLoggingEnabled } = require('../../config/logging-availability');
 /**
  * CareCircle Service
  * Business logic for care circle connections (invitations, connections, permissions)
@@ -978,6 +979,7 @@ async function getCaregiverLogs(pool, patientId, days = 7) {
      LEFT JOIN meal_logs meal ON meal.log_id = lc.id AND lc.log_type = 'meal'
      WHERE lc.user_id = $1 AND lc.occurred_at > NOW() - INTERVAL '${days} days'
        AND lc.occurred_at <= NOW()
+       AND (${foodAndWaterLoggingEnabled} OR lc.log_type NOT IN ('water', 'meal'))
      ORDER BY lc.occurred_at DESC
      LIMIT 50`,
     [patientId]

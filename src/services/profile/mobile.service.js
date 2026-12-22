@@ -1,3 +1,4 @@
+const { activeLogTypeFilter, isLogTypeEnabled } = require('../../config/logging-availability');
 /**
  * Mobile Logs Service
  * Business logic cho health logs từ mobile app
@@ -259,7 +260,7 @@ async function createLog(pool, userId, payload, { requestKey } = {}) {
   const { updateMissionProgress } = require('../missions/missions.service');
 
   const logType = payload.log_type;
-  if (!VALID_LOG_TYPES.has(logType)) return { ok: false, error: t('error.invalid_log_type'), statusCode: 400 };
+  if (!isValidLogType(logType)) return { ok: false, error: t('error.invalid_log_type'), statusCode: 400 };
   const occurredAt = payload.occurred_at;
   const source = payload.source || 'manual';
   const note = payload.note || null;
@@ -403,7 +404,7 @@ async function getRecentLogs(pool, userId, options = {}) {
   const fetchAll = options.all === true || options.all === '1' || options.all === 'true';
   const limit = Math.min(Math.max(Number(limitRaw) || 50, 1), 200);
 
-  if (type && !VALID_LOG_TYPES.has(type)) {
+  if (type && !isValidLogType(type)) {
     return { ok: false, error: t('error.invalid_log_type'), statusCode: 400 };
   }
 
@@ -413,7 +414,7 @@ async function getRecentLogs(pool, userId, options = {}) {
 
       const commonResult = await pool.query(
         `SELECT id, log_type, occurred_at, source, note, metadata, created_at
-         FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') logs_common
+         FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) logs_common
          WHERE user_id = $1
          ORDER BY occurred_at DESC
          ${fetchAll ? '' : 'LIMIT $2'}`,
@@ -431,7 +432,7 @@ async function getRecentLogs(pool, userId, options = {}) {
 
     const result = await pool.query(
       `SELECT c.id, c.log_type, c.occurred_at, c.source, c.note, c.metadata, c.created_at, ${detailColumns}
-       FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
+       FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) c
        JOIN ${detail.table} d ON d.log_id = c.id
        WHERE c.user_id = $1 AND c.log_type = $2
        ORDER BY c.occurred_at DESC
@@ -460,7 +461,7 @@ async function getRecentLogs(pool, userId, options = {}) {
 async function getTodayLogs(pool, userId, options = {}) {
   const { type } = options;
 
-  if (type && !VALID_LOG_TYPES.has(type)) {
+  if (type && !isValidLogType(type)) {
     return { ok: false, error: t('error.invalid_log_type'), statusCode: 400 };
   }
 
@@ -473,7 +474,7 @@ async function getTodayLogs(pool, userId, options = {}) {
 
       const commonResult = await pool.query(
         `SELECT id, log_type, occurred_at, source, note, metadata, created_at
-         FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') logs_common
+         FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) logs_common
          WHERE user_id = $1 AND ${todayCondition}
          ORDER BY occurred_at DESC`,
         [userId]
@@ -496,7 +497,7 @@ async function getTodayLogs(pool, userId, options = {}) {
 
     const result = await pool.query(
       `SELECT c.id, c.log_type, c.occurred_at, c.source, c.note, c.metadata, c.created_at, ${detailColumns}
-       FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
+       FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) c
        JOIN ${detail.table} d ON d.log_id = c.id
        WHERE c.user_id = $1 AND c.log_type = $2 AND ${todayCondition}
        ORDER BY c.occurred_at DESC`,
@@ -522,7 +523,7 @@ async function getTodayLogs(pool, userId, options = {}) {
  * Check if log type is valid
  */
 function isValidLogType(type) {
-  return VALID_LOG_TYPES.has(type);
+  return VALID_LOG_TYPES.has(type) && isLogTypeEnabled(type);
 }
 
 module.exports = {

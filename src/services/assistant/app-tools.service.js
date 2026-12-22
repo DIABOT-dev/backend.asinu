@@ -1,4 +1,5 @@
 'use strict';
+const { isAssistantActionEnabled } = require('../../config/logging-availability');
 const { z } = require('zod');
 const { ROUTINE_REMINDER_TIMES } = require('../notification/routine-reminder-times');
 const evidence = z.string().trim().min(1).max(3000);
@@ -21,6 +22,9 @@ const profileSchema = z.object({ type: z.literal('profile'), changes: z.object({
 const reminderSchema = z.object({ type: z.literal('routine_reminders'), evidence }).strict();
 
 async function query(db, userId, action, lang = 'vi') {
+  if (!isAssistantActionEnabled(action)) {
+    throw Object.assign(new Error('This assistant action is unavailable'), { code: 'APP_ASSISTANT_INVALID_REQUEST' });
+  }
   const en = lang === 'en', tz = 'Asia/Ho_Chi_Minh';
   const parts = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date()).map(part => [part.type, part.value]));
   const calendarDay = new Date(`${parts.year}-${parts.month}-${parts.day}T00:00:00Z`);

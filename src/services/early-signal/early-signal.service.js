@@ -1,4 +1,5 @@
 'use strict';
+const { activeLogTypeFilter } = require('../../config/logging-availability');
 const { attendance } = require('./attendance');
 
 const crypto = require('crypto');
@@ -218,7 +219,7 @@ async function inputSnapshot(pool, userId) {
               ml.med_name, ml.dose_text, ml.dose_value, ml.dose_unit,
               meal.calories_kcal, meal.carbs_g, meal.protein_g, meal.fat_g, meal.meal_text,
               insulin.insulin_type, insulin.dose_units, insulin.unit AS insulin_unit
-         FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
+         FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) c
          -- Each detail has one row per log. Keep the lookups scoped to the selected log IDs.
          LEFT JOIN LATERAL (
            SELECT value, unit FROM glucose_logs WHERE log_id = c.id LIMIT 1

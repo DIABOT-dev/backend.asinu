@@ -1,3 +1,6 @@
+// Exercise the retained logging paths with the temporary pause lifted.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
+
 jest.mock('../../src/lib/redis', () => ({ cacheDel: jest.fn(async () => {}) }));
 jest.mock('../../src/services/notification/basic.notification.service', () => ({ sendAndSave: jest.fn() }));
 jest.mock('../../src/services/integrations/crm-event.service', () => ({ emitCrmEventAsync: jest.fn() }));

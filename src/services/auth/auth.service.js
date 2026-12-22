@@ -1,3 +1,4 @@
+const { isMissionEnabled } = require('../../config/logging-availability');
 /**
  * Auth Service
  * Business logic cho authentication
@@ -531,7 +532,7 @@ const DEFAULT_MISSIONS = [
  */
 async function initializeDefaultMissions(pool, userId) {
   try {
-    const insertPromises = DEFAULT_MISSIONS.map((mission) =>
+    const insertPromises = DEFAULT_MISSIONS.filter(mission => isMissionEnabled(mission.mission_key)).map((mission) =>
       pool.query(
         `INSERT INTO user_missions (user_id, mission_key, status, progress, goal)
          VALUES ($1, $2, 'active', 0, $3)

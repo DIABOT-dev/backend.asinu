@@ -1,4 +1,8 @@
 'use strict';
+
+// Exercise the retained logging paths with the temporary pause lifted.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
+process.env.JOURNAL_SCREEN_ENABLED = 'true';
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');

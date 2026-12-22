@@ -196,6 +196,7 @@ describe('actual Overview metric query', () => {
     require: (name) => {
       if (name === '../../lib/blood-pressure') return rules;
       if (name === '../../i18n') return { t: (key) => key };
+      if (name === '../../config/logging-availability') return require('../../src/config/logging-availability');
       if (name === '../../lib/redis' || name === '../checkin/checkin.service') return {};
       throw new Error(`Unexpected tree dependency: ${name}`);
     },

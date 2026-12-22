@@ -1,4 +1,5 @@
 'use strict';
+const { activeLogTypeFilter } = require('../../config/logging-availability');
 const { encryptHealthField, decryptHealthRows } = require('../../security/health-field-encryption');
 
 const escapeMarkdown = (value) =>
@@ -81,7 +82,7 @@ const buildHealthTimeline = async (pool, userId, { forConsultation = false } = {
               meal.calories_kcal, meal.carbs_g, meal.protein_g, meal.fat_g, meal.meal_text,
               insulin.insulin_type, insulin.dose_units, insulin.unit AS insulin_unit,
               insulin.timing, insulin.injection_site
-         FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') common
+         FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) common
          -- Each detail has one row per log. Keep the lookups scoped to the selected log IDs.
          LEFT JOIN LATERAL (
            SELECT systolic, diastolic, pulse FROM blood_pressure_logs WHERE log_id = common.id LIMIT 1

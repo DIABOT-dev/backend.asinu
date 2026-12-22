@@ -1,3 +1,4 @@
+const { activeMissionFilter, isMissionEnabled } = require('../../config/logging-availability');
 const { t } = require('../../i18n');
 const { cacheGet, cacheSet, cacheDel } = require('../../lib/redis');
 const { enqueueCrmEvent } = require('../integrations/crm-event.service');
@@ -59,7 +60,7 @@ async function getMissions(pool, userId) {
   await client.query(
     `UPDATE user_missions
      SET progress = 0, status = 'active', updated_at = NOW()
-     WHERE user_id = $1 AND mission_key <> 'log_weight'
+     WHERE user_id = $1 AND ${activeMissionFilter}
        AND last_incremented_date IS NOT NULL
        AND last_incremented_date::text < $2`,
     [userId, today]
@@ -68,14 +69,14 @@ async function getMissions(pool, userId) {
   const result = await client.query(
     `SELECT mission_key, status, progress, goal, updated_at
      FROM user_missions
-     WHERE user_id = $1 AND mission_key <> 'log_weight'
+     WHERE user_id = $1 AND ${activeMissionFilter}
      ORDER BY mission_key ASC`,
     [userId]
   );
 
   // Check cache after reset (reset may or may not happen)
   const cached = await cacheGet(`missions:${userId}`);
-  if (cached && result.rows.length === 0) return cached.filter(mission => mission.mission_key !== 'log_weight');
+  if (cached && result.rows.length === 0) return cached.filter(mission => isMissionEnabled(mission.mission_key));
 
   // Add titles and descriptions
   const missionsWithTitles = result.rows.map((mission) => ({
@@ -90,7 +91,7 @@ async function getMissions(pool, userId) {
 }
 
 async function updateMissionProgress(clientOrPool, userId, missionKey, delta, opts = {}) {
-  if (missionKey === 'log_weight') return null;
+  if (!isMissionEnabled(missionKey)) return null;
   await cacheDel(`missions:${userId}`, `tree:summary:${userId}`);
   const client = resolveClient(clientOrPool);
   const now = opts.now ? new Date(opts.now) : new Date();
@@ -98,7 +99,7 @@ async function updateMissionProgress(clientOrPool, userId, missionKey, delta, op
   const today = opts.now ? toDateOnly(now) : todayVietnam();
 
   const existing = await client.query(
-    `SELECT * FROM user_missions WHERE user_id = $1 AND mission_key <> 'log_weight' AND mission_key = $2 FOR UPDATE`,
+    `SELECT * FROM user_missions WHERE user_id = $1 AND mission_key = $2 FOR UPDATE`,
     [userId, missionKey]
   );
 
@@ -116,7 +117,7 @@ async function updateMissionProgress(clientOrPool, userId, missionKey, delta, op
            status = $5,
            last_incremented_date = $6,
            updated_at = $7
-       WHERE user_id = $1 AND mission_key <> 'log_weight' AND mission_key = $2
+       WHERE user_id = $1 AND mission_key = $2
        RETURNING *`,
       [userId, missionKey, nextProgress, goal, status, today, now]
     );
@@ -180,7 +181,7 @@ async function getMissionHistory(pool, userId, days = 30) {
         goal,
         created_at
       FROM mission_history
-      WHERE user_id = $1 AND mission_key <> 'log_weight'
+      WHERE user_id = $1 AND ${activeMissionFilter}
         AND completed_date >= CURRENT_DATE - $2::integer
       ORDER BY completed_date DESC, mission_key ASC`,
       [userId, days]
@@ -211,7 +212,7 @@ async function getMissionStats(pool, userId) {
         MAX(completed_date) as last_completed,
         MIN(completed_date) as first_completed
       FROM mission_history
-      WHERE user_id = $1 AND mission_key <> 'log_weight'
+      WHERE user_id = $1 AND ${activeMissionFilter}
       GROUP BY mission_key
       ORDER BY mission_key ASC`,
       [userId]

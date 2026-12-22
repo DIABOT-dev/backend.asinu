@@ -6,6 +6,7 @@
 const { t, getLang } = require('../i18n');
 const wellnessService = require('../services/wellness/wellness.monitoring.service');
 const wellnessApiService = require('../services/wellness/wellness-api.service');
+const { foodAndWaterLoggingEnabled, isLogTypeEnabled } = require('../config/logging-availability');
 const { z } = require('zod');
 
 // =====================================================
@@ -45,6 +46,10 @@ async function postActivity(pool, req, res) {
         error: t('error.invalid_data', getLang(req)),
         details: parsed.error.issues,
       });
+    }
+
+    if (parsed.data.activity_type === 'HEALTH_MEASUREMENT' && !isLogTypeEnabled(parsed.data.activity_data.type)) {
+      return res.status(400).json({ ok: false, error: t('error.invalid_data', getLang(req)) });
     }
 
     const { activity, evaluation } = await wellnessApiService.logActivityAndEvaluate(
@@ -167,7 +172,7 @@ async function getSummary(pool, req, res) {
               diastolic: s.avg_blood_pressure_diastolic,
             }
           : null,
-        totalWater: s.total_water_ml,
+        totalWater: foodAndWaterLoggingEnabled ? s.total_water_ml : null,
         endOfDayScore: s.end_of_day_score,
         endOfDayStatus: s.end_of_day_status,
       })),

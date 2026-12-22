@@ -1,3 +1,4 @@
+const { activeLogTypeFilter, foodAndWaterLoggingEnabled } = require('../../config/logging-availability');
 /**
  * Smart Schedule Service
  *
@@ -41,7 +42,7 @@ async function inferHours(pool, userId) {
        EXTRACT(HOUR FROM occurred_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::smallint AS hour,
        log_type,
        COUNT(*)::int AS cnt
-     FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') logs_common
+     FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) logs_common
      WHERE user_id = $1
        AND occurred_at >= NOW() - INTERVAL '60 days'
      GROUP BY hour, log_type`,
@@ -69,7 +70,7 @@ async function inferHours(pool, userId) {
   return {
     morning_hour: peakHour(sumByHour(5, 11), MIN_LOGS_MORNING),
     evening_hour: peakHour(sumByHour(17, 23), MIN_LOGS_EVENING),
-    water_hour: peakHour(sumByHour(10, 18, 'water'), MIN_LOGS_WATER),
+    water_hour: foodAndWaterLoggingEnabled ? peakHour(sumByHour(10, 18, 'water'), MIN_LOGS_WATER) : null,
     afternoon_hour: peakHour(sumByHour(11, 16), MIN_LOGS_AFTERNOON),
   };
 }
@@ -106,7 +107,7 @@ async function inferAndSaveHours(pool, userId) {
      ON CONFLICT (user_id) DO UPDATE SET
        inferred_morning_hour   = $2,
        inferred_evening_hour   = $3,
-       inferred_water_hour     = $4,
+       inferred_water_hour     = CASE WHEN ${foodAndWaterLoggingEnabled} THEN $4 ELSE user_notification_preferences.inferred_water_hour END,
        inferred_morning_time   = COALESCE($5, user_notification_preferences.inferred_morning_time),
        inferred_afternoon_time = COALESCE($6, user_notification_preferences.inferred_afternoon_time),
        inferred_evening_time   = COALESCE($7, user_notification_preferences.inferred_evening_time),
@@ -144,16 +145,16 @@ async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
   return {
     morning_hour: null,
     evening_hour: null,
-    water_hour: p.water_hour ?? null,
+    water_hour: foodAndWaterLoggingEnabled ? p.water_hour ?? null : null,
 
     inferred_morning_hour: null,
     inferred_evening_hour: null,
-    inferred_water_hour: p.inferred_water_hour ?? null,
+    inferred_water_hour: foodAndWaterLoggingEnabled ? p.inferred_water_hour ?? null : null,
     inferred_at: p.inferred_at ?? null,
 
     effective_morning_hour: ROUTINE_REMINDER_HOURS.morning,
     effective_evening_hour: ROUTINE_REMINDER_HOURS.evening,
-    effective_water_hour: p.water_hour ?? p.inferred_water_hour ?? DEFAULTS.water,
+    effective_water_hour: foodAndWaterLoggingEnabled ? p.water_hour ?? p.inferred_water_hour ?? DEFAULTS.water : null,
 
     morning_time: null,
     afternoon_time: null,
@@ -185,7 +186,9 @@ async function updatePreferences(
   const hasReminders = reminders_enabled !== undefined;
   const hasHealthFeed = health_feed_enabled !== undefined;
 
-  if (!hasReminders && !hasHealthFeed && water_hour == null) return;
+  const waterHour = foodAndWaterLoggingEnabled ? water_hour ?? null : null;
+
+  if (!hasReminders && !hasHealthFeed && waterHour == null) return;
 
   await pool.query(
     `INSERT INTO user_notification_preferences
@@ -198,7 +201,7 @@ async function updatePreferences(
        updated_at        = NOW()`,
     [
       userId,
-      water_hour ?? null,
+      waterHour,
       hasReminders ? reminders_enabled === true : false,
       hasHealthFeed ? health_feed_enabled === true : true,
       hasReminders,

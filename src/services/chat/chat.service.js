@@ -1,3 +1,4 @@
+const { foodAndWaterLoggingEnabled } = require('../../config/logging-availability');
 const { encryptHealthField, decryptHealthRows } = require('../../security/health-field-encryption');
 /**
  * Chat Service
@@ -499,7 +500,7 @@ CHUYỂN TUYẾN ĐẶC BIỆT — nếu ${honorific} nhắc đến:
           : `huyết áp gần nhất ${bp.systolic}/${bp.diastolic} mmHg${pulse}`
       );
     }
-    if (logsSummary.water_today_ml) {
+    if (foodAndWaterLoggingEnabled && logsSummary.water_today_ml) {
       metrics.push(
         isEn
           ? `water today ${logsSummary.water_today_ml} ml`
@@ -780,7 +781,7 @@ async function getHealthLogsSummary(pool, userId) {
          ORDER BY c.occurred_at DESC LIMIT 3`,
         [userId]
       ),
-      pool.query(
+      foodAndWaterLoggingEnabled ? pool.query(
         `SELECT SUM(d.volume_ml) as total_ml, c.occurred_at::date as log_date
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
          JOIN water_logs d ON d.log_id = c.id
@@ -789,7 +790,7 @@ async function getHealthLogsSummary(pool, userId) {
          GROUP BY c.occurred_at::date
          ORDER BY log_date DESC LIMIT 1`,
         [userId]
-      ),
+      ) : null,
       pool.query(
         `SELECT d.med_name, d.dose_text, d.frequency_text, c.occurred_at
          FROM (SELECT * FROM logs_common WHERE log_type <> 'weight') c
@@ -813,7 +814,7 @@ async function getHealthLogsSummary(pool, userId) {
       latest_glucose: glucoseRows[0] || null,
       glucose_trend: glucoseTrend,
       latest_bp: bpResult.rows[0] || null,
-      water_today_ml: waterResult.rows[0]?.total_ml || null,
+      water_today_ml: waterResult?.rows[0]?.total_ml || null,
       recent_medications: decryptHealthRows(userId, 'medication_logs', ['med_name'], medResult.rows),
     };
   } catch (err) {

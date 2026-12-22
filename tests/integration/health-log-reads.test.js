@@ -1,5 +1,8 @@
 'use strict';
 
+// Exercise the retained logging paths with the temporary pause lifted.
+process.env.FOOD_AND_WATER_LOGGING_ENABLED = 'true';
+
 const { Client } = require('pg');
 const { getRecentLogs, getTodayLogs } = require('../../src/services/profile/mobile.service');
 
