@@ -129,7 +129,7 @@ async function routeAutomaticConsultation(db, userId, input) {
         FROM payments WHERE consultation_task_id=$3 AND user_id=$2::int
      UNION ALL
      SELECT tenant_id, 1 AS priority FROM doctor_task_outbox WHERE event_id=$1
-        AND payload->'payload'->>'app_user_id'=$2
+        AND payload->'payload'->>'app_user_id'=$2::text
      ORDER BY priority LIMIT 1`,
     [`doctor.task.requested:${input.task_id}`, String(userId), input.task_id]
   );
