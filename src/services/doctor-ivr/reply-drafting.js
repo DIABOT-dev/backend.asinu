@@ -30,7 +30,7 @@ Chủ động vận dụng kiến thức y khoa để phân tích triệu chứn
 
 Không né tránh các nhận định chuyên môn có căn cứ, nhưng không khẳng định chẩn đoán khi chưa đủ bằng chứng. Đặc biệt chú ý những bệnh lý nguy hiểm cần loại trừ, kể cả khi triệu chứng còn nhẹ.
 
-Tham khảo doctor_opinion nếu được cung cấp. Nếu phát hiện mâu thuẫn, sai sót hoặc nguy cơ bị bỏ sót, hãy ghi chú riêng để bác sĩ xem xét.
+Tham khảo doctor_opinion nếu được cung cấp. Khi dữ kiện chưa rõ, có mâu thuẫn hoặc có nguy cơ cần chú ý, ghi trực tiếp điểm chuyên môn cần bác sĩ xác minh.
 
 Các đề xuất điều trị, kê đơn hoặc thay đổi thuốc chưa được bác sĩ xác nhận phải được trình bày dưới dạng đề xuất chuyên môn nội bộ.
 
@@ -71,6 +71,37 @@ Chọn cách mở đầu theo tình huống:
 Đặt phần diễn giải hiện trạng, căn cứ, điều còn cần xác minh và lý do của hướng xử trí ở dưới câu kết luận. Mô tả rõ các chỉ định đã được bác sĩ xác nhận, việc cần làm tiếp theo, cách theo dõi, thời điểm tái khám và dấu hiệu cần đi khám khi có liên quan. Giữ các chi tiết có ích của bản đang chỉnh sửa, tránh lặp lại nguyên câu kết luận và không tự thêm chỉ định.`;
 
 const vietnameseSentences = new Intl.Segmenter('vi', { granularity: 'sentence' });
+
+const doctorNotesFormat = `### Cách viết ghi chú chuyên môn
+
+Viết ngắn gọn bằng tiếng Việt tự nhiên cho bác sĩ. Ưu tiên những điểm cần đối chiếu hoặc có thể ảnh hưởng đến quyết định chuyên môn. Tách thành các đoạn ngắn hoặc gạch đầu dòng khi có nhiều ý.
+
+Khi một nhận định chưa rõ, nêu thẳng điểm chuyên môn cần xác minh. Có thể viết “Cần xác nhận chẩn đoán đang được cân nhắc.” Chỉ nêu cách hiểu khả dĩ khi có căn cứ và giữ rõ mức độ chưa chắc chắn. Không suy đoán lỗi nhập liệu, lỗi nhận dạng giọng nói hoặc lỗi hệ thống trong ghi chú chuyên môn.
+
+Chỉ dùng tên các trường trong cấu trúc JSON. Trong câu chữ, dùng “ý kiến bác sĩ”, “lời tư vấn” và “ghi chú chuyên môn” khi cần nhắc tới các phần đó. Nêu trực tiếp điều bác sĩ cần biết hoặc xác minh. Nếu chưa có chỉ định dùng thuốc, có thể viết “Chưa có chỉ định dùng thuốc được xác nhận cho ca này.” Ghi tình trạng xác nhận chỉ định để bác sĩ xem xét và tránh kể lại cách AI soạn bản nháp.`;
+
+const doctorNoteFieldLabels = {
+  doctor_opinion: 'ý kiến bác sĩ',
+  patient_reply: 'lời tư vấn',
+  doctor_notes: 'ghi chú chuyên môn',
+};
+
+function formatDoctorNotes(notes) {
+  return notes.trim().normalize('NFC')
+    .replace(/`?\b(?:doctor[ _](?:opinion|notes)|patient[ _]reply)\b`?/gi, (field) => {
+      const name = field.replaceAll('`', '').replace(' ', '_');
+      const label = doctorNoteFieldLabels[name.toLowerCase()];
+      return /^[A-Z]/u.test(name) ? label[0].toLocaleUpperCase('vi') + label.slice(1) : label;
+    })
+    .replace(
+      /^([ \t]*(?:[-*][ \t]+)?)(?:ý kiến bác sĩ có lỗi (?:nhập liệu|nhận dạng giọng nói)|cần xác nhận lại thuật ngữ trong ý kiến bác sĩ)(?=[,.!?…:]|$)/gimu,
+      '$1Cần xác nhận lại thuật ngữ chuyên môn'
+    )
+    .replace(
+      /(^[ \t]*(?:[-*][ \t]+)?|[.!?;][ \t]+)(?:hiện )?chưa (?:đưa|thêm) (?:hướng dẫn dùng )?thuốc vào (?:lời tư vấn|bản nháp) vì chưa có chỉ định(?: cụ thể)? được xác nhận(?=$|[\s,.!?…;])/gimu,
+      (_sentence, start) => `${start.startsWith(';') ? '. ' : start}Chưa có chỉ định dùng thuốc được xác nhận`
+    );
+}
 
 function hasConclusionLayout(reply, address) {
   const [conclusion, ...details] = reply.split(/\r?\n[ \t]*\r?\n/u);
@@ -114,7 +145,7 @@ function parseReplyDraft({ content, finishReason }, useV4, address) {
         return { reason: 'invalid_format' };
       if (parsed?.doctor_notes != null && typeof parsed.doctor_notes !== 'string')
         return { reason: 'invalid_format' };
-      doctorNotes = parsed?.doctor_notes?.trim() || '';
+      doctorNotes = formatDoctorNotes(parsed?.doctor_notes ?? '');
       const reply = parsed?.patient_reply ?? parsed?.reply;
       text = typeof reply === 'string' ? reply : '';
     } catch {
@@ -204,7 +235,7 @@ async function draftPatientReply(
     const timeoutMs = deadline - Date.now();
     if (timeoutMs <= 0) break;
     const result = await callTextAi({
-      system: `${useV4 ? v4.system : replySystem}\n\n${patientReplyFormat}`,
+      system: `${useV4 ? v4.system : replySystem}\n\n${patientReplyFormat}\n\n${doctorNotesFormat}`,
       provider: process.env.DOCTOR_IVR_REPLY_PROVIDER || undefined,
       model: process.env.DOCTOR_IVR_REPLY_MODEL || undefined,
       prompt: JSON.stringify({

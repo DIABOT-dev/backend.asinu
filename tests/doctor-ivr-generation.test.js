@@ -793,6 +793,29 @@ test('keeps the patient reply and clinical notes separate when drafting a conclu
   });
 });
 
+test.each(['v3.1', 'v4.0'])('%s presents clinical notes without internal field names or unsupported certainty', async (mode) => {
+  const reply = 'Qua trao đổi với bác, cần đối chiếu các mốc trong nhật ký.\n\nBác hãy mang nhật ký đến lần hẹn tiếp theo.';
+  const unclearTerm = mode === 'v3.1' ? 'Doctor opinion có lỗi nhập liệu' : 'Ý kiến bác sĩ có lỗi nhận dạng giọng nói';
+  const medicationNote = mode === 'v3.1'
+    ? 'Cần đối chiếu danh sách thuốc; hiện chưa đưa thuốc vào patient_reply vì chưa có chỉ định cụ thể được xác nhận.'
+    : 'Cần đối chiếu danh sách thuốc. Chưa thêm hướng dẫn dùng thuốc vào `patient_reply` vì chưa có chỉ định được xác nhận.';
+  callTextAi.mockResolvedValueOnce({
+    content: JSON.stringify({
+      patient_reply: reply,
+      doctor_notes: `- ${unclearTerm}, có thể đang nhắc đến mốc ghi nhật ký đầu tiên.\n- ${medicationNote}`,
+    }),
+  });
+  await expect(draftReplyVersions({}, [], { address: 'bác' }, mode)).resolves.toEqual({
+    reply,
+    doctor_notes: '- Cần xác nhận lại thuật ngữ chuyên môn, có thể đang nhắc đến mốc ghi nhật ký đầu tiên.\n- Cần đối chiếu danh sách thuốc. Chưa có chỉ định dùng thuốc được xác nhận.',
+  });
+  const [{ system }] = callTextAi.mock.calls[0];
+  expect(system).toContain('Viết ngắn gọn bằng tiếng Việt tự nhiên cho bác sĩ');
+  expect(system).toContain('Chỉ dùng tên các trường trong cấu trúc JSON');
+  expect(system).toContain('Khi một nhận định chưa rõ, nêu thẳng điểm chuyên môn cần xác minh.');
+  expect(system).toContain('Chưa có chỉ định dùng thuốc được xác nhận cho ca này.');
+});
+
 test('retries when a plain-text response embeds the doctor’s notes in the patient reply', async () => {
   const reply = 'Qua trao đổi với bác, còn một mốc trong nhật ký cần đối chiếu.\n\nBác có thể mang theo nhật ký đến lần hẹn tiếp theo.';
   const doctor_notes = 'Cần kiểm tra lại ngày ghi nhật ký.';
