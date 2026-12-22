@@ -16,6 +16,7 @@ const logger = require('../../lib/logger');
 const { emitCrmEventAsync } = require('../integrations/crm-event.service');
 const { emitProfileUpdated } = require('../integrations/crm-profile.service');
 const { normalizeAddress, validBirthDate } = require('./profile-fields');
+const { getNationalIdentifierLastFour } = require('./national-identifier.service');
 
 /**
  * Get user profile with onboarding data
@@ -25,8 +26,13 @@ const { normalizeAddress, validBirthDate } = require('./profile-fields');
  */
 async function getProfile(pool, userId) {
   try {
-    const cached = await cacheGet(`profile:${userId}`);
-    if (cached?.profile?.checkinAddressing && Object.prototype.hasOwnProperty.call(cached.profile, 'address')) return cached;
+    const [cached, nationalIdentifierLast4] = await Promise.all([
+      cacheGet(`profile:${userId}`),
+      getNationalIdentifierLastFour(pool, userId),
+    ]);
+    if (cached?.profile?.checkinAddressing && Object.prototype.hasOwnProperty.call(cached.profile, 'address')) {
+      return { ok: true, profile: { ...cached.profile, nationalIdentifierLast4 } };
+    }
 
     const userResult = await pool.query(
       `SELECT id, email, phone_number, display_name, full_name, avatar_url, profile_address, created_at, language_preference,
@@ -145,7 +151,7 @@ async function getProfile(pool, userId) {
 
     const result = { ok: true, profile };
     await cacheSet(`profile:${userId}`, result, 3600); // 1 hour
-    return result;
+    return { ...result, profile: { ...profile, nationalIdentifierLast4 } };
   } catch (err) {
     return { ok: false, error: t('error.server') };
   }

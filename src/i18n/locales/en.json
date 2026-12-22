@@ -1328,5 +1328,7 @@
   "doctor.reconsultation_unavailable": "Reconsultation requires a completed consultation.",
   "doctor.consultation_closed": "The previous consultation is closed. Please submit a new request.",
   "profile.address_invalid": "Invalid address. Select a province or city before choosing a ward or commune.",
-  "profile.birth_date_invalid": "The date of birth must be valid and within the last 150 years."
+  "profile.birth_date_invalid": "The date of birth must be valid and within the last 150 years.",
+  "profile.national_identifier_invalid": "Enter exactly 12 digits for your citizen ID number.",
+  "profile.national_identifier_unavailable": "Your citizen ID number could not be saved. Please try again later."
 }

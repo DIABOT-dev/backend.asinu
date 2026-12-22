@@ -1328,5 +1328,7 @@
   "doctor.reconsultation_unavailable": "Chỉ có thể tái tư vấn từ ca đã hoàn tất.",
   "doctor.consultation_closed": "Ca trước đã đóng. Vui lòng gửi yêu cầu mới.",
   "profile.address_invalid": "Địa chỉ không hợp lệ. Vui lòng chọn tỉnh/thành phố trước khi chọn phường/xã.",
-  "profile.birth_date_invalid": "Ngày sinh không hợp lệ hoặc nằm ngoài khoảng 150 năm gần đây."
+  "profile.birth_date_invalid": "Ngày sinh không hợp lệ hoặc nằm ngoài khoảng 150 năm gần đây.",
+  "profile.national_identifier_invalid": "Số CCCD phải có đúng 12 chữ số.",
+  "profile.national_identifier_unavailable": "Chưa thể lưu số CCCD. Vui lòng thử lại sau."
 }

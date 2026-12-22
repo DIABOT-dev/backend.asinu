@@ -41,6 +41,7 @@ const {
   getProfile,
   getBasicProfile,
   updateProfile,
+  updateNationalIdentifier,
   uploadAvatarHandler,
   deleteAccount,
   updatePushToken,
@@ -163,6 +164,7 @@ function mobileRoutes(pool) {
   router.get('/profile/basic', requireAuth, bindController(getBasicProfile, pool));
   router.get('/profile', requireAuth, bindController(getProfile, pool));
   router.put('/profile', requireAuth, bindController(updateProfile, pool));
+  router.put('/profile/national-identifier', requireAuth, bindController(updateNationalIdentifier, pool));
   router.post(
     '/profile/avatar',
     requireAuth,

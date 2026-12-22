@@ -5,6 +5,7 @@
 
 const { t, getLang } = require('../i18n');
 const profileService = require('../services/profile/profile.service');
+const nationalIdentifiers = require('../services/profile/national-identifier.service');
 const passwordService = require('../services/profile/password.service');
 const { planDefinition } = require('../services/payment/subscription-catalog');
 const { uploadAvatar } = require('../services/media/cloudinary.service');
@@ -47,6 +48,7 @@ async function changePassword(pool, req, res) {
 }
 
 async function getProfile(pool, req, res) {
+  res.set('Cache-Control', 'private, no-store');
   if (!req.user?.id) {
     return res.status(401).json({ ok: false, error: t('error.unauthenticated', getLang(req)) });
   }
@@ -61,7 +63,21 @@ async function getProfile(pool, req, res) {
   return res.status(200).json(result);
 }
 
+async function updateNationalIdentifier(pool, req, res) {
+  res.set('Cache-Control', 'private, no-store');
+  if (!req.user?.id) {
+    return res.status(401).json({ ok: false, error: t('error.unauthenticated', getLang(req)) });
+  }
+
+  const result = await nationalIdentifiers.updateNationalIdentifier(pool, req.user.id, req.body?.nationalIdentifier);
+  if (!result.ok) {
+    return res.status(result.statusCode).json({ ok: false, error: t(result.errorKey, getLang(req)) });
+  }
+  return res.status(200).json(result);
+}
+
 async function updateProfile(pool, req, res) {
+  res.set('Cache-Control', 'private, no-store');
   if (!req.user?.id) {
     return res.status(401).json({ ok: false, error: t('error.unauthenticated', getLang(req)) });
   }
@@ -99,6 +115,7 @@ async function updateProfile(pool, req, res) {
 }
 
 async function uploadAvatarHandler(pool, req, res) {
+  res.set('Cache-Control', 'private, no-store');
   if (!req.user?.id) {
     return res.status(401).json({ ok: false, error: t('error.unauthenticated', getLang(req)) });
   }
@@ -283,6 +300,7 @@ module.exports = {
   getProfile,
   getBasicProfile,
   updateProfile,
+  updateNationalIdentifier,
   uploadAvatarHandler,
   deleteAccount,
   updatePushToken,

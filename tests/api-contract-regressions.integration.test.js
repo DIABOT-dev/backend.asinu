@@ -3,6 +3,9 @@ const bcrypt = require('bcryptjs');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const request = require('supertest');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 
 process.env.JWT_SECRET ||= 'api-contract-regression-test-secret';
 
@@ -345,6 +348,73 @@ describeDatabase('API contract regressions', () => {
 
     const result = await profileService.getProfile(pool, userId);
     expect(result.profile.dateOfBirth).toBe('1960-01-02');
+  });
+
+  test('a national identifier is encrypted, editable only by its owner, and removed with the account', async () => {
+    const userId = await createUser('national-identifier');
+    const otherId = await createUser('national-identifier-other');
+    const authFor = (id) => `Bearer ${jwt.sign({ id }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
+    const profilePath = '/api/mobile/profile';
+    const identifierPath = `${profilePath}/national-identifier`;
+    const app = express();
+    app.locals.authPool = pool;
+    app.use(express.json());
+    app.use('/api/mobile', require('../src/routes/mobile.routes')(pool));
+    const auth = authFor(userId);
+    const number = '000000004237';
+    const keyDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'asinu-profile-identifier-test-'));
+    const environment = {
+      HEALTH_FIELD_ENCRYPTION_ENABLED: process.env.HEALTH_FIELD_ENCRYPTION_ENABLED,
+      HEALTH_FIELD_KEY_DIRECTORY: process.env.HEALTH_FIELD_KEY_DIRECTORY,
+      OPENBAO_KEYRING_ENABLED: process.env.OPENBAO_KEYRING_ENABLED,
+    };
+    try {
+      process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = 'false';
+      process.env.OPENBAO_KEYRING_ENABLED = 'false';
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: number }).expect(503);
+      expect((await pool.query('SELECT 1 FROM user_national_identifiers WHERE user_id = $1', [userId])).rowCount).toBe(0);
+
+      process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = 'true';
+      process.env.HEALTH_FIELD_KEY_DIRECTORY = keyDirectory;
+      await request(app).put(identifierPath).send({ nationalIdentifier: number }).expect(401);
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: 123456789012 }).expect(400);
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: '1234567890123' }).expect(400);
+      const original = await request(app).get(profilePath).set('Authorization', auth).expect(200);
+      expect(original.body.profile.nationalIdentifierLast4).toBeNull();
+
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: number, userId: otherId })
+        .expect('Cache-Control', 'private, no-store').expect(200, { ok: true, nationalIdentifierLast4: '4237' });
+      const stored = (await pool.query('SELECT encrypted_number, last_four FROM user_national_identifiers WHERE user_id = $1', [userId])).rows[0];
+      expect(stored.encrypted_number).toMatch(/^asinu:enc:v1:/);
+      expect(require('../src/security/health-field-encryption').decryptHealthField(
+        userId, 'user_national_identifiers.encrypted_number', stored.encrypted_number,
+      )).toBe(number);
+      const saved = await request(app).get(profilePath).set('Authorization', auth).expect('Cache-Control', 'private, no-store').expect(200);
+      expect(saved.body.profile.nationalIdentifierLast4).toBe('4237');
+      expect(saved.text).not.toContain(number);
+      expect(saved.text).not.toContain(stored.encrypted_number);
+      const other = await request(app).get(profilePath).set('Authorization', authFor(otherId)).expect(200);
+      expect(other.body.profile.nationalIdentifierLast4).toBeNull();
+      const basic = await request(app).get(`${profilePath}/basic`).set('Authorization', auth).expect(200);
+      expect(basic.body.profile).not.toHaveProperty('nationalIdentifierLast4');
+
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: '000000001978' })
+        .expect(200, { ok: true, nationalIdentifierLast4: '1978' });
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: null })
+        .expect(200, { ok: true, nationalIdentifierLast4: null });
+      const cleared = await request(app).get(profilePath).set('Authorization', auth).expect(200);
+      expect(cleared.body.profile.nationalIdentifierLast4).toBeNull();
+
+      await request(app).put(identifierPath).set('Authorization', auth).send({ nationalIdentifier: number }).expect(200);
+      await request(app).delete(profilePath).set('Authorization', auth).expect(200);
+      expect((await pool.query('SELECT 1 FROM user_national_identifiers WHERE user_id = $1', [userId])).rowCount).toBe(0);
+    } finally {
+      for (const [key, value] of Object.entries(environment)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      fs.rmSync(keyDirectory, { recursive: true, force: true });
+    }
   });
 
   test('concurrent acceptances respect the sender’s Free connection limit', async () => {

@@ -9,12 +9,13 @@ const { normalizeAddress, validBirthDate } = require('../../src/services/profile
 const cache = require('../../src/lib/redis');
 const address = { provinceCode: '01', province: 'Thành phố Hà Nội', wardCode: '00004', ward: 'Phường Ba Đình', street: '12 Phố A' };
 function fixture() {
-  const state = { address: null, date: '1986-04-23' };
+  const state = { address: null, date: '1986-04-23', lastFour: null };
   const pool = { query: jest.fn(async (sql, values) => {
     if (/UPDATE users SET profile_address/.test(sql)) { expect(values.at(-1)).toBe(7); state.address = values[0] === null ? null : JSON.parse(values[0]); }
     if (/UPDATE user_onboarding_profiles SET date_of_birth/.test(sql)) { expect(values.at(-1)).toBe(7); state.date = values[0]; }
     if (/SELECT u.id,/.test(sql)) return { rows: [{ id: 7, full_name: 'Minh An', profile_address: state.address, date_of_birth: state.date }] };
     if (/SELECT id, email,/.test(sql)) return { rows: [{ id: 7, full_name: 'Minh An', profile_address: state.address }] };
+    if (/SELECT last_four FROM user_national_identifiers/.test(sql)) return { rows: [{ last_four: state.lastFour }] };
     if (/SELECT user_id FROM user_onboarding_profiles/.test(sql)) return { rows: [{ user_id: 7 }] };
     if (/FROM user_onboarding_profiles/.test(sql)) return { rows: [{ date_of_birth: state.date, gender: 'Nam', medical_conditions: [], chronic_symptoms: [] }] };
     return { rows: [], rowCount: 1 };
@@ -71,15 +72,23 @@ test('a profile cached before addresses existed is refreshed instead of hiding i
   cache.cacheGet.mockResolvedValue({ ok: true, profile: { id: '7', checkinAddressing: {} } });
   expect((await service.getProfile(pool, 7)).profile.address).toEqual(address);
   cache.cacheGet.mockResolvedValue({ ok: true, profile: { id: '7', checkinAddressing: {}, address } });
-  pool.query.mockClear(); expect((await service.getProfile(pool, 7)).profile.address).toEqual(address); expect(pool.query).not.toHaveBeenCalled();
+  pool.query.mockClear(); expect((await service.getProfile(pool, 7)).profile.address).toEqual(address);
+  expect(pool.query.mock.calls).toEqual([['SELECT last_four FROM user_national_identifiers WHERE user_id = $1', [7]]]);
 });
 test('the HTTP controller authorizes by the session and forwards only supported fields', async () => {
-  const { pool } = fixture(); const res = { status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
+  const { pool } = fixture(); const res = { set: jest.fn(), status: jest.fn().mockReturnThis(), json: jest.fn().mockReturnThis() };
   await controller.updateProfile(pool, { user: { id: 7 }, body: { address, userId: 8 } }, res);
   expect(res.json).toHaveBeenCalledWith(expect.objectContaining({ ok: true, profile: expect.objectContaining({ id: '7', address }) }));
   expect(pool.query.mock.calls.find(([sql]) => /^UPDATE users/.test(sql))[1].at(-1)).toBe(7);
   pool.query.mockClear(); await controller.updateProfile(pool, { body: { address } }, res);
   expect(res.status).toHaveBeenLastCalledWith(401); expect(pool.query).not.toHaveBeenCalled();
+});
+
+test('full profile reads the masked identifier but stores neither identifier nor suffix in its cache', async () => {
+  const { pool, state } = fixture();
+  state.lastFour = '4237';
+  expect((await service.getProfile(pool, 7)).profile.nationalIdentifierLast4).toBe('4237');
+  expect(cache.cacheSet.mock.calls[0][1].profile).not.toHaveProperty('nationalIdentifierLast4');
 });
 
 test.each([
