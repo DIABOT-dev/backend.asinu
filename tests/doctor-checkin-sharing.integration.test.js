@@ -103,6 +103,56 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
       }
     });
 
+    test('an expired follow-up accepts only a signed Doctor reply to a patient message', async () => {
+      const { sendDoctorMessage, sendPatientMessage } = require('../src/services/integrations/doctor-messaging.service');
+      const { doctorMessageSendSchema } = require('../src/services/integrations/doctor-task.policy');
+      expect(await requestTask(pool, userId, schema.parse(input))).toMatchObject({ kind: 'CREATED' });
+      await client.query(
+        `INSERT INTO doctor_task_lifecycle_events
+          (event_id, tenant_id, task_id, app_user_id, event_type, status, occurred_at, payload)
+         VALUES ($1,$2,$3,$4,'doctor.task.completed','completed',NOW()-INTERVAL '11 minutes',
+                 jsonb_build_object('follow_up_until',NOW()-INTERVAL '1 minute'))`,
+        [crypto.randomUUID(), input.tenant_id, input.task_id, userId]
+      );
+      const { rows: [patient, doctor] } = await client.query(
+        `INSERT INTO doctor_task_messages
+          (tenant_id, task_id, user_id, sender_type, sender_ref, message_type, content, client_message_id, created_at)
+         VALUES ($1,$2,$3,'patient',$3::integer::text,'reply','Fixture question',gen_random_uuid(),NOW()-INTERVAL '2 minutes'),
+                ($1,$2,$3,'doctor','doctor-fixture','follow_up','Earlier answer',gen_random_uuid(),NOW()-INTERVAL '2 minutes')
+         RETURNING id`,
+        [input.tenant_id, input.task_id, userId]
+      );
+      const base = {
+        tenant_id: input.tenant_id,
+        app_user_id: String(userId),
+        task_id: input.task_id,
+        sender_ref: 'doctor-fixture',
+        content: 'Fixture answer to the last question',
+        message_type: 'follow_up',
+        client_message_id: crypto.randomUUID(),
+      };
+      const send = (changes) => {
+        const body = doctorMessageSendSchema.parse({ ...base, ...changes });
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const signature = crypto.createHmac('sha256', secret).update(timestamp + '.' + JSON.stringify(body)).digest('hex');
+        return sendDoctorMessage(pool, {
+          body,
+          headers: { 'x-doctor-timestamp': timestamp, 'x-doctor-signature': signature },
+        }, body);
+      };
+      expect(doctorMessageSendSchema.safeParse({ ...base, late_patient_reply: true }).success).toBe(false);
+      await expect(sendPatientMessage(pool, {
+        userId, taskId: input.task_id,
+        input: { tenant_id: input.tenant_id, message_type: 'reply', content: 'Too late', client_message_id: crypto.randomUUID() },
+      })).rejects.toMatchObject({ code: 'TASK_NOT_MESSAGEABLE' });
+      await expect(send({ reply_to_message_id: patient.id })).rejects.toMatchObject({ code: 'TASK_NOT_MESSAGEABLE' });
+      await expect(send({ late_patient_reply: true, reply_to_message_id: doctor.id })).rejects.toMatchObject({ code: 'MESSAGE_NOT_FOUND' });
+      const lateReply = { late_patient_reply: true, reply_to_message_id: patient.id };
+      const sent = await send(lateReply);
+      expect(sent).toMatchObject({ content: base.content, reply_to_message_id: patient.id, duplicate: false });
+      await expect(send(lateReply)).resolves.toMatchObject({ id: sent.id, duplicate: true });
+    });
+
     test('opens the exact consented snapshot through the Doctor profile and reuses it after a new phase', async () => {
       const valid = schema.parse(input);
       expect(

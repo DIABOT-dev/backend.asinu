@@ -500,10 +500,11 @@ const insertMessage = async (client, input) => {
        tenant_id, task_id, user_id, sender_type, sender_ref,
        message_type, content, client_message_id, reply_to_message_id
      ) SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9::uuid
-        WHERE $9::uuid IS NULL OR EXISTS (
+        WHERE ($9::uuid IS NULL AND NOT $10::boolean) OR EXISTS (
           SELECT 1 FROM doctor_task_messages target
            WHERE target.id = $9::uuid AND target.tenant_id = $1 AND target.task_id = $2
              AND target.user_id = $3 AND target.deleted_at IS NULL
+             AND (NOT $10::boolean OR target.sender_type = 'patient')
              AND NOT EXISTS (
                SELECT 1 FROM doctor_task_message_deletions hidden
                 WHERE hidden.tenant_id = $1 AND hidden.task_id = $2 AND hidden.message_id = target.id
@@ -522,6 +523,7 @@ const insertMessage = async (client, input) => {
       encryptHealthField(input.userId, 'doctor_task_messages.content', input.content),
       input.clientMessageId,
       input.replyToMessageId ?? null,
+      input.latePatientReply === true,
     ]
   );
   if (inserted.rows[0]) return { ...decryptMessage(inserted.rows[0]), duplicate: false };
@@ -1577,8 +1579,10 @@ const sendDoctorMessage = async (pool, req, input) => {
   const { tenantId, appUserId, taskId } = assertProfileRequest(input);
   assertLegacyDoctorChatWriteAllowed(tenantId, taskId);
   const task = await loadOwnedTask(pool, tenantId, taskId, appUserId);
+  const latePatientReply = task.lifecycle_status === 'completed' && input.late_patient_reply === true &&
+    input.message_type === 'follow_up' && Boolean(input.reply_to_message_id);
   if (
-    !isDoctorTaskMessageable(
+    !latePatientReply && !isDoctorTaskMessageable(
       { status: task.lifecycle_status, followUpUntil: task.follow_up_until },
       input.message_type
     )
@@ -1601,6 +1605,7 @@ const sendDoctorMessage = async (pool, req, input) => {
     content,
     clientMessageId: input.client_message_id,
     replyToMessageId: input.reply_to_message_id,
+    latePatientReply,
   });
   if (!message.duplicate) {
     broadcastChatEvent({

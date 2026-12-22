@@ -287,10 +287,15 @@ const doctorMessageSendSchema = doctorMessageIdentitySchema
     message_type: z.enum(['question', 'consultation', 'follow_up']),
     client_message_id: z.string().uuid(),
     reply_to_message_id: z.string().uuid().optional(),
+    late_patient_reply: z.literal(true).optional(),
     sender_ref: z.string().trim().min(1).max(160),
     sender_name: z.string().trim().max(160).nullable().optional(),
   })
-  .strict();
+  .strict()
+  .refine((input) => !input.late_patient_reply || (input.message_type === 'follow_up' && input.reply_to_message_id), {
+    message: 'A late follow-up must reply to a patient message.',
+    path: ['reply_to_message_id'],
+  });
 
 const doctorMessageActionSchema = doctorMessageIdentitySchema
   .extend({
