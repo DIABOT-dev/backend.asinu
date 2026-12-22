@@ -10,6 +10,7 @@ const { getWhisperTranscription } = require('../ai/providers/openai');
 const { deliverDoctorRequest } = require('../integrations/doctor-task.service');
 const { broadcastIvrInvitationChange } = require('../integrations/doctor-chat-realtime');
 const { sendAndSave } = require('../notification/basic.notification.service');
+const { sendIvrReplyNotices } = require('./ivr-reply-notices');
 const busy = new Set();
 const { runCalls } = require('./ivr.calls');
 async function guarded(name, work) {
@@ -21,7 +22,7 @@ async function guarded(name, work) {
     busy.delete(name);
   }
 }
-async function notifyPatient(pool, s, type = 'doctor_ivr_session', eventSuffix = s.reminder_count || 0) {
+async function notifyPatient(pool, s) {
   let language;
   try {
     ({ language } = await ivr.scope(pool, {
@@ -32,28 +33,19 @@ async function notifyPatient(pool, s, type = 'doctor_ivr_session', eventSuffix =
   } catch {
     return false;
   }
+  const type = 'doctor_ivr_session';
   return sendAndSave(
     pool,
     s.user_id,
     type,
-    t(
-      type === 'doctor_ivr_reply'
-        ? 'notification.doctor_ivr_reply_title'
-        : 'notification.doctor_ivr_request_title',
-      language
-    ),
-    t(
-      type === 'doctor_ivr_reply'
-        ? 'notification.doctor_ivr_reply_body'
-        : 'notification.doctor_ivr_request_body',
-      language
-    ),
+    t('notification.doctor_ivr_request_title', language),
+    t('notification.doctor_ivr_request_body', language),
     {
       type,
       sessionId: s.id,
       taskId: s.task_id,
       tenantId: s.tenant_id,
-      event_id: `${type}:${s.id}:${eventSuffix}`,
+      event_id: `${type}:${s.id}:${s.reminder_count || 0}`,
     },
     'high',
     { waitForPush: false }
@@ -375,26 +367,7 @@ async function deadlines(pool) {
         [s.id, s.scheduled_remind_at]
       );
   }
-  const reply = (
-    await pool.query(
-      "SELECT s.* FROM doctor_ivr_sessions s WHERE s.status='replied' AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.user_id=s.user_id AND n.data->>'event_id'=$1||s.id::text||':0') LIMIT 5",
-      ['doctor_ivr_reply:']
-    )
-  ).rows;
-  for (const s of reply) await notifyPatient(pool, s, 'doctor_ivr_reply', 0);
-  const videoReplies = (
-    await pool.query(
-      `SELECT s.* FROM doctor_ivr_events e JOIN doctor_ivr_sessions s ON s.id=e.session_id
-        WHERE e.event_type='reply.video_added' AND NOT EXISTS (
-          SELECT 1 FROM notifications n
-           WHERE n.user_id=s.user_id AND n.data->>'event_id'='doctor_ivr_reply:'||s.id::text||':video'
-        ) ORDER BY e.created_at LIMIT 5`
-    )
-  ).rows;
-  for (const s of videoReplies) {
-    const notified = await notifyPatient(pool, s, 'doctor_ivr_reply', 'video');
-    if (notified) broadcastIvrInvitationChange(s.tenant_id, s.task_id, s.id);
-  }
+  await sendIvrReplyNotices(pool);
 }
 async function events(pool, urgent = false) {
   const rows = (

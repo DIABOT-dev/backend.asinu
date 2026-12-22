@@ -230,6 +230,9 @@ const describeDb = process.env.DOCTOR_IVR_TEST_DATABASE_URL ? describe : describ
 describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
   let pool, admin, ivr, worker, schema, synthesizeAudio, replyAi, clinicalContext, uploadVideo, removeVideo;
   let draftController;
+  const replyNoticesMigration = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '../db/migrations/155_doctor_ivr_reply_notices.sql'), 'utf8'
+  );
   const input = {
     tenant_id: 'clinic-demo',
     task_id: 'ivr-fixture-task',
@@ -285,7 +288,6 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
    CREATE TABLE doctor_task_lifecycle_events(event_id TEXT,tenant_id TEXT,task_id TEXT,status TEXT,doctor_ref TEXT,payload JSONB,occurred_at TIMESTAMPTZ,created_at TIMESTAMPTZ);
    CREATE TABLE doctor_privacy_request_receipts(user_id INTEGER,tenant_id TEXT,action TEXT,status TEXT,created_at TIMESTAMPTZ DEFAULT NOW());
    CREATE TABLE user_ai_consents(user_id INTEGER,version TEXT,providers JSONB,revoked_at TIMESTAMPTZ);
-   CREATE TABLE notifications(user_id INTEGER,data JSONB);
   `);
     const consent = require('../src/services/ai/ai-consent.service');
     await pool.query('INSERT INTO user_ai_consents(user_id,version,providers) VALUES(1,$1,$2)', [
@@ -300,10 +302,13 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       },
     ]);
     for (const migration of [
+      '017_health_notifications.sql',
+      '045_notification_priority.sql',
       '081_doctor_patient_records.sql',
       '082_private_media_delivery.sql',
       '082_doctor_task_messages.sql',
       '085_doctor_chat_messenger_features.sql',
+      '101_notification_delivery.sql',
       '109_encrypted_message_storage.sql',
       '139_doctor_chat_interactions.sql',
       '141_doctor_checkin_attachment.sql',
@@ -349,6 +354,7 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     await pool.query(fs.readFileSync(
       require('path').join(__dirname, '../db/migrations/145_doctor_ivr_text_answers.sql'), 'utf8'
     ));
+    await pool.query(replyNoticesMigration);
     jest.resetModules();
     const audioService = require('../src/services/checkin-call/audio.service');
     synthesizeAudio = jest.spyOn(audioService, 'synthesizeText').mockResolvedValue({
@@ -398,6 +404,10 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
     }));
     jest.doMock('../src/services/notification/basic.notification.service', () => ({
       sendAndSave: jest.fn(async () => true),
+    }));
+    jest.doMock('../src/services/notification/notification-dispatch.service', () => ({
+      ...jest.requireActual('../src/services/notification/notification-dispatch.service'),
+      deliverNotification: jest.fn(async () => ({ ok: true })),
     }));
     jest.doMock('../src/services/integrations/doctor-task.service', () => ({
       ...jest.requireActual('../src/services/integrations/doctor-task.service'),
@@ -1560,5 +1570,93 @@ describeDb('IVR PostgreSQL workflow in an isolated fixture schema', () => {
       [input.tenant_id]
     );
     expect((await ivr.patientGet(pool, 1, id)).id).toBe(id);
+  });
+  async function createRepliedSession(suffix) {
+    await newTask(suffix);
+    const { session_id } = await invoke('approve', { content: content() });
+    await pool.query(
+      "UPDATE doctor_ivr_sessions SET status='replied',replied_at=NOW(),reply_enc=$2 WHERE id=$1",
+      [session_id, ivr.seal(1, 'reply', 'Fixture reply')]
+    );
+    return session_id;
+  }
+  async function replyNotices(sessionId) {
+    const { rows } = await pool.query(
+      `SELECT id, data->>'event_id' AS event_id FROM notifications
+       WHERE user_id=1 AND type='doctor_ivr_reply' AND data->>'sessionId'=$1 ORDER BY id`,
+      [sessionId]
+    );
+    return rows;
+  }
+  test('deleting a reply notice survives worker ticks and preserves a later video and other replies', async () => {
+    const { sendIvrReplyNotices } = require('../src/services/doctor-ivr/ivr-reply-notices');
+    const { deleteNotification } = require('../src/services/notification/notification.service');
+    const sessionId = await createRepliedSession('reply-notices');
+
+    await Promise.all([sendIvrReplyNotices(pool), sendIvrReplyNotices(pool), sendIvrReplyNotices(pool)]);
+    const initial = await replyNotices(sessionId);
+    expect(initial).toEqual([{ id: expect.any(Number), event_id: `doctor_ivr_reply:${sessionId}:0` }]);
+    expect(await deleteNotification(pool, initial[0].id, 1)).toEqual({ deleted: true });
+
+    await worker.runDoctorIvrWorker(pool);
+    expect(await replyNotices(sessionId)).toEqual([]);
+    expect((await pool.query(
+      'SELECT 1 FROM notification_push_outbox WHERE notification_id=$1', [initial[0].id]
+    )).rowCount).toBe(0);
+    await ivr.audit(
+      pool, { tenant: input.tenant_id, taskId: input.task_id, user: 1 }, input.doctor_id,
+      'reply.video_added', {}, sessionId
+    );
+    await worker.runDoctorIvrWorker(pool);
+    const video = await replyNotices(sessionId);
+    expect(video).toEqual([{ id: expect.any(Number), event_id: `doctor_ivr_reply:${sessionId}:video` }]);
+    expect(await deleteNotification(pool, video[0].id, 1)).toEqual({ deleted: true });
+
+    const another = await createRepliedSession('reply-notices-another');
+    await worker.runDoctorIvrWorker(pool);
+    expect(await replyNotices(sessionId)).toEqual([]);
+    expect(await replyNotices(another)).toEqual([{ id: expect.any(Number), event_id: `doctor_ivr_reply:${another}:0` }]);
+    expect((await pool.query(
+      'SELECT reply_kind FROM doctor_ivr_reply_notices WHERE session_id=$1 ORDER BY reply_kind', [sessionId]
+    )).rows).toEqual([{ reply_kind: '0' }, { reply_kind: 'video' }]);
+  });
+  test('backfill keeps old notices deletable and the receipt follows session deletion', async () => {
+    const { deleteNotification } = require('../src/services/notification/notification.service');
+    const sessionId = await createRepliedSession('legacy-reply-notice');
+    const { rows: [legacy] } = await pool.query(
+      `INSERT INTO notifications(user_id,type,title,message,data)
+       VALUES (1,'doctor_ivr_reply','Fixture reply','Fixture body',$1::jsonb) RETURNING id`,
+      [JSON.stringify({ sessionId, event_id: `doctor_ivr_reply:${sessionId}:0` })]
+    );
+    await pool.query(replyNoticesMigration);
+    expect(await deleteNotification(pool, legacy.id, 1)).toEqual({ deleted: true });
+    await worker.runDoctorIvrWorker(pool);
+    expect(await replyNotices(sessionId)).toEqual([]);
+    expect((await pool.query(
+      'SELECT 1 FROM doctor_ivr_reply_notices WHERE session_id=$1', [sessionId]
+    )).rowCount).toBe(1);
+    await pool.query('DELETE FROM doctor_ivr_sessions WHERE id=$1', [sessionId]);
+    expect((await pool.query(
+      'SELECT 1 FROM doctor_ivr_reply_notices WHERE session_id=$1', [sessionId]
+    )).rowCount).toBe(0);
+  });
+  test('inaccessible older candidates do not starve eligible replies', async () => {
+    const { sendIvrReplyNotices } = require('../src/services/doctor-ivr/ivr-reply-notices');
+    const sessions = [];
+    for (let i = 0; i < 6; i++) sessions.push(await createRepliedSession(`batch-reply-${i}`));
+    sessions.sort();
+    const eligible = sessions.pop();
+    await pool.query(
+      `DELETE FROM doctor_task_outbox WHERE payload->'payload'->>'task_id' IN (
+         SELECT task_id FROM doctor_ivr_sessions WHERE id = ANY($1::uuid[])
+       )`, [sessions]
+    );
+    const sweep = { query: pool.query.bind(pool), connect: pool.connect.bind(pool) };
+    await sendIvrReplyNotices(sweep);
+    expect(await replyNotices(eligible)).toEqual([]);
+    await sendIvrReplyNotices(sweep);
+    expect(await replyNotices(eligible)).toEqual([
+      { id: expect.any(Number), event_id: `doctor_ivr_reply:${eligible}:0` },
+    ]);
   });
 });
