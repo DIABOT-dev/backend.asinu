@@ -1,5 +1,7 @@
 'use strict';
 
+jest.mock('../src/lib/redis', () => ({ cacheDel: jest.fn(async () => {}) }));
+
 const { Client } = require('pg');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -53,6 +55,12 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
           "INSERT INTO users(display_name) VALUES('Check-in fixture'),('Second fixture') RETURNING id"
         )
       ).rows;
+      const entitlement = require('../src/services/payment/entitlement.service');
+      const household = await entitlement.activateHouseholdPlan(transaction, userId, {
+        planCode: 'antam_2', billingPeriod: 'yearly', platform: 'legacy', productId: 'fixture',
+        grantReference: `checkin-test:${userId}`, expiresAt: new Date(Date.now() + 86_400_000),
+      });
+      await entitlement.grantAnnualConsultationCredits(client, household.id, 2, household.current_consultation_grant);
       await client.query(
         'INSERT INTO user_onboarding_profiles(user_id, medical_conditions) VALUES ($1, $2)',
         [userId, '["Fixture condition"]']
@@ -81,6 +89,7 @@ const connection = process.env.CHECKIN_TEST_DATABASE_URL;
         tenant_id: 'clinic-demo',
         specialty: 'general',
         service_flow: 'clinical',
+        source_channel: 'checkin-test',
         task_id: crypto.randomUUID(),
         consent_version: 'v1',
         checkin,

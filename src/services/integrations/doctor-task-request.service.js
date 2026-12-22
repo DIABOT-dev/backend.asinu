@@ -3,7 +3,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { encryptHealthField, decryptHealthField } = require('../../security/health-field-encryption');
 const logger = require('../../lib/logger');
-const { normalizeSpecialty } = require('./doctor-task.policy');
+const { normalizeSpecialty, usesAutomaticConsultationRouting } = require('./doctor-task.policy');
 const {
   enqueueDoctorTask, assertDoctorTaskConfig, assertTenantAllowed, stableJson,
   resolveAutomaticConsultationTenant, isConsultationDoctorAvailable,
@@ -19,7 +19,7 @@ const {
 const { t } = require('../../i18n');
 const { reserveConsultationCredit } = require('../payment/consultation-credit.service');
 const { reserveConsultationPaymentReuse, reservePaidConsultationRetry } = require('../payment/consultation-payment-reuse.service');
-const { checkoutEnabled, consultationPrice, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
+const { checkoutEnabled, consultationPrice, consultationPaymentUnavailable, prepareConsultationCheckout } = require('../payment/consultation-sepay.service');
 const { insertNotificationRecord, deliverNotification } = require('../notification/notification-dispatch.service');
 
 async function loadPatientProjection(pool, userId) {
@@ -36,7 +36,7 @@ async function loadPatientProjection(pool, userId) {
   return rows[0] || null;
 }
 
-function screenManualRequest(patient, input) {
+function screenPatientIntake(patient, input) {
   if (!input.clinical_intake?.screening_answers) return { kind: 'CONSULTATION_SCREENING_REQUIRED' };
   const assessment = evaluateConsultationScreening(
     {
@@ -83,6 +83,7 @@ function screenManualRequest(patient, input) {
 }
 
 async function enqueueConsultation(db, patient, input, newAttachment) {
+  if (usesAutomaticConsultationRouting(input)) input = { ...input, preferred_doctor_id: null };
   const result = await enqueueDoctorTask(db, { user: patient, input });
   if (newAttachment) {
     const saved = await db.query(
@@ -143,23 +144,26 @@ async function routeAutomaticConsultation(db, userId, input) {
 
 const draftField = 'doctor_paid_checkout_drafts.sealed_request';
 
-async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint) {
+function assertCheckoutDraft(draft, fingerprint) {
+  if (draft.request_fingerprint !== fingerprint || draft.cancelled_at)
+    throw Object.assign(new Error('The payment already belongs to a different or closed request.'), {
+      code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT', statusCode: 409,
+    });
+}
+
+async function reserveCheckoutDraft(db, checkout, patient, input, fingerprint, checkinAttachment) {
   const { rows: [draft] } = await db.query(
     `SELECT request_fingerprint, sealed_request, dispatched_at, dispatched_tenant_id,
             cancelled_at, wait_for_available_doctor
      FROM doctor_paid_checkout_drafts WHERE payment_id = $1 FOR UPDATE`, [checkout.paymentId]
   );
   if (draft) {
-    if (draft.request_fingerprint !== fingerprint || draft.cancelled_at) {
-      throw Object.assign(new Error('The payment already belongs to a different or closed request.'), {
-        code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT', statusCode: 409,
-      });
-    }
+    assertCheckoutDraft(draft, fingerprint);
     return draft;
   }
   if (checkout.paid) return null;
   const waitForDoctor = input.auto_assign === true;
-  const sealed = encryptHealthField(patient.id, draftField, JSON.stringify({ patient, input }));
+  const sealed = encryptHealthField(patient.id, draftField, JSON.stringify({ patient, input, checkinAttachment }));
   await db.query(
     `INSERT INTO doctor_paid_checkout_drafts
        (payment_id, user_id, sealed_request, request_fingerprint, wait_for_available_doctor)
@@ -175,7 +179,7 @@ async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
       tenantId: draft.dispatched_tenant_id,
       result: { queued: true, event_id: `doctor.task.requested:${taskId}`, task_id: taskId },
     };
-  const { patient, input } = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
+  const { patient, input, checkinAttachment } = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
   let tenantId = input.tenant_id;
   if (draft.wait_for_available_doctor) {
     const route = input.previous_task_id
@@ -191,7 +195,7 @@ async function dispatchPaidDraft(db, paymentId, userId, draft, taskId) {
     tenantId = route.tenant_id;
     assertTenantAllowed(tenantId);
   }
-  const result = await enqueueConsultation(db, patient, { ...input, tenant_id: tenantId });
+  const result = await enqueueConsultation(db, patient, { ...input, tenant_id: tenantId }, checkinAttachment);
   const type = 'doctor_consultation_payment_confirmed';
   const lang = patient.language_preference === 'en' ? 'en' : 'vi';
   // The locked draft is dispatched once. Its inbox notice and push job commit with the case.
@@ -440,16 +444,18 @@ async function requestDoctorTask(pool, userId, input) {
 
   const { allow_prepay_without_doctor: allowPrepay, ...requestInput } = input;
   input = requestInput;
-  const fingerprint = !input.checkin
-    ? createHash('sha256').update(JSON.stringify(stableJson(input))).digest('hex')
-    : null;
+  const fingerprint = createHash('sha256').update(JSON.stringify(stableJson(input))).digest('hex');
+  const paymentRequiredWithoutCredit = input.service_flow === 'clinical';
+  // Use the original request to look up any checkout created before this routing change.
+  if (usesAutomaticConsultationRouting(input))
+    input = { ...input, auto_assign: true, preferred_doctor_id: null };
   if (!input.checkin) {
-    const screened = screenManualRequest(patient, input);
+    const screened = screenPatientIntake(patient, input);
     if (!screened.input) return screened;
     input = screened.input;
   }
-  const paidConsultations = !input.checkin && checkoutEnabled();
-  if (paidConsultations) {
+  const canCreateCheckout = checkoutEnabled();
+  if (canCreateCheckout) {
     assertDoctorTaskConfig();
     if (!input.auto_assign || input.previous_task_id) assertTenantAllowed(input.tenant_id);
   }
@@ -457,7 +463,7 @@ async function requestDoctorTask(pool, userId, input) {
   try {
     await db.query('BEGIN');
     const activePatient = await db.query(
-      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin || paidConsultations || input.auto_assign ? 'UPDATE' : 'SHARE'}`,
+      `SELECT id FROM users WHERE id=$1 AND deleted_at IS NULL FOR ${input.checkin || canCreateCheckout || input.auto_assign ? 'UPDATE' : 'SHARE'}`,
       [userId]
     );
     if (!activePatient.rows[0]) {
@@ -483,6 +489,21 @@ async function requestDoctorTask(pool, userId, input) {
           statusCode: 409,
           code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT',
         });
+      }
+      if (!attachment) {
+        const { rows: [draft] } = await db.query(
+          `SELECT d.sealed_request, d.request_fingerprint, d.cancelled_at
+             FROM doctor_paid_checkout_drafts d JOIN payments p ON p.id=d.payment_id
+            WHERE p.consultation_task_id=$1 AND p.user_id=$2`,
+          [input.task_id, userId]
+        );
+        if (draft) {
+          assertCheckoutDraft(draft, fingerprint);
+          if (draft.sealed_request) {
+            const stored = JSON.parse(decryptHealthField(userId, draftField, draft.sealed_request));
+            attachment = openAttachment(userId, stored.checkinAttachment);
+          }
+        }
       }
       if (!attachment) {
         const source = await readCompletedCheckin(db, userId, input.checkin, true);
@@ -571,22 +592,24 @@ async function requestDoctorTask(pool, userId, input) {
       );
     }
 
-    let checkout = !input.checkin
-      ? await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, false)
-      : null;
-    const reusedPayment = !input.checkin && !checkout &&
+    let checkout = await prepareConsultationCheckout(db, userId, input.tenant_id, input.task_id, false);
+    const reusedPayment = !checkout &&
       await reserveConsultationPaymentReuse(db, userId, input.tenant_id, input.task_id);
     const credit = checkout || reusedPayment
       ? { state: 'none' }
-      : await reserveConsultationCredit(db, userId, input.tenant_id, input.task_id);
-    if (!input.checkin && !reusedPayment && credit.state === 'none') {
-      if (!checkout && paidConsultations) {
+      : await reserveConsultationCredit(db, userId, input.tenant_id, input.task_id, {
+        persistNone: !canCreateCheckout && !paymentRequiredWithoutCredit,
+      });
+    if (!reusedPayment && credit.state === 'none') {
+      if (!checkout && (canCreateCheckout || paymentRequiredWithoutCredit)) {
         const existing = await db.query(
           `SELECT 1 FROM doctor_task_outbox WHERE event_id=$1 AND tenant_id=$2
               AND payload->'payload'->>'app_user_id'=$3`,
           [`doctor.task.requested:${input.task_id}`, input.tenant_id, String(userId)]
         );
         if (!existing.rowCount) {
+          if (!canCreateCheckout)
+            throw consultationPaymentUnavailable();
           if (input.auto_assign && !allowPrepay && !(doctorAvailable ?? await isConsultationDoctorAvailable(input))) {
             await db.query('COMMIT');
             return { kind: 'PREPAY_OFFER', prepay_offer: { amount: consultationPrice }, ...assignedRoute };
@@ -597,7 +620,7 @@ async function requestDoctorTask(pool, userId, input) {
       if (checkout) {
         const { paymentId, ...payment } = checkout;
         const draft = await reserveCheckoutDraft(
-          db, checkout, patient, { ...input, credit_state: 'none' }, fingerprint
+          db, checkout, patient, { ...input, credit_state: 'none' }, fingerprint, newAttachment
         );
         if (!checkout.paid) {
           await db.query('COMMIT');

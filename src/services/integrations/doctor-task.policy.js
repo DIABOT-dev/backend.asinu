@@ -37,7 +37,14 @@ const patientTaskHistoryFiltersSchema = z.object({
   days: z.enum(['7', '30', '90']).transform(Number).optional(),
 });
 
-const manualTaskRequestSchema = z
+// Manual doctor selection is paused for mobile consultations. The legacy
+// preferred_doctor_id field is still accepted for older app requests.
+const usesAutomaticConsultationRouting = (input) =>
+  input.service_flow === 'clinical' &&
+  input.source_channel === 'asinu-mobile' &&
+  input.service_code === 'doctor-consultation';
+
+const consultationIntakeSchema = z
   .object({
     tenant_id: z.string().trim().min(1).max(120),
     specialty: z.string().trim().min(1).max(120),
@@ -69,18 +76,17 @@ const manualTaskRequestSchema = z
   .strict();
 
 const doctorTaskRequestSchema = z.union([
-  manualTaskRequestSchema,
-  manualTaskRequestSchema.omit({
-    summary: true, clinical_intake: true, previous_task_id: true, medical_record_ref: true, allow_prepay_without_doctor: true,
+  consultationIntakeSchema,
+  consultationIntakeSchema.omit({
+    summary: true, clinical_intake: true, previous_task_id: true, medical_record_ref: true,
   })
     .extend({
       service_flow: z.literal('clinical'),
       checkin: checkinReferenceSchema.extend({ share_health_record: z.literal(true) }),
     }).strict(),
-]).refine((input) => !input.auto_assign || (
-  input.service_flow === 'clinical' && input.source_channel === 'asinu-mobile' &&
-  input.service_code === 'doctor-consultation' && !input.preferred_doctor_id
-), { path: ['auto_assign'], message: 'Automatic assignment is only available for mobile consultations without a preferred doctor.' });
+]).refine((input) => !input.auto_assign || usesAutomaticConsultationRouting(input), {
+  path: ['auto_assign'], message: 'Automatic assignment is only available for mobile consultations.',
+});
 
 const patientRatingRequestSchema = z
   .object({
@@ -521,6 +527,7 @@ module.exports = {
   checkinReferenceSchema,
   consultationSummarySchema,
   doctorTaskRequestSchema,
+  usesAutomaticConsultationRouting,
   patientRatingRequestSchema,
   privacyRequestSchema,
   doctorRecommendationRequestSchema,

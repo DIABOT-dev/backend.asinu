@@ -477,6 +477,7 @@
   "push.removed_body": "{{name}} đã hủy kết nối Care Circle.",
   "push.permission_changed_title": "Quyền Care Circle thay đổi",
   "push.permission_changed_body": "{{name}} đã cập nhật quyền truy cập của bạn.",
+  "doctor.payment_unavailable": "Thanh toán tư vấn đang tạm thời gián đoạn. Vui lòng thử lại sau.",
   "push.subscription_activated_title": "An Tâm đã được kích hoạt",
   "push.subscription_activated_body": "Gói An Tâm có hiệu lực đến {{date}}.",
   "push.subscription_expiring_title": "An Tâm sắp hết hạn",

@@ -436,6 +436,76 @@ describeDatabase('payment security on PostgreSQL', () => {
     }
   });
 
+  test('mobile check-in asks for payment when offline, then dispatches the original snapshot only after a matched transfer', async () => {
+    const previous = process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED;
+    const previousEncryption = process.env.HEALTH_FIELD_ENCRYPTION_ENABLED;
+    const previousDirectory = process.env.HEALTH_FIELD_KEY_DIRECTORY;
+    const keyDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'asinu-paid-checkin-test-'));
+    process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED = 'true';
+    process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = 'true';
+    process.env.HEALTH_FIELD_KEY_DIRECTORY = keyDirectory;
+    let doctorAvailable = false;
+    const doctor = jest.spyOn(global, 'fetch').mockImplementation(async (requestUrl) => {
+      if (String(requestUrl).endsWith('/consultation-routing'))
+        return new Response(JSON.stringify({ ok: true, data: { tenant_id: 'tenant-a', doctor_available: doctorAvailable } }));
+      throw new Error('Unexpected outgoing request');
+    });
+    try {
+      const phase = randomUUID();
+      const { rows: [{ id: checkinId }] } = await pool.query(
+        `INSERT INTO health_checkins(user_id, session_date, initial_status, current_status, flow_state,
+           triage_summary, triage_state, triage_severity, triage_completed_at)
+         VALUES($1,CURRENT_DATE,'tired','tired','follow_up','Fixture conclusion',$2,'high',NOW()) RETURNING id`,
+        [userId, JSON.stringify({ phase_id: phase, completed: { finalized: true, result: {} } })]
+      );
+      const input = {
+        task_id: randomUUID(), tenant_id: 'tenant-a', specialty: 'general', service_flow: 'clinical',
+        source_channel: 'asinu-mobile', service_code: 'doctor-consultation', auto_assign: true, consent_version: 'v2',
+        checkin: { checkin_id: Number(checkinId), phase_id: phase, share_health_record: true },
+      };
+      const app = express();
+      app.use(express.json());
+      app.locals.authPool = pool;
+      app.use('/api/doctor', doctorTaskRoutes(pool));
+      app.use((error, _req, res, _next) => res.status(error.statusCode || 500).json({ code: error.code, error: error.message }));
+      const auth = `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '5m' })}`;
+      const submit = (request) => supertest(app).post('/api/doctor/tasks').set('Authorization', auth).send(request);
+      await submit(input).expect(202, { ok: true, data: { prepay_offer: { amount: 100000 }, tenant_id: 'tenant-a' } });
+      const confirmed = { ...input, allow_prepay_without_doctor: true };
+      const { body: { data: { payment } } } = await submit(confirmed).expect(202);
+      expect(payment).toMatchObject({ amount: 100000, qr_url: expect.stringContaining('https://qr.sepay.vn/img?') });
+      const eventId = `doctor.task.requested:${input.task_id}`;
+      const outbox = () => pool.query('SELECT checkin_attachment FROM doctor_task_outbox WHERE event_id=$1', [eventId]);
+      expect((await outbox()).rowCount).toBe(0);
+      await pool.query("UPDATE health_checkins SET triage_state='{}' WHERE id=$1", [checkinId]);
+      await submit(confirmed).expect(202, { ok: true, data: { payment, tenant_id: 'tenant-a' } });
+      const callback = req({ transferAmount: 100000, content: payment.order_code });
+      expect(await paymentService.handleWebhook(pool, callback)).toMatchObject({ ok: true, message: 'matched' });
+      await flushPaidConsultationDrafts(pool);
+      expect((await outbox()).rowCount).toBe(0);
+      doctorAvailable = true;
+      await pool.query(`UPDATE doctor_paid_checkout_drafts SET next_attempt_at=NOW()
+        WHERE payment_id=(SELECT id FROM payments WHERE order_code=$1)`, [payment.order_code]);
+      await flushPaidConsultationDrafts(pool);
+      const { rows: [event] } = await outbox();
+      expect(event.checkin_attachment).toMatch(/^asinu:enc:v1:/);
+      const { openAttachment } = require('../src/services/integrations/doctor-checkin-attachment.service');
+      expect(openAttachment(userId, event.checkin_attachment)).toMatchObject({ phase_id: phase, severity: 'high' });
+      expect(await readConsultationPayment(pool, userId, 'tenant-a', input.task_id)).toEqual({ confirmed: true });
+      await flushPaidConsultationDrafts(pool);
+      expect((await outbox()).rowCount).toBe(1);
+    } finally {
+      doctor.mockRestore();
+      if (previous === undefined) delete process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED;
+      else process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED = previous;
+      if (previousEncryption === undefined) delete process.env.HEALTH_FIELD_ENCRYPTION_ENABLED;
+      else process.env.HEALTH_FIELD_ENCRYPTION_ENABLED = previousEncryption;
+      if (previousDirectory === undefined) delete process.env.HEALTH_FIELD_KEY_DIRECTORY;
+      else process.env.HEALTH_FIELD_KEY_DIRECTORY = previousDirectory;
+      fs.rmSync(keyDirectory, { recursive: true, force: true });
+    }
+  });
+
   test.each(['tenant-a', 'tenant-b'])('projects the matched receipt once for the clinic that accepts the case (%s)', async (tenantId) => {
     const checkoutTenant = 'tenant-a';
     const scope = { taskId: randomUUID(), tenantId };

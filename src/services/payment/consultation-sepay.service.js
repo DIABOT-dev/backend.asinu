@@ -6,6 +6,10 @@ const consultationPrice = 100_000;
 const checkoutEnabled = () => process.env.DOCTOR_CONSULTATION_SEPAY_ENABLED === 'true';
 const paymentError = (message, code, statusCode) => Object.assign(new Error(message), { code, statusCode });
 
+function consultationPaymentUnavailable() {
+  return paymentError('Consultation payments are unavailable.', 'DOCTOR_PAYMENT_UNAVAILABLE', 503);
+}
+
 async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNew = checkoutEnabled()) {
   const read = () => db.query(
     `SELECT id, user_id, consultation_tenant_id, order_code, status, amount, qr_url
@@ -17,7 +21,7 @@ async function prepareConsultationCheckout(db, userId, tenantId, taskId, allowNe
     if (!allowNew) return null;
     const { account, bank, recipient, apiKey, signingSecret } = sepayConfiguration();
     if (!recipient || (!apiKey && !signingSecret))
-      throw paymentError('Consultation payments are unavailable.', 'DOCTOR_PAYMENT_UNAVAILABLE', 503);
+      throw consultationPaymentUnavailable();
     const code = `ASINUDR${randomBytes(10).toString('hex').toUpperCase()}`;
     const url = new URL('https://qr.sepay.vn/img');
     url.search = new URLSearchParams({ acc: account, bank, amount: String(consultationPrice), des: code }).toString();
@@ -104,4 +108,4 @@ async function recordConsultationTransfer(pool, transfer, orderCode, configuredP
   });
 }
 
-module.exports = { checkoutEnabled, consultationPrice, prepareConsultationCheckout, readConsultationPayment, recordConsultationTransfer };
+module.exports = { checkoutEnabled, consultationPaymentUnavailable, consultationPrice, prepareConsultationCheckout, readConsultationPayment, recordConsultationTransfer };

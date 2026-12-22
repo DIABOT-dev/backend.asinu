@@ -3,6 +3,7 @@ const logger = require('../lib/logger');
 const { z } = require('zod');
 const {
   doctorTaskRequestSchema,
+  usesAutomaticConsultationRouting,
   patientTaskHistoryFiltersSchema,
   checkinReferenceSchema,
   patientRatingRequestSchema,
@@ -88,7 +89,6 @@ const requestDoctorTask = async (pool, req, res) => {
   }
 
   const outcome = await createDoctorTask(pool, req.user.id, parsed.data);
-  if (parsed.data.checkin && outcome.kind !== 'CREATED' && outcome.kind !== 'PATIENT_NOT_FOUND') return checkinAttachmentError(outcome.kind, req, res);
   if (outcome.kind === 'PATIENT_NOT_FOUND') {
     return res.status(404).json({
       ok: false,
@@ -109,7 +109,8 @@ const requestDoctorTask = async (pool, req, res) => {
       ...(outcome.tenant_id ? { tenant_id: outcome.tenant_id } : {}),
     } });
   }
-  if (parsed.data.auto_assign && outcome.result?.event_id) {
+  if (parsed.data.checkin && outcome.kind !== 'CREATED') return checkinAttachmentError(outcome.kind, req, res);
+  if (usesAutomaticConsultationRouting(parsed.data) && outcome.result?.event_id) {
     // Claim just this committed request. The scheduled outbox worker can retry it if Doctor is unavailable.
     void flushDoctorTaskOutbox(pool, 1, outcome.result.event_id).catch((error) => {
       logger.warn('doctor_consultation_dispatch_deferred', { event_id: outcome.result.event_id, code: error.code });

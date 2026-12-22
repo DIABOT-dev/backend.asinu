@@ -214,6 +214,7 @@ const GLOBAL_ERROR_MESSAGE_KEYS = {
   QUOTA_EXCEEDED: 'error.quota_exceeded',
   PAYMENT_FAILED: 'error.payment_failed',
   PAYMENT_NOT_FOUND: 'error.payment_not_found',
+  DOCTOR_PAYMENT_UNAVAILABLE: 'doctor.payment_unavailable',
   AMOUNT_MISMATCH: 'error.amount_mismatch',
   AN_TAM_REQUIRED: 'error.an_tam_required',
   INVALID_FILE: 'error.invalid_data',

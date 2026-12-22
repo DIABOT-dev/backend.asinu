@@ -143,12 +143,6 @@ test.each([
       value.input.consent_version = 'v2.0.0';
     },
   ],
-  [
-    'preferred doctor',
-    (value) => {
-      value.input.preferred_doctor_id = '10000000-0000-4000-8000-000000000001';
-    },
-  ],
 ])(
   'reusing a task id with different %s still conflicts and preserves the queued envelope',
   async (_label, change) => {
@@ -166,6 +160,30 @@ test.each([
     expect(JSON.stringify(pool.stored)).toBe(originalEnvelope);
   }
 );
+
+test('an automatic consultation can retry an outbox entry created with a legacy doctor preference', async () => {
+  const pool = outbox();
+  const legacy = request();
+  legacy.input.preferred_doctor_id = '10000000-0000-4000-8000-000000000001';
+  const first = await enqueueDoctorTask(pool, legacy);
+  const originalEnvelope = JSON.stringify(pool.stored);
+  await expect(enqueueDoctorTask(pool, request())).resolves.toEqual(first);
+  expect(JSON.stringify(pool.stored)).toBe(originalEnvelope);
+});
+
+test('a doctor preference still participates in idempotency for a separate web request', async () => {
+  const pool = outbox();
+  const initial = request();
+  initial.input.source_channel = 'web';
+  await enqueueDoctorTask(pool, initial);
+  const changed = request();
+  changed.input.source_channel = 'web';
+  changed.input.preferred_doctor_id = '10000000-0000-4000-8000-000000000001';
+  await expect(enqueueDoctorTask(pool, changed)).rejects.toMatchObject({
+    statusCode: 409,
+    code: 'DOCTOR_TASK_IDEMPOTENCY_CONFLICT',
+  });
+});
 
 test('legacy retries keep the original envelope when the new code explicitly selects no gifted credit', async () => {
   const pool = outbox();

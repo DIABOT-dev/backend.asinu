@@ -2,13 +2,13 @@
 
 ## Ca tư vấn lẻ
 
-Migration `147_doctor_consultation_sepay.sql` gắn đơn SePay với ID ca tư vấn. Giá ca lẻ là **100.000 ₫**. Yêu cầu mới ưu tiên lượt tư vấn từ gói năm nếu có. Luồng duyệt hồ sơ check-in dùng chính sách riêng.
+Migration `147_doctor_consultation_sepay.sql` gắn đơn SePay với ID ca tư vấn. Giá ca lẻ là **100.000 ₫**. Yêu cầu mới ưu tiên lượt tư vấn từ gói năm nếu có. Cùng chính sách áp dụng khi người dùng gửi hồ sơ check-in cho chuyên gia. Check-in sức khỏe thông thường vẫn miễn phí.
 
 Cấu hình `DOCTOR_CONSULTATION_SEPAY_ENABLED=true` sau khi bản app có màn thanh toán đã được phân phối và webhook đã được kiểm tra bằng Test Mode của SePay. Webhook dùng chung `POST /api/payments/webhook`. Nếu cấu hình bộ lọc trên SePay, webhook cần nhận giao dịch có nội dung chứa mã `ASINUDR`.
 
 Khi chuyển webhook sang **HMAC-SHA256** trên SePay, cấu hình `SEPAY_WEBHOOK_SECRET` với khóa ký tương ứng. Backend xác minh chữ ký trên dữ liệu gốc và chấp nhận timestamp ký lệch tối đa 5 phút. Khi biến này có giá trị, API Key không còn xác thực được webhook. Môi trường chưa chuyển đổi dùng `SEPAY_API_KEY`.
 
-App tạo và lưu mã thanh toán gắn với yêu cầu tư vấn. Với đơn mới, backend giữ nội dung yêu cầu đã xác nhận và tự đưa ca vào hàng đợi sau khi nhận giao dịch khớp. Bệnh nhân vẫn có thể gửi lại yêu cầu cùng ID để xem kết quả, kể cả với đơn cũ. Chuyển sai số tiền hoặc chuyển thêm nằm trong `doctor_consultation_payment_receipts` để đối soát thủ công. Tắt cờ tạo đơn mới vẫn cho phép tiếp tục các đơn đã phát hành.
+App tạo và lưu mã thanh toán gắn với yêu cầu tư vấn. Với đơn mới, backend giữ nội dung yêu cầu đã xác nhận và tự đưa ca vào hàng đợi sau khi nhận giao dịch khớp. Bệnh nhân vẫn có thể gửi lại yêu cầu cùng ID để xem kết quả, kể cả với đơn cũ. Chuyển sai số tiền hoặc chuyển thêm nằm trong `doctor_consultation_payment_receipts` để đối soát thủ công. Khi tắt cờ tạo đơn mới, ca tư vấn cần thanh toán sẽ báo thanh toán tạm thời gián đoạn. Các đơn đã phát hành hoặc ca có lượt gói năm vẫn có thể tiếp tục.
 
 ## Nạp ví và đối soát
 

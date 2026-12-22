@@ -7,6 +7,7 @@ const {
   buildPatientRatingEnvelope,
   buildPrivacyRequestEnvelope,
   normalizeSpecialty,
+  usesAutomaticConsultationRouting,
 } = require('./doctor-task.policy');
 
 const DOCTOR_TASKS_URL = process.env.DOCTOR_TASKS_URL || '';
@@ -65,6 +66,7 @@ const comparableTaskEnvelope = (envelope) => {
     payload: {
       ...payload,
       credit_state: payload.credit_state ?? 'none',
+      ...(usesAutomaticConsultationRouting(payload) && { preferred_doctor_id: null }),
       legal_screening: legalScreening,
       patient_ref: patientRef,
     },

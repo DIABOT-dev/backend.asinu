@@ -477,6 +477,7 @@
   "push.removed_body": "{{name}} removed your Care Circle connection.",
   "push.permission_changed_title": "Care Circle permissions changed",
   "push.permission_changed_body": "{{name}} updated your access permissions.",
+  "doctor.payment_unavailable": "Consultation payments are temporarily unavailable. Please try again later.",
   "push.subscription_activated_title": "An Tam activated",
   "push.subscription_activated_body": "Your An Tam plan is active until {{date}}.",
   "push.subscription_expiring_title": "An Tam expiring soon",

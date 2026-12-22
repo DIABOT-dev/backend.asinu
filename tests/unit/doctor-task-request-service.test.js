@@ -8,6 +8,7 @@ jest.mock('../../src/services/payment/consultation-payment-reuse.service', () =>
 }));
 
 jest.mock('../../src/services/integrations/doctor-task.policy', () => ({
+  ...jest.requireActual('../../src/services/integrations/doctor-task.policy'),
   normalizeSpecialty: jest.fn((value) => value),
 }));
 jest.mock('../../src/services/integrations/doctor-task.service', () => ({
@@ -146,7 +147,8 @@ test('automatic assignment keeps the same clinic across a checkout retry and nev
   });
   const input = {
     ...screenedInput(), task_id: 'auto-task', tenant_id: 'clinic-demo',
-    service_code: 'doctor-consultation', service_flow: 'clinical', source_channel: 'asinu-mobile', auto_assign: true,
+    service_code: 'doctor-consultation', service_flow: 'clinical', source_channel: 'asinu-mobile',
+    preferred_doctor_id: '10000000-0000-4000-8000-000000000001',
   };
   sepay.checkoutEnabled.mockReturnValueOnce(true).mockReturnValueOnce(true);
   sepay.prepareConsultationCheckout.mockResolvedValueOnce(null).mockResolvedValueOnce({ paid: false, amount: 100000 });
@@ -157,8 +159,9 @@ test('automatic assignment keeps the same clinic across a checkout retry and nev
   expect(doctorTask.resolveAutomaticConsultationTenant).toHaveBeenCalledTimes(1);
   expect(doctorTask.resolveAutomaticConsultationTenant).toHaveBeenCalledWith('clinic-demo', 'normal');
   expect(doctorTask.enqueueDoctorTask).toHaveBeenLastCalledWith(pool, expect.objectContaining({
-    input: expect.objectContaining({ tenant_id: 'clinic-on-duty', specialty: 'general', preferred_doctor_id: null }),
+    input: expect.objectContaining({ tenant_id: 'clinic-on-duty', specialty: 'general', auto_assign: true, preferred_doctor_id: null }),
   }));
+  expect(crm.enqueueCrmEvent).toHaveBeenCalledWith(pool, 'service.requested', expect.objectContaining({ doctor_ref: null }), expect.any(Object));
 });
 
 test('an offline clinic requires explicit consent before creating checkout', async () => {
