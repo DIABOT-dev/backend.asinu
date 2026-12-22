@@ -29,6 +29,7 @@ const crypto = require('crypto');
 const { resolveDoctorAttachmentContent } = require('./doctor-attachment.service');
 const { readConsultationInitialRequest } = require('./doctor-screening.service');
 const { openAttachment } = require('./doctor-checkin-attachment.service');
+const { assertLegacyDoctorChatWriteAllowed } = require('./doctor-e2ee-session.service');
 
 const integrationError = (statusCode, code, message) => {
   const error = new Error(message);
@@ -493,6 +494,7 @@ const listMessages = async (
 };
 
 const insertMessage = async (client, input) => {
+  assertLegacyDoctorChatWriteAllowed(input.tenantId, input.taskId);
   const inserted = await client.query(
     `INSERT INTO doctor_task_messages(
        tenant_id, task_id, user_id, sender_type, sender_ref,
@@ -679,6 +681,7 @@ const sendPatientMessage = async (pool, { userId, taskId, input }) => {
 };
 
 const sendPatientAttachment = async (pool, { userId, taskId, input, file }) => {
+  assertLegacyDoctorChatWriteAllowed(input.tenant_id, taskId);
   assertTenantAllowed(input.tenant_id);
   await loadOwnedTask(pool, input.tenant_id, taskId, userId);
   if (
@@ -834,6 +837,7 @@ const sendPatientAttachment = async (pool, { userId, taskId, input, file }) => {
 };
 
 const sendPatientVoice = async (pool, { userId, taskId, input, file, durationMs }) => {
+  assertLegacyDoctorChatWriteAllowed(input.tenant_id, taskId);
   assertTenantAllowed(input.tenant_id);
   const task = await loadOwnedTask(pool, input.tenant_id, taskId, userId);
   if (
@@ -1571,6 +1575,7 @@ const setDoctorPortalPresence = (pool, req, input) => {
 const sendDoctorMessage = async (pool, req, input) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(input);
+  assertLegacyDoctorChatWriteAllowed(tenantId, taskId);
   const task = await loadOwnedTask(pool, tenantId, taskId, appUserId);
   if (
     !isDoctorTaskMessageable(
@@ -1665,6 +1670,7 @@ const sendDoctorMessage = async (pool, req, input) => {
 const sendDoctorVoice = async (pool, req, input) => {
   verifyDoctorSignature(req);
   const { tenantId, appUserId, taskId } = assertProfileRequest(input);
+  assertLegacyDoctorChatWriteAllowed(tenantId, taskId);
   if (typeof input.content_base64 !== 'string' || input.content_base64.length > 14 * 1024 * 1024) {
     throw integrationError(
       400,

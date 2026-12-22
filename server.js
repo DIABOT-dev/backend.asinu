@@ -36,6 +36,7 @@ const { assertCrmIntegrationConfig } = require('./src/services/integrations/crm-
 const { assertIapRuntimeConfig } = require('./src/services/payment/iap.service');
 const doctorTaskRoutes = require('./src/routes/doctor-task.routes');
 const doctorProfileRoutes = require('./src/routes/doctor-profile.routes');
+const doctorE2eeRoutes = require('./src/routes/doctor-e2ee.routes');
 const checkinCallRoutes = require('./src/routes/checkin-call.routes');
 const checkinCallOpsRoutes = require('./src/routes/checkin-call.ops.routes');
 const checkinGiftRoutes = require('./src/routes/checkin-gifts.routes');
@@ -187,6 +188,7 @@ app.use('/api/health', healthRoutes(pool));
 app.use('/api/health-feed', healthFeedRoutes(pool));
 app.use('/api/doctor', doctorTaskRoutes(pool));
 app.use('/api/doctor', doctorProfileRoutes(pool));
+app.use('/api/doctor', doctorE2eeRoutes());
 app.use('/api/doctor', require('./src/routes/doctor-ivr.routes')(pool));
 app.use('/api/notifications', notificationRoutes(pool));
 app.use('/api/payments', paymentRoutes(pool));
