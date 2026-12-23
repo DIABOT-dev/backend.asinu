@@ -30,6 +30,7 @@ const { resolveDoctorAttachmentContent } = require('./doctor-attachment.service'
 const { readConsultationInitialRequest } = require('./doctor-screening.service');
 const { openAttachment } = require('./doctor-checkin-attachment.service');
 const { assertLegacyDoctorChatWriteAllowed } = require('./doctor-e2ee-session.service');
+const { findPaidConsultationRetries, presentPaidConsultationRetry } = require('../payment/consultation-payment-reuse.service');
 
 const integrationError = (statusCode, code, message) => {
   const error = new Error(message);
@@ -1370,9 +1371,12 @@ const listPatientTasks = async (pool, userId, tenantId, { status = null, days = 
       LIMIT 100`,
     [userId, tenantId, status, days, [...TERMINAL_LIFECYCLE_STATUSES, 'completed']]
   );
+  const expiredTaskIds = result.rows.filter((task) => task.status === 'expired').map((task) => task.task_id);
+  const retries = await findPaidConsultationRetries(pool, userId, tenantId, expiredTaskIds);
   return {
     tasks: result.rows.map((task) => ({
       ...task,
+      ...presentPaidConsultationRetry(retries.get(task.task_id)),
       latest_message: task.latest_message
         ? hydrateMessageMedia({ content: task.latest_message, user_id: userId }).content
         : task.latest_message,

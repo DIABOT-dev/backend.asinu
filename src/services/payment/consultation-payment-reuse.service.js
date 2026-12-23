@@ -52,13 +52,43 @@ async function settleConsultationPaymentReuse(pool, userId, tenantId, taskId, st
   );
 }
 
-async function reservePaidConsultationRetry(db, userId, tenantId, sourceTaskId, taskId) {
-  const { rows: [existing] } = await db.query(
-    `SELECT retry.task_id, retry.tenant_id, retry.retry_next_attempt_at, retry.state
-       FROM doctor_paid_consultation_reuses retry JOIN payments p ON p.id = retry.payment_id
-      WHERE retry.retry_source_task_id = $1 AND retry.retry_source_tenant_id = $2 AND p.user_id = $3`,
-    [sourceTaskId, tenantId, userId]
+async function findPaidConsultationRetries(db, userId, tenantId, sourceTaskIds) {
+  if (!sourceTaskIds.length) return new Map();
+  const { rows } = await db.query(
+    `SELECT DISTINCT ON (source_task_id)
+            COALESCE(retry.retry_source_task_id, p.consultation_task_id) AS source_task_id,
+            retry.task_id, retry.tenant_id, retry.retry_next_attempt_at, retry.state, o.event_id
+       FROM doctor_paid_consultation_reuses retry
+       JOIN payments p ON p.id = retry.payment_id
+       LEFT JOIN doctor_paid_checkout_drafts draft ON draft.payment_id = p.id
+       LEFT JOIN doctor_task_outbox o ON o.event_id = 'doctor.task.requested:' || retry.task_id
+        AND o.tenant_id = retry.tenant_id AND o.payload->'payload'->>'app_user_id' = $3::integer::text
+      WHERE p.user_id = $3::integer AND (
+        (retry.retry_source_task_id = ANY($1::text[]) AND retry.retry_source_tenant_id = $2)
+        OR (retry.retry_source_task_id IS NULL AND p.consultation_task_id = ANY($1::text[])
+          AND COALESCE(draft.dispatched_tenant_id, p.consultation_tenant_id) = $2
+          AND retry.state IN ('reserved', 'consumed') AND o.event_id IS NOT NULL)
+      )
+      ORDER BY source_task_id,
+        (o.event_id IS NOT NULL OR (retry.state = 'reserved' AND retry.retry_next_attempt_at IS NOT NULL)) DESC,
+        (retry.retry_source_task_id IS NOT NULL) DESC`,
+    [sourceTaskIds, tenantId, userId]
   );
+  return new Map(rows.map((row) => [row.source_task_id, row]));
+}
+
+function presentPaidConsultationRetry(retry) {
+  if (retry?.state === 'reserved' && retry.retry_next_attempt_at !== null) {
+    return { paid_retry_waiting: true };
+  }
+  if (retry?.event_id) {
+    return { paid_retry: { task_id: retry.task_id, tenant_id: retry.tenant_id } };
+  }
+  return {};
+}
+
+async function reservePaidConsultationRetry(db, userId, tenantId, sourceTaskId, taskId) {
+  const existing = (await findPaidConsultationRetries(db, userId, tenantId, [sourceTaskId])).get(sourceTaskId);
   if (existing) return { retry: existing };
 
   const { rows: [payment] } = await db.query(
@@ -87,5 +117,6 @@ async function reservePaidConsultationRetry(db, userId, tenantId, sourceTaskId, 
 }
 
 module.exports = {
-  reserveConsultationPaymentReuse, settleConsultationPaymentReuse, reservePaidConsultationRetry,
+  reserveConsultationPaymentReuse, settleConsultationPaymentReuse,
+  findPaidConsultationRetries, presentPaidConsultationRetry, reservePaidConsultationRetry,
 };

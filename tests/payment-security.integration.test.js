@@ -52,6 +52,8 @@ const { cacheDel } = require('../src/lib/redis');
 const { sendAndSave } = require('../src/services/notification/basic.notification.service');
 const { requestDoctorTask, retryPaidConsultation, flushPaidConsultationDrafts } = require('../src/services/integrations/doctor-task-request.service');
 const { enqueueDoctorTask } = require('../src/services/integrations/doctor-task.service');
+const { listPatientConversation } = require('../src/services/integrations/doctor-patient-conversation.service');
+const { listPatientTasks } = require('../src/services/integrations/doctor-messaging.service');
 const { deleteAccount } = require('../src/services/profile/profile.service');
 const { reconcileSePay } = require('../scripts/reconcile-sepay');
 const nextSePayId = () => randomBytes(8).readBigUInt64BE().toString();
@@ -574,12 +576,24 @@ describeDatabase('payment security on PostgreSQL', () => {
       [randomUUID(), tenantId, expiredTaskId, userId]
     );
     await expire(taskId);
+    const unrelatedTaskId = randomUUID();
+    await enqueueDoctorTask(pool, { user: { id: userId }, input: { ...input, task_id: unrelatedTaskId } });
+    await expire(unrelatedTaskId);
+    const historyTask = async (id) => (await listPatientTasks(pool, userId, tenantId)).tasks.find((task) => task.task_id === id);
     let doctorAvailable = false;
+    let statusAvailable = true;
     const routing = jest.spyOn(global, 'fetch').mockImplementation(async (url) => {
-      expect(new URL(url).pathname).toMatch(/\/consultation-routing$/);
+      const pathname = new URL(url).pathname;
+      if (pathname.endsWith('/status')) {
+        if (!statusAvailable) throw new Error('Unavailable test status endpoint');
+        return new Response(JSON.stringify({ ok: true, data: { status: 'expired' } }));
+      }
+      expect(pathname).toMatch(/\/consultation-routing$/);
       return new Response(JSON.stringify({ ok: true, data: { tenant_id: tenantId, doctor_available: doctorAvailable } }));
     });
     try {
+      expect(await listPatientConversation(pool, tenantId, taskId, userId)).not.toHaveProperty('paid_retry');
+      expect(await historyTask(taskId)).not.toHaveProperty('paid_retry');
       const [first, repeat] = await Promise.all([
         retryPaidConsultation(pool, userId, tenantId, taskId),
         retryPaidConsultation(pool, userId, tenantId, taskId),
@@ -588,6 +602,10 @@ describeDatabase('payment security on PostgreSQL', () => {
       expect(repeat).toEqual(first);
       const retryId = first.data.task_id;
       expect(retryId).not.toBe(taskId);
+      const waitingThread = await listPatientConversation(pool, tenantId, taskId, userId);
+      expect(waitingThread).toMatchObject({ task_id: taskId, paid_retry_waiting: true });
+      expect(waitingThread).not.toHaveProperty('paid_retry');
+      expect(await historyTask(taskId)).toMatchObject({ status: 'expired', paid_retry_waiting: true });
       expect(await retryPaidConsultation(pool, userId + 1, tenantId, taskId)).toEqual({ kind: 'DOCTOR_TASK_NOT_FOUND' });
       const eventId = `doctor.task.requested:${retryId}`;
       expect((await pool.query('SELECT 1 FROM doctor_task_outbox WHERE event_id=$1', [eventId])).rowCount).toBe(0);
@@ -596,6 +614,14 @@ describeDatabase('payment security on PostgreSQL', () => {
         'UPDATE doctor_paid_consultation_reuses SET retry_next_attempt_at=NOW() WHERE task_id=$1', [retryId]
       );
       await flushPaidConsultationDrafts(pool);
+      const retryLink = { task_id: retryId, tenant_id: tenantId };
+      const sourceThread = await listPatientConversation(pool, tenantId, taskId, userId);
+      expect(sourceThread).toMatchObject({ task_id: taskId, task_status: { status: 'expired' }, paid_retry: retryLink });
+      expect(sourceThread).not.toHaveProperty('paid_retry_waiting');
+      expect(await historyTask(taskId)).toMatchObject({ status: 'expired', paid_retry: retryLink });
+      expect(await historyTask(unrelatedTaskId)).not.toHaveProperty('paid_retry');
+      await expect(listPatientConversation(pool, tenantId, taskId, userId + 1))
+        .rejects.toMatchObject({ code: 'DOCTOR_TASK_NOT_FOUND' });
       expect(await retryPaidConsultation(pool, userId, tenantId, taskId)).toMatchObject({
         kind: 'RETRIED', data: { task_id: retryId, tenant_id: tenantId, waiting_for_doctor: false, event_id: eventId },
       });
@@ -609,6 +635,18 @@ describeDatabase('payment security on PostgreSQL', () => {
       expect((await pool.query(
         "SELECT data->>'task_id' AS task_id FROM notifications WHERE user_id=$1 AND type='doctor_consultation_retry_ready'", [userId]
       )).rows).toEqual([{ task_id: retryId }]);
+
+      // A replacement created by reusing a receipt through the intake form has no explicit retry source.
+      await pool.query(`UPDATE doctor_paid_consultation_reuses
+        SET retry_source_task_id=NULL, retry_source_tenant_id=NULL WHERE task_id=$1`, [retryId]);
+      statusAvailable = false;
+      expect(await listPatientConversation(pool, tenantId, taskId, userId)).toMatchObject({
+        task_id: taskId, task_status: null, paid_retry: retryLink,
+      });
+      expect(await historyTask(taskId)).toMatchObject({ status: 'expired', paid_retry: retryLink });
+      expect(await retryPaidConsultation(pool, userId, tenantId, taskId)).toMatchObject({
+        kind: 'RETRIED', data: { ...retryLink, waiting_for_doctor: false, event_id: eventId },
+      });
     } finally {
       routing.mockRestore();
     }
