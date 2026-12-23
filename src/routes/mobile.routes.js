@@ -47,6 +47,7 @@ const {
   updatePushToken,
   clearPushToken,
   featureFlagsHandler,
+  mobileAppearanceHandler,
   changePassword,
 } = require('../controllers/profile.controller');
 const { getTreeSummary, getTreeHistory } = require('../controllers/tree.controller');
@@ -224,7 +225,8 @@ function mobileRoutes(pool) {
   router.get('/tree', requireAuth, bindController(getTreeSummary, pool));
   router.get('/tree/history', requireAuth, bindController(getTreeHistory, pool));
 
-  // Feature Flags (static for now)
+  // The startup screen can read the global appearance before restoring a session.
+  router.get('/appearance', mobileAppearanceHandler);
   router.get('/flags', requireAuth, bindController(featureFlagsHandler, pool));
 
   // Auth shortcuts

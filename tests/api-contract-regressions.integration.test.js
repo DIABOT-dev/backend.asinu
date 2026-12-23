@@ -16,6 +16,7 @@ const healthAlertService = require('../src/services/health/health-alert.service'
 const wellnessController = require('../src/controllers/wellness.controller');
 const authService = require('../src/services/auth/auth.service');
 const notificationRoutes = require('../src/routes/notifications.routes');
+const mobileRoutes = require('../src/routes/mobile.routes');
 const { featureFlagsHandler } = require('../src/controllers/profile.controller');
 const { requireAuth } = require('../src/middleware/auth.middleware');
 const { bindController } = require('../src/middleware/controller-handler.middleware');
@@ -25,6 +26,22 @@ const testDatabaseUrl =
   process.env.CHECKIN_TEST_DATABASE_URL ||
   (process.env.RUN_DB_REGRESSION_TESTS === '1' ? process.env.DATABASE_URL : null);
 const describeDatabase = testDatabaseUrl ? describe : describe.skip;
+
+test('startup can read the global Christmas appearance without a session', async () => {
+  const app = express();
+  app.use('/api/mobile', mobileRoutes({}));
+  const previous = process.env.CHRISTMAS_THEME_ENABLED;
+  const read = () => request(app).get('/api/mobile/appearance').expect('Cache-Control', 'no-store').expect(200);
+  try {
+    process.env.CHRISTMAS_THEME_ENABLED = 'true';
+    expect((await read()).body).toEqual({ christmas_theme: { enabled: true } });
+    process.env.CHRISTMAS_THEME_ENABLED = 'false';
+    expect((await read()).body).toEqual({ christmas_theme: { enabled: false } });
+  } finally {
+    if (previous === undefined) delete process.env.CHRISTMAS_THEME_ENABLED;
+    else process.env.CHRISTMAS_THEME_ENABLED = previous;
+  }
+});
 
 describeDatabase('API contract regressions', () => {
   const pool = new Pool({ connectionString: testDatabaseUrl });
@@ -144,19 +161,28 @@ describeDatabase('API contract regressions', () => {
     app.get('/api/mobile/flags', requireAuth, bindController(featureFlagsHandler, flagsPool));
     const auth = `Bearer ${jwt.sign({ id: userId }, process.env.JWT_SECRET, { expiresIn: '1h' })}`;
     const readFlags = () => request(app).get('/api/mobile/flags').set('Authorization', auth).expect(200);
+    const previousChristmasTheme = process.env.CHRISTMAS_THEME_ENABLED;
     await invalidateEntitlement(userId);
     try {
+      delete process.env.CHRISTMAS_THEME_ENABLED;
       const first = await readFlags();
-      expect(first.body).toMatchObject({ tier: 'free', plan_code: 'free' });
+      expect(first.body).toMatchObject({ tier: 'free', plan_code: 'free', christmas_theme: { enabled: false } });
       expect(flagsPool.query).toHaveBeenCalled();
       flagsPool.query.mockClear();
       const cached = await readFlags();
       expect(cached.body).toEqual(first.body);
       expect(flagsPool.query).not.toHaveBeenCalled();
+      process.env.CHRISTMAS_THEME_ENABLED = 'true';
+      expect((await readFlags()).body.christmas_theme).toEqual({ enabled: true });
+      process.env.CHRISTMAS_THEME_ENABLED = 'false';
+      expect((await readFlags()).body.christmas_theme).toEqual({ enabled: false });
+      expect(flagsPool.query).not.toHaveBeenCalled();
       await invalidateEntitlement(userId);
       await readFlags();
       expect(flagsPool.query).toHaveBeenCalled();
     } finally {
+      if (previousChristmasTheme === undefined) delete process.env.CHRISTMAS_THEME_ENABLED;
+      else process.env.CHRISTMAS_THEME_ENABLED = previousChristmasTheme;
       await invalidateEntitlement(userId);
     }
   });

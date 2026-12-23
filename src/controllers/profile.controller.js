@@ -242,6 +242,17 @@ async function getBasicProfile(pool, req, res) {
   return res.status(200).json(result);
 }
 
+function envBool(name, fallback) {
+  const raw = process.env[name];
+  return raw == null ? fallback : ['true', '1', 'yes', 'on'].includes(raw.toLowerCase());
+}
+
+function mobileAppearanceHandler(_req, res) {
+  return res.set('Cache-Control', 'no-store').json({
+    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', false) },
+  });
+}
+
 async function featureFlagsHandler(pool, req, res) {
   res.set('Cache-Control', 'private, no-store');
   let plan = planDefinition('free');
@@ -253,11 +264,6 @@ async function featureFlagsHandler(pool, req, res) {
     plan = planDefinition(planCode);
   } catch {}
 
-  const envBool = (name, def) => {
-    const raw = process.env[name];
-    if (raw == null) return def;
-    return ['true', '1', 'yes', 'on'].includes(String(raw).toLowerCase());
-  };
   const chatbotEnabled = envBool('CHATBOT_ENABLED', true);
 
   return res.json({
@@ -291,6 +297,7 @@ async function featureFlagsHandler(pool, req, res) {
     checkin: {
       mode: (process.env.CHECKIN_MODE || 'ai').toLowerCase() === 'script' ? 'script' : 'ai',
     },
+    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', false) },
     tier: plan.code === 'free' ? 'free' : 'antam',
     plan_code: plan.code,
   });
@@ -306,5 +313,6 @@ module.exports = {
   updatePushToken,
   clearPushToken,
   featureFlagsHandler,
+  mobileAppearanceHandler,
   changePassword,
 };
