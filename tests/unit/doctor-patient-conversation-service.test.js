@@ -18,7 +18,7 @@ const messaging = require('../../src/services/integrations/doctor-messaging.serv
 const { requestDoctorTaskStatus } = require('../../src/services/integrations/doctor-task.service');
 
 describe('doctor patient conversation rules', () => {
-  const pool = {};
+  const pool = { query: jest.fn().mockResolvedValue({ rows: [] }) };
   beforeEach(() => jest.clearAllMocks());
 
   test('blocks a completed consultation without follow-up', async () => {
@@ -57,6 +57,7 @@ describe('doctor patient conversation rules', () => {
       task_status: null,
       doctor_presence: null,
     });
+    expect(pool.query).toHaveBeenCalledWith(expect.any(String), [['task'], 'tenant', 5]);
   });
 
   test('keeps a newly queued consultation unknown while Doctor has not received the task', async () => {
@@ -82,5 +83,6 @@ describe('doctor patient conversation rules', () => {
       task_status: status,
       doctor_presence: null,
     });
+    expect(pool.query).not.toHaveBeenCalled();
   });
 });
