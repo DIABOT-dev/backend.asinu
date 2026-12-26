@@ -56,7 +56,7 @@ describe('notification topics preserve the difference between diseases and sympt
   test.each([
     ['morning', 'cập nhật tình trạng bệnh tiểu đường'],
     ['afternoon', 'theo dõi và quản lý bệnh tiểu đường'],
-    ['evening', 'theo dõi bệnh tiểu đường'],
+    ['evening', 'cập nhật tình trạng bệnh tiểu đường'],
   ])(
     '%s uses a dedicated diabetes monitoring message',
     async (trigger, wording) => {

@@ -477,7 +477,10 @@ async function runEveningSummary(pool, hour, minute) {
 
     if (tasks.length === 0) continue;
 
-    const title = t('push.reminder_log_evening_title', lang);
+    const title = t(
+      lang === 'vi' ? 'notification.evening.health_tracking_title' : 'push.reminder_log_evening_title',
+      lang
+    );
 
     // Personalized body from Intelligence Layer
     let body;
@@ -487,7 +490,7 @@ async function runEveningSummary(pool, hour, minute) {
         tasks: tasks.join(', '),
       });
       contentMetadata = { templateId: msg.templateId, topic: msg.topic || null };
-      body = msg.text + ' 🌙';
+      body = lang === 'vi' ? msg.text : msg.text + ' 🌙';
     } catch {
       // Fallback
       // Avoid quoting an unstructured or stale triage summary as a symptom.
