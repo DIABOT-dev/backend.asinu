@@ -23,6 +23,7 @@ const {
 const {
   runBasicNotifications,
 } = require('../../src/services/notification/basic.notification.service');
+const { generateMessage } = require('../../src/services/notification/notification-intelligence.service');
 const {
   runMorningCheckin,
   runCheckinFollowUps,
@@ -84,6 +85,78 @@ test.each([
     ).toBe(true);
   }
 );
+
+const dailyUpdateAdvice =
+  'Hãy cập nhật sức khỏe hôm nay và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!';
+test.each([
+  ['increasing', 'morning_symptom_worsening', `Bạn Đức ơi, gần đây tình trạng đau đầu xuất hiện thường xuyên hơn. ${dailyUpdateAdvice}`],
+  ['stable', 'morning_symptom_stable', `Bạn Đức ơi, gần đây bạn có ghi nhận tình trạng đau đầu. ${dailyUpdateAdvice}`],
+  ['decreasing', 'morning_symptom_improving', 'Bạn Đức ơi, tình trạng đau đầu đang có dấu hiệu cải thiện. Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên đo đường huyết hôm nay nhé!'],
+  [null, 'morning_has_condition', 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật tình trạng bệnh tiểu đường và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!'],
+  [null, 'morning_consecutive_tired', 'Bạn Đức ơi, Asinu ghi nhận bạn đã cảm thấy mệt mỏi trong 2 ngày liên tiếp. Hôm nay bạn đã thấy khỏe hơn chưa? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết nhé!'],
+  [null, 'morning_streak_good', 'Thật vui khi Bạn Đức ghi nhận sức khỏe ổn định trong 3 ngày liên tiếp! Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên đo đường huyết hôm nay nhé!'],
+  [null, 'morning_high_severity', 'Bạn Đức ơi, Asinu đặc biệt quan tâm đến tình trạng sức khỏe của bạn sau lần ghi nhận triệu chứng nghiêm trọng gần đây. Hôm nay bạn đã thấy khỏe hơn chưa? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết nhé!'],
+  [null, 'fallback', 'Chào buổi sáng, Bạn Đức! Hôm nay sức khỏe của bạn thế nào rồi? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!'],
+])('the Vietnamese morning reminder (%s, %s) uses its title and includes tasks once', async (trend, templateId, body) => {
+  reserveNotification.mockClear();
+  if (templateId === 'fallback') {
+    generateMessage.mockRejectedValueOnce(new Error('Could not read notification context'));
+  } else {
+    generateMessage.mockImplementationOnce(
+      jest.requireActual('../../src/services/notification/notification-intelligence.service').generateMessage
+    );
+  }
+  const user = {
+    id: 42,
+    full_name: 'Dương Anh Đức',
+    lang: 'vi',
+    medical_conditions: ['Tiểu đường'],
+    no_glucose_today: true,
+  };
+  const pool = {
+    query: jest.fn(async (sql) => {
+      if (sql.includes('AS no_log_today')) return { rows: [user] };
+      if (!trend && sql.includes('FROM user_onboarding_profiles')) return { rows: [user] };
+      if (templateId === 'morning_high_severity' && sql.includes('FROM script_sessions')) {
+        return { rows: [{ severity: 'high', created_at: new Date().toISOString() }] };
+      }
+      if (templateId === 'morning_streak_good' && sql.includes('FROM risk_persistence')) {
+        return { rows: [{ streak_ok_days: 3 }] };
+      }
+      if (templateId === 'morning_consecutive_tired' && sql.includes('FROM health_checkins')) {
+        const now = Date.now();
+        return {
+          rows: [1, 2].map((daysAgo) => ({
+            session_date: new Date(now - daysAgo * 86_400_000).toISOString(),
+            initial_status: 'tired',
+          })),
+        };
+      }
+      if (trend && sql.includes('FROM problem_clusters')) {
+        return {
+          rows: [{
+            cluster_key: 'headache',
+            trend,
+            count_7d: 3,
+            last_triggered_at: new Date().toISOString(),
+          }],
+        };
+      }
+      return { rows: [] };
+    }),
+  };
+
+  await runBasicNotifications(pool, 8, 0);
+
+  const reminder = reserveNotification.mock.calls.find(
+    ([, notification]) => notification.type === 'reminder_morning_summary'
+  )?.[1];
+  expect(reminder).toMatchObject({
+    title: '☀️ Theo dõi sức khỏe buổi sáng',
+    body,
+  });
+  expect(reminder.data.templateId).toBe(templateId === 'fallback' ? undefined : templateId);
+});
 
 test.each([22, 23, 0, 5])(
   'night scheduler at %s runs safety follow-ups without scheduling routine reminders',

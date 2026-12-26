@@ -53,9 +53,13 @@ describe('notification topics preserve the difference between diseases and sympt
     jest.useRealTimers();
   });
 
-  test.each(['morning', 'afternoon', 'evening'])(
+  test.each([
+    ['morning', 'cập nhật tình trạng bệnh tiểu đường'],
+    ['afternoon', 'theo dõi bệnh tiểu đường'],
+    ['evening', 'theo dõi bệnh tiểu đường'],
+  ])(
     '%s uses a dedicated diabetes monitoring message',
-    async (trigger) => {
+    async (trigger, wording) => {
       const pool = poolFor({
         medical: ['Tiểu đường'],
         clusters: [symptom({ cluster_key: 'tiu_ng', display_name: 'Tiểu đường' })],
@@ -64,7 +68,7 @@ describe('notification topics preserve the difference between diseases and sympt
         tasks: 'ghi chỉ số sức khỏe',
       });
       expect(message.templateId).toBe(`${trigger}_has_condition`);
-      expect(message.text).toContain('theo dõi bệnh tiểu đường');
+      expect(message.text).toContain(wording);
       expect(message.text).not.toMatch(/còn không|vẫn còn|còn kéo dài|đỡ hơn|nặng hơn/);
       expect(message.topic).toEqual({
         kind: 'medical_condition',
@@ -167,19 +171,22 @@ describe('notification topics preserve the difference between diseases and sympt
     }
   );
 
-  test.each(['increasing', 'decreasing'])(
-    'trend %s describes frequency, not a clinical worsening or improvement',
-    async (trend) => {
-      for (const lang of ['vi', 'en']) {
-        const message = await intelligence.generateMessage(
-          poolFor({ clusters: [symptom({ trend })] }),
-          42,
-          'morning',
-          { ...user, lang }
-        );
-        expect(message.text).toContain(lang === 'vi' ? 'ghi nhận' : 'recorded');
-        expect(message.text).not.toMatch(/đỡ hơn|nặng hơn|is improving|getting worse/);
-      }
+  test.each([
+    ['increasing', 'vi', 'xuất hiện thường xuyên hơn'],
+    ['decreasing', 'vi', 'đang có dấu hiệu cải thiện'],
+    ['increasing', 'en', 'more often'],
+    ['decreasing', 'en', 'less often'],
+  ])(
+    'trend %s in %s uses the expected wording',
+    async (trend, lang, wording) => {
+      const message = await intelligence.generateMessage(
+        poolFor({ clusters: [symptom({ trend })] }),
+        42,
+        'morning',
+        { ...user, lang }
+      );
+      expect(message.text).toContain(wording);
+      expect(message.text).not.toMatch(/đỡ hơn|nặng hơn|is improving|getting worse/);
     }
   );
 

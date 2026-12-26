@@ -319,6 +319,7 @@ function renderMessage(template, variables, user) {
     Honorific,
     CallName,
     SelfRef,
+    tasks: t('notification.task.health_log', lang),
     ...variables,
   });
 

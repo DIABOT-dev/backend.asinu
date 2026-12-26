@@ -273,7 +273,7 @@ async function runMorningSummary(pool, hour, minute) {
 
   let sent = 0;
   for (const user of rows) {
-    const { CallName } = getHonorifics(user);
+    const { CallName, honorific } = getHonorifics(user);
     const conditions = parseConditions(user.medical_conditions);
     const lang = user.lang === 'en' ? 'en' : 'vi';
 
@@ -301,27 +301,42 @@ async function runMorningSummary(pool, hour, minute) {
     // Skip if nothing to remind
     if (tasks.length === 0) continue;
 
-    const title = t('push.reminder_log_morning_title', lang);
+    const taskList = tasks.join(', ');
+    let title = t('push.reminder_log_morning_title', lang);
 
     // Personalized body from Intelligence Layer
     let body;
     let contentMetadata = {};
     try {
       const msg = await generateMessage(pool, user.id, 'morning', user, {
-        tasks: tasks.join(', '),
+        tasks: taskList,
       });
       contentMetadata = { templateId: msg.templateId, topic: msg.topic || null };
-      body =
-        msg.text +
-        (tasks.length > 0
-          ? t('notification.morning.still_to_do', lang, { tasks: tasks.join(', ') })
-          : '');
+      body = msg.text;
+      if (
+        lang === 'vi' &&
+        [
+          'morning_symptom_worsening',
+          'morning_symptom_stable',
+          'morning_symptom_improving',
+          'morning_has_condition',
+          'morning_consecutive_tired',
+          'morning_streak_good',
+          'morning_high_severity',
+        ].includes(msg.templateId)
+      ) {
+        title = t('notification.morning.health_tracking_title', lang);
+      } else {
+        body += t('notification.morning.still_to_do', lang, { tasks: taskList });
+      }
     } catch {
       // Fallback
       // Avoid quoting an unstructured or stale triage summary as a symptom.
+      if (lang === 'vi') title = t('notification.morning.health_tracking_title', lang);
       body = t('notification.morning.fallback_no_data', lang, {
         CallName,
-        tasks: tasks.join(', '),
+        honorific,
+        tasks: taskList,
       });
     }
 
