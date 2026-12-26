@@ -13,6 +13,7 @@ const EXPO_PUSH_ENDPOINT = 'https://exp.host/--/api/v2/push/send';
 const { t } = require('../../i18n');
 const { capitalizeFirstLetter, formatPersonName } = require('../../lib/text-format');
 const { notificationSoundConfig } = require('./notification-sound.config');
+const { sendCareCircleNotification } = require('./care-circle.notification.service');
 
 /**
  * Send a push notification via Expo Push Notification Service
@@ -131,34 +132,19 @@ async function notifyCareCircleInvitation(
   senderId = null
 ) {
   try {
-    // Get addressee's push token from database
-    // Note: You need to add a push_token column to the users table
-    const result = await pool.query(
-      'SELECT push_token, language_preference FROM users WHERE id = $1 AND push_token IS NOT NULL',
-      [addresseeId]
-    );
-
-    if (result.rows.length === 0 || !result.rows[0].push_token) {
-      return { ok: false, error: t('error.no_push_token') };
-    }
-
-    const lang = result.rows[0].language_preference || 'vi';
-    // Lazy import: basic dispatch imports this module as its push transport.
-    const { sendAndSave } = require('./basic.notification.service');
-    const ok = await sendAndSave(
+    return await sendCareCircleNotification(
       pool,
       addresseeId,
-      'care_circle_invitation',
-      t('push.invitation_title', lang),
-      t('push.invitation_body', lang, { name: formatPersonName(senderName) }),
+      'invitation',
+      formatPersonName(senderName),
       {
         type: 'care_circle_invitation',
         invitationId: String(invitationId),
         senderId: String(senderId || addresseeId),
-        senderName: senderName,
-      }
+        senderName,
+      },
+      { requirePushToken: true }
     );
-    return { ok };
   } catch (error) {
     return { ok: false, error: error.message };
   }
@@ -172,30 +158,18 @@ async function notifyCareCircleInvitation(
  */
 async function notifyCareCircleAccepted(pool, requesterId, accepterName, accepterId = null) {
   try {
-    const result = await pool.query(
-      'SELECT push_token, language_preference FROM users WHERE id = $1 AND push_token IS NOT NULL',
-      [requesterId]
-    );
-
-    if (result.rows.length === 0 || !result.rows[0].push_token) {
-      return { ok: false, error: t('error.no_push_token') };
-    }
-
-    const lang = result.rows[0].language_preference || 'vi';
-    const { sendAndSave } = require('./basic.notification.service');
-    const ok = await sendAndSave(
+    return await sendCareCircleNotification(
       pool,
       requesterId,
-      'care_circle_accepted',
-      t('push.accepted_title', lang),
-      t('push.accepted_body', lang, { name: formatPersonName(accepterName) }),
+      'accepted',
+      formatPersonName(accepterName),
       {
         type: 'care_circle_accepted',
         accepterId: String(accepterId || requesterId),
-        accepterName: accepterName,
-      }
+        accepterName,
+      },
+      { requirePushToken: true }
     );
-    return { ok };
   } catch (error) {
     return { ok: false, error: error.message };
   }

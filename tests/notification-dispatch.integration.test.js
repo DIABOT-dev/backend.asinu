@@ -41,6 +41,9 @@ const {
 } = require('../src/services/notification/push.notification.service');
 const { testNotificationHandler } = require('../src/controllers/notification.controller');
 const { sendAndSave } = require('../src/services/notification/basic.notification.service');
+const {
+  sendCareCircleNotification,
+} = require('../src/services/notification/care-circle.notification.service');
 const { dispatch } = require('../src/core/notification/notification.orchestrator');
 const { saveInAppNotification } = require('../src/services/notification/notification.service');
 const { getPreferences, updatePreferences } = require('../src/services/notification/smart.schedule.service');
@@ -472,6 +475,81 @@ describeDatabase(
       expect(responses).toHaveLength(10);
       expect(await inboxCount()).toBe(1);
       expect(sendPushNotification).toHaveBeenCalledTimes(1);
+    });
+    test('family connection notifications use the recipient honorific in the inbox and push', async () => {
+      await pool.query(
+        'INSERT INTO user_onboarding_profiles (user_id, birth_year, gender) VALUES ($1, $2, $3)',
+        [userId, new Date().getUTCFullYear() - 80, 'Nữ']
+      );
+
+      const scenarios = [
+        [
+          'invitation',
+          '💚 Lời mời kết nối gia đình',
+          'Đức đã gửi lời mời kết nối với bà trên Asinu. Hãy mở ứng dụng để xem và phản hồi lời mời nhé!',
+          { invitationId: '1' },
+        ],
+        [
+          'accepted',
+          '💚 Kết nối gia đình thành công',
+          'Đức đã chấp nhận lời mời kết nối. Giờ đây, cả hai có thể cùng theo dõi và chăm sóc sức khỏe theo quyền chia sẻ đã thiết lập.',
+          { connectionId: '2' },
+        ],
+        [
+          'rejected',
+          'Lời mời kết nối chưa được chấp nhận',
+          'Đức đã từ chối lời mời kết nối trên Asinu.',
+          { invitationId: '3' },
+        ],
+        [
+          'removed',
+          'Kết nối gia đình đã kết thúc',
+          'Đức đã hủy kết nối với bà trên Asinu. Việc chia sẻ thông tin sức khỏe qua kết nối này đã kết thúc.',
+          { connectionId: '2' },
+        ],
+        [
+          'permission_changed',
+          '🔔 Cập nhật quyền chia sẻ sức khỏe',
+          'Đức đã thay đổi quyền xem thông tin sức khỏe của bà. Hãy mở Asinu để kiểm tra quyền chia sẻ mới.',
+          { connectionId: '2' },
+        ],
+      ];
+
+      try {
+        for (const [event, title, body, data] of scenarios) {
+          const type = `care_circle_${event}`;
+          expect(await sendCareCircleNotification(pool, userId, event, 'Đức', data)).toEqual({
+            ok: true,
+          });
+          const { rows } = await pool.query(
+            'SELECT title, message AS body FROM notifications WHERE user_id = $1 AND type = $2',
+            [userId, type]
+          );
+          expect(rows).toEqual([{ title, body }]);
+          expect(sendPushNotification).toHaveBeenLastCalledWith(
+            ['ExpoPushToken[only-fixture]'],
+            title,
+            body,
+            expect.objectContaining({ type, ...data })
+          );
+        }
+      } finally {
+        await pool.query('DELETE FROM user_onboarding_profiles WHERE user_id = $1', [userId]);
+      }
+    });
+    test('family invitations use “bạn” and reach the inbox without a profile or device token', async () => {
+      await pool.query('UPDATE users SET push_token = NULL WHERE id = $1', [userId]);
+      await sendCareCircleNotification(pool, userId, 'invitation', 'Đức', { invitationId: '4' });
+      const { rows } = await pool.query(
+        'SELECT message AS body FROM notifications WHERE user_id = $1 AND type = $2',
+        [userId, 'care_circle_invitation']
+      );
+      expect(rows).toEqual([
+        {
+          body: 'Đức đã gửi lời mời kết nối với bạn trên Asinu. Hãy mở ứng dụng để xem và phản hồi lời mời nhé!',
+        },
+      ]);
+      expect(sendPushNotification).not.toHaveBeenCalled();
     });
     test('legacy care-circle push helpers also reuse the durable event row', async () => {
       // The normal care-circle writer does not include senderId; the helper

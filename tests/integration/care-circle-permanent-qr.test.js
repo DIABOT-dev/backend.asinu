@@ -25,7 +25,10 @@ suite('Permanent Care Circle QR, real PostgreSQL', () => {
     await db.connect(); await db.query('BEGIN');
     await db.query(`CREATE TEMP TABLE users (
       id INTEGER PRIMARY KEY, display_name TEXT, full_name TEXT, email TEXT,
-      avatar_url TEXT, push_token TEXT, language_preference TEXT
+      avatar_url TEXT, push_token TEXT, language_preference TEXT, deleted_at TIMESTAMPTZ
+    )`);
+    await db.query(`CREATE TEMP TABLE user_onboarding_profiles (
+      user_id INTEGER PRIMARY KEY, date_of_birth DATE, birth_year INTEGER, age TEXT, gender TEXT
     )`);
     await db.query(migration('095_care_circle_qr_tokens.sql').replace('CREATE TABLE', 'CREATE TEMP TABLE'));
     await db.query(`CREATE TEMP TABLE user_connections (

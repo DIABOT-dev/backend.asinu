@@ -5,7 +5,7 @@ const { foodAndWaterLoggingEnabled } = require('../../config/logging-availabilit
  */
 
 const crypto = require('crypto');
-const { sendAndSave } = require('../notification/basic.notification.service');
+const { sendCareCircleNotification } = require('../notification/care-circle.notification.service');
 const { t } = require('../../i18n');
 const entitlementService = require('../payment/entitlement.service');
 const { cacheGet, cacheSet } = require('../../lib/redis');
@@ -300,29 +300,11 @@ async function createInvitation(pool, requesterId, data, lang = 'vi') {
     // Get requester name for notification
     const requesterName = await getUserDisplayName(pool, requesterId);
 
-    // Save the in-app notification regardless of push availability — even
-    // if the addressee has never opened the app on a device with push
-    // permission, the invitation must show up in their notification bell
-    // when they next sign in. sendAndSave inserts the DB record first and
-    // only attempts a push if the token looks like an Expo token, so it's
-    // safe to call with push_token: null.
-    pool
-      .query('SELECT push_token, language_preference FROM users WHERE id = $1', [addressee_id])
-      .then((r) => {
-        const addressee = r.rows[0];
-        if (!addressee) return; // user genuinely doesn't exist — skip
-        const lang = addressee.language_preference || 'vi';
-        const { t: tt } = require('../../i18n');
-        return sendAndSave(
-          pool,
-          { id: addressee_id, push_token: addressee.push_token || null },
-          'care_circle_invitation',
-          tt('push.invitation_title', lang),
-          tt('push.invitation_body', lang, { name: requesterName }),
-          { invitationId: String(invitation.id), senderName: requesterName }
-        );
-      })
-      .catch(() => {});
+    // Invitations must appear in the inbox even before a device registers for push.
+    sendCareCircleNotification(pool, addressee_id, 'invitation', requesterName, {
+      invitationId: String(invitation.id),
+      senderName: requesterName,
+    }).catch(() => {});
 
     return { ok: true, invitation };
   } catch (err) {
@@ -470,29 +452,10 @@ async function acceptInvitation(pool, invitationId, userId, lang = 'vi') {
     const accepterName = await getUserDisplayName(pool, userId);
 
     // Send push + save in-app notification (non-blocking)
-    pool
-      .query('SELECT id, push_token, language_preference FROM users WHERE id = $1', [
-        connection.requester_id,
-      ])
-      .then((r) => {
-        const requester = r.rows[0];
-        if (!requester) return;
-        const lang = requester.language_preference || 'vi';
-        const title = t('push.accepted_title', lang);
-        const body = t('push.accepted_body', lang, { name: accepterName });
-        return sendAndSave(
-          pool,
-          { id: requester.id, push_token: requester.push_token },
-          'care_circle_accepted',
-          title,
-          body,
-          {
-            accepterName,
-            connectionId: String(connection.id),
-          }
-        );
-      })
-      .catch(() => {});
+    sendCareCircleNotification(pool, connection.requester_id, 'accepted', accepterName, {
+      accepterName,
+      connectionId: String(connection.id),
+    }).catch(() => {});
 
     return { ok: true, connection };
   } catch (err) {
@@ -536,29 +499,10 @@ async function rejectInvitation(pool, invitationId, userId, lang = 'vi') {
 
     // Notify the requester that their invite was declined (non-blocking)
     const rejecterName = await getUserDisplayName(pool, userId);
-    pool
-      .query('SELECT id, push_token, language_preference FROM users WHERE id = $1', [
-        invitation.requester_id,
-      ])
-      .then((r) => {
-        const requester = r.rows[0];
-        if (!requester) return;
-        const lang = requester.language_preference || 'vi';
-        const title = t('push.rejected_title', lang);
-        const body = t('push.rejected_body', lang, { name: rejecterName });
-        return sendAndSave(
-          pool,
-          { id: requester.id, push_token: requester.push_token },
-          'care_circle_rejected',
-          title,
-          body,
-          {
-            rejecterName,
-            invitationId: String(invitation.id),
-          }
-        );
-      })
-      .catch(() => {});
+    sendCareCircleNotification(pool, invitation.requester_id, 'rejected', rejecterName, {
+      rejecterName,
+      invitationId: String(invitation.id),
+    }).catch(() => {});
 
     return { ok: true, invitation };
   } catch (err) {
@@ -665,27 +609,10 @@ async function deleteConnection(pool, connectionId, userId, lang = 'vi') {
 
     // Notify the other user that the connection was removed (non-blocking)
     const removerName = await getUserDisplayName(pool, userId);
-    pool
-      .query('SELECT id, push_token, language_preference FROM users WHERE id = $1', [otherUserId])
-      .then((r) => {
-        const other = r.rows[0];
-        if (!other) return;
-        const lang = other.language_preference || 'vi';
-        const title = t('push.removed_title', lang);
-        const body = t('push.removed_body', lang, { name: removerName });
-        return sendAndSave(
-          pool,
-          { id: other.id, push_token: other.push_token },
-          'care_circle_removed',
-          title,
-          body,
-          {
-            removerName,
-            connectionId: String(connection.id),
-          }
-        );
-      })
-      .catch(() => {});
+    sendCareCircleNotification(pool, otherUserId, 'removed', removerName, {
+      removerName,
+      connectionId: String(connection.id),
+    }).catch(() => {});
 
     return { ok: true, connection };
   } catch (err) {
@@ -856,22 +783,10 @@ async function updateConnectionPermissions(
     const otherUserId =
       Number(conn.requester_id) === Number(userId) ? conn.addressee_id : conn.requester_id;
     const changerName = await getUserDisplayName(pool, userId);
-    pool
-      .query('SELECT id, push_token, language_preference FROM users WHERE id = $1', [otherUserId])
-      .then((r) => {
-        const other = r.rows[0];
-        if (!other) return;
-        const lang = other.language_preference || 'vi';
-        return sendAndSave(
-          pool,
-          { id: other.id, push_token: other.push_token },
-          'care_circle_permission_changed',
-          t('push.permission_changed_title', lang),
-          t('push.permission_changed_body', lang, { name: changerName }),
-          { changerName, connectionId: String(conn.id) }
-        );
-      })
-      .catch(() => {});
+    sendCareCircleNotification(pool, otherUserId, 'permission_changed', changerName, {
+      changerName,
+      connectionId: String(conn.id),
+    }).catch(() => {});
 
     return { ok: true, connection: conn };
   } catch (err) {
