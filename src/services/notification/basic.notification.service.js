@@ -379,21 +379,28 @@ async function runAfternoon(pool, hour, minute) {
     const { CallName } = getHonorifics(user);
     const conditions = parseConditions(user.medical_conditions);
     const lang = user.lang === 'en' ? 'en' : 'vi';
-    const title = t('notification.afternoon.title', lang);
+    let title = t('notification.afternoon.title', lang);
     // Personalized body from Intelligence Layer
     let body;
     let contentMetadata = {};
     try {
       const msg = await generateMessage(pool, user.id, 'afternoon', user);
       contentMetadata = { templateId: msg.templateId, topic: msg.topic || null };
-      body = msg.text + ' 😊';
+      if (lang === 'vi') {
+        title = t('notification.afternoon.health_tracking_title', lang);
+        body = msg.text;
+      } else {
+        body = msg.text + ' 😊';
+      }
     } catch {
       // Fallback
       if (conditions.hasDiabetes) {
+        if (lang === 'vi') title = t('notification.afternoon.health_tracking_title', lang);
         body = t('notification.afternoon.diabetes', lang, { CallName });
       } else if (conditions.hasHypertension) {
         body = t('notification.afternoon.hypertension', lang, { CallName });
       } else {
+        if (lang === 'vi') title = t('notification.afternoon.health_tracking_title', lang);
         body = t('notification.afternoon.default', lang, { CallName });
       }
     }

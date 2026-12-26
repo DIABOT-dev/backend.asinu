@@ -158,6 +158,60 @@ test.each([
   expect(reminder.data.templateId).toBe(templateId === 'fallback' ? undefined : templateId);
 });
 
+test.each([
+  ['afternoon_has_condition', 'glucose', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật các chỉ số và tình trạng sức khỏe để Asinu tiếp tục đồng hành cùng bạn trong việc theo dõi và quản lý bệnh tiểu đường nhé!'],
+  ['afternoon_has_symptom', 'glucose', 'Bạn Đức ơi, chiều nay tình trạng đau đầu của bạn đã khá hơn chưa? Hãy dành chút thời gian nghỉ ngơi và cập nhật sức khỏe để Asinu tiếp tục theo dõi nhé!'],
+  ['afternoon_default', 'home', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên dành chút thời gian nghỉ ngơi, bổ sung nước và cập nhật tình trạng sức khỏe nếu cảm thấy không khỏe nhé!'],
+  ['fallback_diabetes', 'glucose', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên bổ sung nước và kiểm tra đường huyết theo lịch theo dõi hằng ngày nhé!'],
+  ['fallback_default', 'home', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên dành vài phút nghỉ ngơi và bổ sung nước để tiếp tục một ngày thật khỏe mạnh nhé!'],
+])('the Vietnamese afternoon reminder %s uses its title and exact message', async (templateId, target, body) => {
+  reserveNotification.mockClear();
+  const isFallback = templateId.startsWith('fallback_');
+  if (isFallback) {
+    generateMessage.mockRejectedValueOnce(new Error('Could not read notification context'));
+  } else {
+    generateMessage.mockImplementationOnce(
+      jest.requireActual('../../src/services/notification/notification-intelligence.service').generateMessage
+    );
+  }
+  const user = {
+    id: 42,
+    full_name: 'Dương Anh Đức',
+    lang: 'vi',
+    medical_conditions: target === 'glucose' ? ['Tiểu đường'] : [],
+  };
+  const pool = {
+    query: jest.fn(async (sql) => {
+      if (sql.includes("n.type = 'reminder_afternoon'") || sql.includes('FROM user_onboarding_profiles')) {
+        return { rows: [user] };
+      }
+      if (templateId === 'afternoon_has_symptom' && sql.includes('FROM problem_clusters')) {
+        return {
+          rows: [{
+            cluster_key: 'headache',
+            trend: 'stable',
+            count_7d: 2,
+            last_triggered_at: new Date().toISOString(),
+          }],
+        };
+      }
+      return { rows: [] };
+    }),
+  };
+
+  await runBasicNotifications(pool, 14, 0);
+
+  const reminder = reserveNotification.mock.calls.find(
+    ([, notification]) => notification.type === 'reminder_afternoon'
+  )?.[1];
+  expect(reminder).toMatchObject({
+    title: '🌤️ Theo dõi sức khỏe buổi chiều',
+    body,
+    data: { target },
+  });
+  expect(reminder.data.templateId).toBe(isFallback ? undefined : templateId);
+});
+
 test.each([22, 23, 0, 5])(
   'night scheduler at %s runs safety follow-ups without scheduling routine reminders',
   async (hour) => {
