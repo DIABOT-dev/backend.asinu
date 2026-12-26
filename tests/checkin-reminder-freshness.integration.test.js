@@ -32,8 +32,15 @@ describeDatabase('queued check-in reminders revalidate real patient state', () =
       )
     ).rows[0].id;
     await pool.query(
-      'INSERT INTO user_notification_preferences(user_id,reminders_enabled) VALUES($1,true)',
-      [userId]
+      'INSERT INTO user_notification_preferences(user_id,reminders_enabled,reminder_templates) VALUES($1,true,$2)',
+      [userId, JSON.stringify({
+        morning_checkin: true,
+        checkin_followup_routine: true,
+        checkin_followup_in_progress: true,
+        checkin_followup_in_progress_monitoring: true,
+        checkin_followup_completed: true,
+        checkin_followup_completed_monitoring: true,
+      })]
     );
   });
   beforeEach(async () => {

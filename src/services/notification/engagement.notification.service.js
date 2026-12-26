@@ -11,6 +11,8 @@ const { getOpenAIReply } = require('../ai/providers/openai');
 const { withAiUser } = require('../ai/ai-consent.service');
 const { sendAndSave } = require('./basic.notification.service');
 const { t } = require('../../i18n');
+const { getHonorifics } = require('../../lib/honorifics');
+const { reminderTemplatesEnabledSql } = require('./notification.policy');
 
 const COOLDOWN_HOURS = 48;
 const MIN_INACTIVE_HOURS = 24;
@@ -36,7 +38,7 @@ async function getEligibleUsers(pool) {
      LEFT JOIN user_notification_preferences np ON np.user_id = u.id
      WHERE u.push_token IS NOT NULL
        AND u.deleted_at IS NULL
-       AND COALESCE(np.reminders_enabled, false) = true
+       AND ${reminderTemplatesEnabledSql('engagement')}
        AND (
          u.last_engagement_notif_at IS NULL
          OR u.last_engagement_notif_at < NOW() - INTERVAL '${COOLDOWN_HOURS} hours'
@@ -182,6 +184,20 @@ function extractConditions(items) {
     .join(', ');
 }
 
+function engagementFallback(user, profile, lang) {
+  const addressing = getHonorifics({
+    display_name: user.name,
+    age: profile?.age,
+    gender: profile?.gender,
+    lang,
+  });
+  return {
+    shouldSend: true,
+    title: t('notification.engagement.title', lang),
+    body: t('notification.engagement.fallback', lang, addressing),
+  };
+}
+
 // ─────────────────────────────────────────────────────────────
 // AI GENERATION
 // ─────────────────────────────────────────────────────────────
@@ -192,63 +208,64 @@ function extractConditions(items) {
  */
 async function generateEngagementNotification(
   user,
-  context,
+  context = {},
   lang = 'vi',
   { isPreview = false } = {}
 ) {
   const {
     profile,
-    todayLogTypes,
-    loggedTodayCount,
-    hoursSinceLastLog,
-    latestGlucose: _latestGlucose,
-    latestBp: _latestBp,
+    todayLogTypes = [],
+    hoursSinceLastLog = null,
   } = context;
 
-  const name = user.name || 'bạn';
+  const isEn = lang === 'en';
+  const name = user.name || (isEn ? 'you' : 'bạn');
   const rawHoursInactive = parseFloat(user.hours_inactive);
-  const hoursInactive = !isNaN(rawHoursInactive)
+  const hoursInactive = Number.isFinite(rawHoursInactive) && rawHoursInactive >= 0
     ? Math.round(rawHoursInactive)
-    : MIN_INACTIVE_HOURS;
-  const daysInactive = hoursInactive >= 24 ? Math.round(hoursInactive / 24) : null;
-  const goal = profile?.goal || '';
+    : null;
+  const goal = profile?.goal?.trim() || '';
   const conditions =
     extractConditions(profile?.medical_conditions) || extractConditions(profile?.chronic_symptoms);
+
+  if (hoursInactive === null && hoursSinceLastLog === null && !todayLogTypes.length && !goal && !conditions) {
+    return engagementFallback(user, profile, lang);
+  }
 
   // Xây dựng mô tả activity để AI hiểu tình huống
   const activityLines = [];
 
-  if (loggedTodayCount === 0) {
-    activityLines.push('- Hôm nay chưa khai báo bất kỳ chỉ số sức khoẻ nào');
+  if (todayLogTypes.length === 0) {
+    activityLines.push(isEn ? '- No health metrics recorded today' : '- Hôm nay chưa ghi chỉ số sức khỏe');
   } else {
-    activityLines.push(`- Hôm nay đã khai báo: ${todayLogTypes.join(', ')}`);
+    activityLines.push(`${isEn ? '- Metrics recorded today' : '- Các chỉ số đã ghi hôm nay'}: ${todayLogTypes.join(', ')}`);
   }
 
-  if (hoursSinceLastLog === null) {
-    activityLines.push('- Chưa bao giờ khai báo chỉ số sức khoẻ');
-  } else if (hoursSinceLastLog > 48) {
+  if (hoursSinceLastLog !== null) {
     activityLines.push(
-      `- Lần cuối khai báo sức khoẻ: ${Math.round(hoursSinceLastLog / 24)} ngày trước`
+      isEn ? `- Last health log: ${hoursSinceLastLog} hours ago` : `- Lần cuối ghi chỉ số: ${hoursSinceLastLog} giờ trước`
     );
   }
 
-  if (daysInactive) {
-    activityLines.push(`- Chưa mở app: ${daysInactive} ngày`);
+  if (hoursInactive !== null) {
+    activityLines.push(
+      isEn ? `- Last app open: ${hoursInactive} hours ago` : `- Lần cuối mở ứng dụng: ${hoursInactive} giờ trước`
+    );
   }
 
-  const isEn = lang === 'en';
+  const defaultTitle = t('notification.engagement.title', lang);
 
   const angles = isEn
     ? [
         goal ? `their goal: "${goal}"` : null,
         conditions ? `their condition: ${conditions}` : null,
-        loggedTodayCount === 0 ? "they haven't logged any health data today" : null,
+        todayLogTypes.length === 0 ? "they haven't logged any health data today" : null,
         'general encouragement to stay consistent with their health journey',
       ].filter(Boolean)
     : [
         goal ? `mục tiêu "${goal}" của họ` : null,
         conditions ? `bệnh lý ${conditions} của họ` : null,
-        loggedTodayCount === 0 ? 'hôm nay chưa khai báo chỉ số sức khoẻ nào' : null,
+        todayLogTypes.length === 0 ? 'hôm nay chưa ghi chỉ số sức khỏe' : null,
         'động lực duy trì thói quen sức khoẻ hàng ngày',
       ].filter(Boolean);
 
@@ -267,6 +284,8 @@ TASK: Write ONE short push notification to bring the user back to the app.
 - Sound like a normal health app notification, not a chatbot or a friend
 - Be clear about the missing update and why it is useful
 - Personalize only when it improves clarity
+- Use only the recorded activity and health context above. Do not infer current symptoms, measurements, or diagnoses, and do not give treatment instructions
+- If there is not enough context for useful personalization, use an empty body with shouldSend: true
 - Title: 4-8 words
 - Body: 1-2 sentences, under 120 characters when possible
 - Use no more than one emoji, and only when it adds meaning
@@ -276,7 +295,7 @@ TASK: Write ONE short push notification to bring the user back to the app.
 ${isPreview ? '- PREVIEW mode — always generate content, always return shouldSend: true' : '- If inactive > 14 days → return shouldSend: false (user likely churned)'}
 
 Reply in strict JSON only (no extra text):
-{"shouldSend": true, "title": "Health update", "body": "notification text here"}`
+{"shouldSend": true, "title": "${defaultTitle}", "body": "notification text here"}`
     : `Bạn là UX Writer cho một ứng dụng sức khỏe.
 
 NGƯỜI DÙNG: ${name}${goal ? `, mục tiêu: "${goal}"` : ''}${conditions ? `, bệnh lý: ${conditions}` : ''}
@@ -291,6 +310,8 @@ NHIỆM VỤ: Viết MỘT thông báo push ngắn để kéo người dùng m�
 - Viết như một notification sức khỏe bình thường, không như chatbot hay người thân
 - Nêu rõ dữ liệu còn thiếu và lý do nên cập nhật
 - Chỉ cá nhân hóa khi giúp câu rõ hơn
+- Chỉ dựa trên hoạt động và dữ liệu sức khỏe đã ghi nhận ở trên. Không suy đoán triệu chứng, chỉ số hay chẩn đoán hiện tại, và không hướng dẫn điều trị
+- Khi không đủ dữ liệu để cá nhân hóa, trả về body rỗng với shouldSend: true
 - Tiêu đề: 4-8 từ
 - Body: 1-2 câu, dưới 120 ký tự nếu có thể
 - Tối đa một emoji và chỉ dùng khi thật sự cần
@@ -300,7 +321,7 @@ NHIỆM VỤ: Viết MỘT thông báo push ngắn để kéo người dùng m�
 ${isPreview ? '- Chế độ PREVIEW — luôn sinh nội dung, luôn trả về shouldSend: true' : '- Nếu không vào app > 14 ngày → trả về shouldSend: false'}
 
 Chỉ trả về JSON thuần (không có text thừa):
-{"shouldSend": true, "title": "Cập nhật sức khỏe", "body": "nội dung thông báo"}`;
+{"shouldSend": true, "title": "${defaultTitle}", "body": "nội dung thông báo"}`;
 
   const aiResponse = await getOpenAIReply({
     message: prompt,
@@ -310,7 +331,6 @@ Chỉ trả về JSON thuần (không có text thừa):
   });
 
   const text = (aiResponse?.reply || '').trim();
-  if (!text) return null;
   const jsonMatch = text.match(/\{[\s\S]*\}/);
   if (!jsonMatch) {
     return { shouldSend: false };
@@ -318,10 +338,13 @@ Chỉ trả về JSON thuần (không có text thừa):
 
   try {
     const parsed = JSON.parse(jsonMatch[0]);
+    if (parsed.shouldSend !== true) return { shouldSend: false };
+    const body = typeof parsed.body === 'string' ? parsed.body.trim() : '';
+    if (!body) return engagementFallback(user, profile, lang);
     return {
-      shouldSend: !!parsed.shouldSend,
-      title: parsed.title || t('notification.health_update_title', isEn ? 'en' : 'vi'),
-      body: parsed.body || '',
+      shouldSend: true,
+      title: (typeof parsed.title === 'string' && parsed.title.trim()) || defaultTitle,
+      body,
     };
   } catch {
     return { shouldSend: false };
@@ -361,10 +384,7 @@ async function previewEngagementNotification(pool, userId) {
   const user = {
     id: userId,
     name: userRow.name,
-    hours_inactive: Math.max(
-      userRow.hours_inactive ? Math.round(parseFloat(userRow.hours_inactive)) : 0,
-      MIN_INACTIVE_HOURS
-    ),
+    hours_inactive: userRow.hours_inactive,
     language_preference: userRow.language_preference || 'vi',
   };
 
@@ -377,8 +397,7 @@ async function previewEngagementNotification(pool, userId) {
   }
 
   return {
-    title:
-      decision.title || t('notification.health_update_title', userRow.language_preference),
+    title: decision.title,
     body: decision.body,
     activitySummary: {
       loggedTodayCount: context.loggedTodayCount,

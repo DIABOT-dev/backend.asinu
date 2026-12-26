@@ -34,6 +34,7 @@ const REENGAGEMENT_TEMPLATES = {
   with_condition: {
     id: 'reengage_condition',
     level: 'gentle',
+    titleKey: 'notification.reengagement.condition_title',
     key: 'notification.reengagement.condition',
   },
   // D1-2: gentle nudge
@@ -52,11 +53,13 @@ const REENGAGEMENT_TEMPLATES = {
   d4_concerned_with_symptom: {
     id: 'reengage_d4_concerned_symptom',
     level: 'concerned',
+    titleKey: 'notification.reengagement.monitoring_title',
     key: 'notification.reengagement.d4_concerned_symptom',
   },
   d4_concerned_was_severe: {
     id: 'reengage_d4_concerned_severe',
     level: 'concerned',
+    titleKey: 'notification.reengagement.monitoring_alert_title',
     key: 'notification.reengagement.d4_concerned_severe',
   },
   d4_concerned_default: {
@@ -69,6 +72,7 @@ const REENGAGEMENT_TEMPLATES = {
   d7_worried_with_symptom: {
     id: 'reengage_d7_worried_symptom',
     level: 'worried',
+    titleKey: 'notification.reengagement.monitoring_alert_title',
     key: 'notification.reengagement.d7_worried_symptom',
   },
   d7_worried_default: {
@@ -81,6 +85,7 @@ const REENGAGEMENT_TEMPLATES = {
   d8_urgent: {
     id: 'reengage_d8_urgent',
     level: 'urgent',
+    titleKey: 'notification.reengagement.urgent_title',
     key: 'notification.reengagement.d8_urgent',
   },
 
@@ -189,6 +194,7 @@ function renderReengagementMessage(template, ctx, user, _escalation) {
   });
 
   return {
+    title: t(template.titleKey || 'notification.reengagement.user_title', lang),
     text,
     templateId: template.id,
     level: template.level,
@@ -340,10 +346,7 @@ async function runReengagement(pool, sendAndSave) {
       const result = await generateReengagementMessage(pool, user.id, user);
       if (!result || !result.shouldSend) continue;
 
-      // Send re-engagement push
-      const title = t('notification.reengagement.user_title', user.lang);
-
-      const ok = await sendAndSave(pool, user, 'reengagement', title, result.message.text, {
+      const ok = await sendAndSave(pool, user, 'reengagement', result.message.title, result.message.text, {
         type: 'reengagement',
         templateId: result.message.templateId,
         topic: result.message.topic,

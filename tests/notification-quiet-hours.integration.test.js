@@ -47,19 +47,23 @@ describeDatabase('quiet hours and routine reminders (real SQL, fake provider)', 
   const pool = new Pool({ connectionString: process.env.CHECKIN_TEST_DATABASE_URL });
   let userId;
   const fixtureIds = [];
+  const reminderTemplates = {
+    morning_checkin: true, morning_default: true, afternoon_default: true, evening_default: true,
+  };
   const setClock = (date) =>
     getQuietHoursHoldUntil.mockImplementation((notification, preferences, timezone) =>
       actualPolicy.getQuietHoursHoldUntil(notification, preferences, timezone, new Date(date))
     );
   const preferences = async (values = {}) => {
     await pool.query(
-      'INSERT INTO user_notification_preferences (user_id, reminders_enabled, morning_time, afternoon_time, evening_time) VALUES ($1, $2, $3, $4, $5)',
+      'INSERT INTO user_notification_preferences (user_id, reminders_enabled, morning_time, afternoon_time, evening_time, reminder_templates) VALUES ($1, $2, $3, $4, $5, $6)',
       [
         userId,
         values.reminders_enabled ?? true,
         values.morning_time ?? null,
         values.afternoon_time ?? null,
         values.evening_time ?? null,
+        JSON.stringify(reminderTemplates),
       ]
     );
   };
@@ -188,13 +192,13 @@ describeDatabase('quiet hours and routine reminders (real SQL, fake provider)', 
     });
     expect(sendPushNotification).not.toHaveBeenCalled();
   });
-  test('opt-out after a night deferral cancels delivery in the morning', async () => {
+  test('disabling the evening template after a night deferral cancels delivery in the morning', async () => {
     await preferences();
     const row = await reserve('reminder_evening_summary');
     await deliverNotification(pool, row.notificationId);
     await pool.query(
-      'UPDATE user_notification_preferences SET reminders_enabled = false WHERE user_id = $1',
-      [userId]
+      'UPDATE user_notification_preferences SET reminder_templates = reminder_templates || $2::jsonb WHERE user_id = $1',
+      [userId, JSON.stringify({ evening_default: false })]
     );
     setClock('2026-10-08T06:00:00+07:00');
     await due(row.notificationId);
@@ -320,8 +324,8 @@ describeDatabase('quiet hours and routine reminders (real SQL, fake provider)', 
       );
       await preferences(
         legacyHour === null
-          ? { [field]: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}` }
-          : {}
+          ? { reminders_enabled: false, [field]: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}` }
+          : { reminders_enabled: false }
       );
       if (legacyHour !== null)
         await pool.query(
@@ -329,8 +333,8 @@ describeDatabase('quiet hours and routine reminders (real SQL, fake provider)', 
           [userId, legacyHour]
         );
       await pool.query(
-        'INSERT INTO user_notification_preferences (user_id, reminders_enabled, inferred_morning_hour, inferred_afternoon_time, inferred_evening_hour) VALUES ($1, true, $2, $3, $2)',
-        [otherId, hour, `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`]
+        'INSERT INTO user_notification_preferences (user_id, reminders_enabled, inferred_morning_hour, inferred_afternoon_time, inferred_evening_hour, reminder_templates) VALUES ($1, false, $2, $3, $2, $4)',
+        [otherId, hour, `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`, JSON.stringify(reminderTemplates)]
       );
       const result = await runBasicNotifications(pool, hour, minute);
       expect(result.quietHours).toBe(true);

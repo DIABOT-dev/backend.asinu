@@ -344,7 +344,8 @@ test.each([
   const queries = pool.query.mock.calls.map(([sql]) => sql);
   expect(Object.keys(slots).filter(slot => queries.some(sql => slots[slot].test(sql)))).toEqual(scheduled);
   for (const sql of queries.filter(sql => Object.values(slots).some(match => match.test(sql)))) {
-    expect(sql).toContain('reminders_enabled');
+    expect(sql).toContain('reminder_templates');
+    expect(sql).not.toContain('reminders_enabled');
     expect(sql).not.toMatch(/np\.(?:morning|afternoon|evening)_time|np\.inferred_/);
   }
 });

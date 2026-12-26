@@ -20,6 +20,7 @@
  */
 
 const { deliverNotification } = require('../notification/notification-dispatch.service');
+const { reminderTemplatesEnabledSql } = require('../notification/notification.policy');
 const { readAdaptiveState, protectAdaptiveState, validateAdaptiveAnswers } = require('./adaptive-question.service');
 const { isCompactStep, validateCompactAnswers } = require('./compact-interview.service');
 const { getPatientRoleForCaregiver } = require('../../lib/relation');
@@ -1397,7 +1398,7 @@ async function runCheckinFollowUps(pool) {
     const newMissCount = session.no_response_count + 1;
     const routineMonitoring = isRoutineMonitoringCheckin(session);
     const copy = followUpCopyKeys(session, newMissCount);
-    const reminderData = followUpSnapshot(session);
+    const reminderData = { ...followUpSnapshot(session), templateId: copy.templateId };
     if (await isStaleCheckinReminder(pool, {
       type: 'checkin_followup', user_id: session.user_id, data: reminderData,
     })) continue;
@@ -1860,8 +1861,7 @@ async function runMorningCheckin(pool, hour) {
      WHERE u.push_token IS NOT NULL
        AND u.deleted_at IS NULL
        AND uop.onboarding_completed_at IS NOT NULL
-       AND COALESCE(np.reminders_enabled, false) = true
-       AND np.reminder_templates -> 'morning_checkin' IS DISTINCT FROM 'false'::jsonb
+       AND ${reminderTemplatesEnabledSql('morning_checkin')}
        AND NOT EXISTS (
          SELECT 1 FROM health_checkins hc
          WHERE hc.user_id = u.id AND hc.session_date = $1

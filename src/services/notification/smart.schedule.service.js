@@ -9,6 +9,11 @@ const { activeLogTypeFilter, foodAndWaterLoggingEnabled } = require('../../confi
  */
 
 const { ROUTINE_REMINDER_HOURS, ROUTINE_REMINDER_TIMES } = require('./routine-reminder-times');
+const {
+  LINKED_CHECKIN_TEMPLATES,
+  expandReminderTemplatePatch,
+  resolveReminderTemplates,
+} = require('./notification.policy');
 const DEFAULTS = { water: ROUTINE_REMINDER_HOURS.afternoon };
 const PREFERENCE_COLUMNS = `morning_hour, evening_hour, water_hour,
   inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
@@ -168,7 +173,8 @@ async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
 
     reminders_enabled: p.reminders_enabled === true,
     health_feed_enabled: p.health_feed_enabled !== false,
-    reminder_templates: p.reminder_templates ?? {},
+    reminder_templates: resolveReminderTemplates(p.reminder_templates),
+    reminder_template_groups: LINKED_CHECKIN_TEMPLATES,
   };
 }
 
@@ -209,7 +215,7 @@ async function updatePreferences(
       hasHealthFeed ? health_feed_enabled === true : true,
       hasReminders,
       hasHealthFeed,
-      JSON.stringify(reminder_templates),
+      JSON.stringify(expandReminderTemplatePatch(reminder_templates)),
     ]
   );
 }

@@ -20,6 +20,7 @@ const {
   updatePreferences,
 } = require('../services/notification/smart.schedule.service');
 const { t, getLang } = require('../i18n');
+const { getHonorifics } = require('../lib/honorifics');
 const { enabled: reminderAssistantEnabled } = require('../services/notification/reminder-assistant.service');
 
 /**
@@ -57,7 +58,7 @@ async function testNotificationHandler(pool, req, res) {
 
     const lang = getLang(req);
     const title = t(notifKeys[0], lang);
-    const body = t(notifKeys[1], lang);
+    const body = t(notifKeys[1], lang, getHonorifics({ ...req.user, lang }));
     // The developer tester must use the same deduplication and durable push
     // path as production jobs, not a separate direct-send bypass.
     const reservation = await reserveNotification(pool, {

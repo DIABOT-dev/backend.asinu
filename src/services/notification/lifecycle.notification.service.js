@@ -10,6 +10,7 @@ const { activeLogTypeFilter } = require('../../config/logging-availability');
 
 const { sendAndSave } = require('./basic.notification.service');
 const { t } = require('../../i18n');
+const { getHonorifics } = require('../../lib/honorifics');
 const { enqueueCrmEvent } = require('../integrations/crm-event.service');
 
 const EXPIRING_DAYS_BEFORE = 3;
@@ -78,21 +79,22 @@ async function runSubscriptionExpiringSoon(pool) {
 }
 
 /**
- * Weekly wellness summary — Sunday 19:00 VN.
+ * Weekly wellness summary — Sunday 07:00 VN.
  * Counts logs from last 7 days. Skip users with 0 logs to avoid noise.
  */
 async function runWeeklyWellnessSummary(pool) {
   const { rows } = await pool.query(
     `SELECT u.id, u.push_token,
-            COALESCE(u.full_name, u.display_name, u.email) AS name,
+            u.full_name, u.display_name, uop.birth_year, uop.gender,
             COALESCE(u.language_preference, 'vi') AS lang,
             COALESCE((
-              SELECT COUNT(*) FROM logs l
+              SELECT COUNT(*) FROM logs_common l
               WHERE l.user_id = u.id
-                AND l.${activeLogTypeFilter}
-                AND l.created_at >= NOW() - INTERVAL '7 days'
+                AND (${activeLogTypeFilter})
+                AND l.occurred_at BETWEEN NOW() - INTERVAL '7 days' AND NOW()
             ), 0) AS log_count
      FROM users u
+     LEFT JOIN user_onboarding_profiles uop ON uop.user_id = u.id
      WHERE u.deleted_at IS NULL
        AND u.push_token IS NOT NULL
        AND NOT EXISTS (
@@ -107,13 +109,12 @@ async function runWeeklyWellnessSummary(pool) {
   for (const u of rows) {
     if (Number(u.log_count) === 0) continue; // Skip users with no activity
     const lang = u.lang;
-    const shortName = (u.name || '').split(/\s+/).pop() || u.name || '';
     const ok = await sendAndSave(
       pool,
       { id: u.id, push_token: u.push_token },
       'weekly_wellness_summary',
       t('push.weekly_wellness_title', lang),
-      t('push.weekly_wellness_body', lang, { name: shortName, count: u.log_count }),
+      t('push.weekly_wellness_body', lang, { ...getHonorifics(u), count: u.log_count }),
       { weekLogs: String(u.log_count) }
     );
     if (ok) sent++;

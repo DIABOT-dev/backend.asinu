@@ -8,7 +8,7 @@ const {
   isRoutineMonitoringCheckin,
 } = require('../checkin/checkin-inactivity.policy');
 const {
-  canSendNonUrgent,
+  hasReachedDailyCap,
   hasReminderOptIn,
   isOptInType,
   OPT_IN_TYPES,
@@ -152,6 +152,7 @@ async function reserveNotification(
   return withNotificationTransaction(pool, userId, async (client) => {
     if (await suppressInactivityNotification(client, userId, type, data)) return null;
     if (await isStaleCheckinReminder(client, { user_id: userId, type, data })) return null;
+    if (!(await hasReminderOptIn(client, userId, type, data))) return null;
     // Check family alert policy before creating the private inbox entry.
     if (
       ['med_result', 'weekly_v21', 'early_signal'].includes(type) &&
@@ -232,7 +233,7 @@ async function reserveNotification(
       (await getScheduledReminderHoldUntil(client, userId))
     )
       return null;
-    if (!(await canSendNonUrgent(client, userId, type, data))) return null;
+    if (isOptInType(type) && (await hasReachedDailyCap(client, userId))) return null;
     if (spacingTypes.length) {
       const recent = await client.query(
         `SELECT 1 FROM notifications WHERE user_id = $1 AND type = ANY($2::text[])
@@ -420,8 +421,7 @@ async function deliverNotification(pool, notificationId) {
       await client.query('COMMIT');
       return { ok: false, skipped: true, reason: 'health_metric_reminders_paused' };
     }
-    const optedIn = !isOptInType(claimed.type) ||
-      (await hasReminderOptIn(client, claimed.user_id, claimed.type, claimed.data));
+    const optedIn = await hasReminderOptIn(client, claimed.user_id, claimed.type, claimed.data);
     const permitted = await hasCurrentRecipientPermission(client, claimed);
     if (
       claimed.expired ||

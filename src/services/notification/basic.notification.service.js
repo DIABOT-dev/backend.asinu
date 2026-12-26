@@ -21,6 +21,7 @@ const logger = require('../../lib/logger');
 const { t } = require('../../i18n');
 const { isQuietHour } = require('./notification-quiet-hours.policy');
 const { areHealthMetricRemindersEnabled } = require('./health-metric-reminders.policy');
+const { reminderTemplatesEnabledSql } = require('./notification.policy');
 const { ROUTINE_REMINDER_HOURS } = require('./routine-reminder-times');
 
 const TZ = 'Asia/Ho_Chi_Minh';
@@ -189,7 +190,7 @@ function hasDailyMedication(value) {
 
 // ─── User query with name + conditions + last checkin ─────────────
 
-const USER_SELECT = `
+const userSelect = (optIn = remindersEnabled()) => `
   SELECT u.id, u.push_token,
          COALESCE(u.language_preference,'vi') AS lang,
          u.display_name, u.full_name,
@@ -204,7 +205,7 @@ const USER_SELECT = `
   WHERE u.push_token IS NOT NULL
     AND u.deleted_at IS NULL
     AND uop.onboarding_completed_at IS NOT NULL
-    AND ${remindersEnabled()}`;
+    AND ${optIn}`;
 
 const NOT_SENT_TODAY = (type) => `
     AND NOT EXISTS (
@@ -271,7 +272,7 @@ async function runMorningSummary(pool, hour, minute) {
     WHERE u.push_token IS NOT NULL
       AND u.deleted_at IS NULL
       AND uop.onboarding_completed_at IS NOT NULL
-      AND ${remindersEnabled()}
+      AND ${reminderTemplatesEnabledSql('reminder_morning_summary')}
       AND NOT EXISTS (
         SELECT 1 FROM notifications n
         WHERE n.user_id = u.id AND n.type = 'reminder_morning_summary'
@@ -373,7 +374,7 @@ async function runAfternoon(pool, hour, minute) {
     return { type: 'afternoon', total: 0, sent: 0 };
   const { rows } = await pool.query(
     `
-    ${USER_SELECT}
+    ${userSelect(reminderTemplatesEnabledSql('reminder_afternoon'))}
     ${NOT_SENT_TODAY('reminder_afternoon')}
   `
   );
@@ -457,7 +458,7 @@ async function runEveningSummary(pool, hour, minute) {
     WHERE u.push_token IS NOT NULL
       AND u.deleted_at IS NULL
       AND uop.onboarding_completed_at IS NOT NULL
-      AND ${remindersEnabled()}
+      AND ${reminderTemplatesEnabledSql('reminder_evening_summary')}
       AND NOT EXISTS (
         SELECT 1 FROM notifications n
         WHERE n.user_id = u.id AND n.type = 'reminder_evening_summary'
@@ -533,7 +534,9 @@ async function getUserStreak(pool, userId) {
   const { rows } = await pool.query(
     `
     SELECT DISTINCT DATE(occurred_at AT TIME ZONE '${TZ}') AS log_date
-    FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) logs_common WHERE user_id = $1 AND occurred_at >= NOW() - INTERVAL '35 days'
+    FROM logs_common
+    WHERE user_id = $1 AND ${activeLogTypeFilter}
+      AND occurred_at BETWEEN NOW() - INTERVAL '35 days' AND NOW()
     ORDER BY log_date DESC
   `,
     [userId]
@@ -557,7 +560,7 @@ async function getUserStreak(pool, userId) {
 async function runStreakMilestones(pool, hour, minute) {
   const { rows: activeUsers } = await pool.query(
     `
-    ${USER_SELECT}
+    ${userSelect()}
     AND ${morningMatch(8)}
   `,
     [hour, minute]
@@ -575,7 +578,7 @@ async function runStreakMilestones(pool, hour, minute) {
     if (already.length) continue;
     const lang = user.lang === 'en' ? 'en' : 'vi';
     const title = t(`push.streak_${streak}_title`, lang);
-    const body = t(`push.streak_${streak}_body`, lang);
+    const body = t(`push.streak_${streak}_body`, lang, getHonorifics(user));
     if (await sendAndSave(pool, user, type, title, body, { streak })) sent++;
   }
   return { type: 'streak', total: activeUsers.length, sent };
@@ -585,7 +588,7 @@ async function runStreakMilestones(pool, hour, minute) {
 
 async function runWeeklyRecap(pool) {
   const { rows } = await pool.query(`
-    ${USER_SELECT}
+    ${userSelect()}
     AND NOT EXISTS (
       SELECT 1 FROM notifications n
       WHERE n.user_id = u.id AND n.type = 'weekly_recap' AND n.created_at >= NOW() - INTERVAL '6 days'
@@ -597,24 +600,31 @@ async function runWeeklyRecap(pool) {
   for (const user of rows) {
     const { rows: logDays } = await pool.query(
       `SELECT COUNT(DISTINCT DATE(occurred_at AT TIME ZONE '${TZ}'))::int AS days
-       FROM (SELECT * FROM logs_common WHERE ${activeLogTypeFilter}) logs_common WHERE user_id = $1 AND occurred_at >= NOW() - INTERVAL '7 days'`,
+       FROM logs_common
+       WHERE user_id = $1 AND ${activeLogTypeFilter}
+         AND occurred_at >= ((DATE(NOW() AT TIME ZONE '${TZ}') - 6)::timestamp AT TIME ZONE '${TZ}')
+         AND occurred_at <= NOW()`,
       [user.id]
     );
     const days = logDays[0]?.days || 0;
     const lang = user.lang === 'en' ? 'en' : 'vi';
-    const title = t('push.weekly_recap_title', lang);
-    let body;
+    const title = t(
+      days === 0 ? 'push.weekly_recap_title_empty' : 'push.weekly_recap_title',
+      lang
+    );
+    let bodyKey;
     if (days === 7) {
-      body = t('push.weekly_recap_body_7', lang);
+      bodyKey = 'push.weekly_recap_body_7';
     } else if (days >= 5) {
-      body = t('push.weekly_recap_body_good', lang, { days });
+      bodyKey = 'push.weekly_recap_body_good';
     } else if (days >= 3) {
-      body = t('push.weekly_recap_body_ok', lang, { days });
+      bodyKey = 'push.weekly_recap_body_ok';
     } else if (days === 0) {
-      body = t('push.weekly_recap_body_empty', lang);
+      bodyKey = 'push.weekly_recap_body_empty';
     } else {
-      body = t('push.weekly_recap_body_low', lang, { days });
+      bodyKey = 'push.weekly_recap_body_low';
     }
+    const body = t(bodyKey, lang, { ...getHonorifics(user), days });
     if (await sendAndSave(pool, user, 'weekly_recap', title, body, { days_logged: days })) sent++;
   }
   return { type: 'weekly_recap', total: rows.length, sent };

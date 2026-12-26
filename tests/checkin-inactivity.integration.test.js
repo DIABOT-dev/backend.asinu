@@ -46,6 +46,7 @@ const calls = require('../src/services/checkin-call/checkin-call.service');
 const {
   checkinDateVN,
   runCheckinFollowUps,
+  runMorningCheckin,
   getPendingCaregiverAlerts,
   runAlertConfirmationFollowUps,
 } = require('../src/services/checkin/checkin.service');
@@ -139,8 +140,8 @@ describeDatabase('Care Circle weekly check-in pause (isolated schema, mocked del
     await checkin(relative, 0);
     await checkin(patient, 7);
     await pool.query(
-      'INSERT INTO user_notification_preferences (user_id, reminders_enabled) VALUES ($1,true)',
-      [patient]
+      'INSERT INTO user_notification_preferences (user_id, reminders_enabled, reminder_templates) VALUES ($1,true,$2)',
+      [patient, JSON.stringify({ checkin_followup_routine: true, checkin_followup_in_progress_monitoring: true })]
     );
   });
 
@@ -173,6 +174,21 @@ describeDatabase('Care Circle weekly check-in pause (isolated schema, mocked del
       },
     };
   }
+
+  test('the morning check-in scheduler uses its own opt-in', async () => {
+    await setLastCheckin(1);
+    await pool.query(
+      'INSERT INTO user_onboarding_profiles (user_id, onboarding_completed_at) VALUES ($1, NOW())',
+      [patient]
+    );
+    await expect(runMorningCheckin(pool, 7)).resolves.toMatchObject({ total: 0, sent: 0 });
+    await pool.query(
+      'UPDATE user_notification_preferences SET reminders_enabled = false, reminder_templates = $2 WHERE user_id = $1',
+      [patient, JSON.stringify({ morning_checkin: true })]
+    );
+    await expect(runMorningCheckin(pool, 7)).resolves.toMatchObject({ total: 1, sent: 1 });
+    expect(sendPushNotification).toHaveBeenCalledTimes(1);
+  });
 
   async function overdueSession({
     status = 'fine',
@@ -435,8 +451,27 @@ describeDatabase('Care Circle weekly check-in pause (isolated schema, mocked del
     expect(sendPushNotification).not.toHaveBeenCalled();
   });
 
+  test('a disabled family pause notice leaves the receipt available until the recipient enables it', async () => {
+    await pool.query(
+      'INSERT INTO user_notification_preferences(user_id,reminder_templates) VALUES ($1,$2)',
+      [relative, JSON.stringify({ checkin_inactivity_notice: false })]
+    );
+    expect((await notifyInactiveCareCircles(pool)).created).toBe(0);
+    expect((await pool.query('SELECT * FROM checkin_inactivity_notices')).rowCount).toBe(0);
+    await pool.query(
+      'UPDATE user_notification_preferences SET reminder_templates = $2 WHERE user_id = $1',
+      [relative, JSON.stringify({ checkin_inactivity_notice: true })]
+    );
+    expect((await notifyInactiveCareCircles(pool)).created).toBe(1);
+    expect(sendPushNotification).toHaveBeenCalledTimes(1);
+  });
+
   test('blocks new and queued routine reminders and legacy family nags, preserving health/doctor alerts', async () => {
     await setLastCheckin(6);
+    await pool.query(
+      'UPDATE user_notification_preferences SET reminder_templates = $2 WHERE user_id = $1',
+      [patient, JSON.stringify({ morning_checkin: true })]
+    );
     const reminder = await reserveNotification(pool, {
       userId: patient,
       type: 'morning_checkin',

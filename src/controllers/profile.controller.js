@@ -249,7 +249,7 @@ function envBool(name, fallback) {
 
 function mobileAppearanceHandler(_req, res) {
   return res.set('Cache-Control', 'no-store').json({
-    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', false) },
+    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', true) },
   });
 }
 
@@ -297,7 +297,7 @@ async function featureFlagsHandler(pool, req, res) {
     checkin: {
       mode: (process.env.CHECKIN_MODE || 'ai').toLowerCase() === 'script' ? 'script' : 'ai',
     },
-    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', false) },
+    christmas_theme: { enabled: envBool('CHRISTMAS_THEME_ENABLED', true) },
     tier: plan.code === 'free' ? 'free' : 'antam',
     plan_code: plan.code,
   });

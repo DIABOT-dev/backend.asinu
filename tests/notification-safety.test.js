@@ -1,4 +1,4 @@
-const { canSendNonUrgent, hasReachedDailyCap } = require('../src/services/notification/notification.policy');
+const { hasReminderOptIn, hasReachedDailyCap } = require('../src/services/notification/notification.policy');
 const { runBasicNotifications } = require('../src/services/notification/basic.notification.service');
 const { requireCronSecret } = require('../src/middleware/cron-auth');
 
@@ -6,7 +6,7 @@ describe('notification safety controls', () => {
   test('fails closed for a user without reminder opt-in', async () => {
     const pool = { query: jest.fn().mockResolvedValue({ rows: [{ reminders_enabled: false }] }) };
 
-    await expect(canSendNonUrgent(pool, 1, 'reminder_glucose')).resolves.toBe(false);
+    await expect(hasReminderOptIn(pool, 1, 'reminder_glucose')).resolves.toBe(false);
     expect(pool.query).toHaveBeenCalledTimes(1);
   });
 
@@ -18,7 +18,8 @@ describe('notification safety controls', () => {
         .mockResolvedValueOnce({ rows: [{ count: 2 }] }),
     };
 
-    await expect(canSendNonUrgent(pool, 1, 'reminder_glucose')).resolves.toBe(true);
+    await expect(hasReminderOptIn(pool, 1, 'reminder_glucose')).resolves.toBe(true);
+    await expect(hasReachedDailyCap(pool, 1)).resolves.toBe(false);
   });
 
   test('blocks reminders at the daily cap', async () => {

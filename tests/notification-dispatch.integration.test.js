@@ -99,11 +99,11 @@ describeDatabase(
         (await pool.query('SELECT COUNT(*) FROM notifications WHERE user_id = $1', [userId]))
           .rows[0].count
       );
-    const optIn = () =>
-      pool.query(
-        'INSERT INTO user_notification_preferences (user_id, reminders_enabled, health_feed_enabled) VALUES ($1,true,true)',
-        [userId]
-      );
+    const optIn = () => updatePreferences(pool, userId, {
+      reminders_enabled: true,
+      health_feed_enabled: true,
+      reminder_templates: { morning_checkin: true, morning_default: true, evening_default: true },
+    });
     const due = (id) =>
       pool.query(
         "UPDATE notification_push_outbox SET next_attempt_at = now() - interval '1 second' WHERE notification_id = $1",
@@ -404,10 +404,7 @@ describeDatabase(
         )
       ).rows[0].id;
       ids.push(otherId);
-      await pool.query(
-        'INSERT INTO user_notification_preferences (user_id, reminders_enabled) VALUES ($1,true)',
-        [otherId]
-      );
+      await updatePreferences(pool, otherId, { reminder_templates: { morning_checkin: true } });
       const first = await reserveNotification(pool, message({}, 'morning_checkin'));
       const other = await reserveNotification(pool, {
         ...message({}, 'morning_checkin'),
@@ -517,19 +514,79 @@ describeDatabase(
       await deliverNotification(pool, row.notificationId);
       expect(sendPushNotification).not.toHaveBeenCalled();
     });
-    test('saving individual switches suppresses only those templates and cancels their queued pushes', async () => {
-      await optIn();
+    test('re-engagement variants and AI notifications use their own saved settings', async () => {
+      await updatePreferences(pool, userId, {
+        reminder_templates: { reengage_d2_gentle: true, engagement: true },
+      });
+      await expect(reserveNotification(pool, message({ templateId: 'reengage_d2_gentle' }, 'reengagement')))
+        .resolves.toMatchObject({ existing: false });
+      await expect(reserveNotification(pool, message({ templateId: 'reengage_d4_concerned' }, 'reengagement')))
+        .resolves.toBeNull();
+      await expect(reserveNotification(pool, message({}, 'engagement')))
+        .resolves.toMatchObject({ existing: false });
+    });
+    test('turning off follow-up and family reminders preserves emergency alerts', async () => {
+      const followup = message({ templateId: 'checkin_followup_urgent_completed' }, 'checkin_followup_urgent');
+      await updatePreferences(pool, userId, { reminder_templates: { checkin_followup_completed: true } });
+      const queued = await reserveNotification(pool, followup);
+      expect(queued).toMatchObject({ existing: false });
+      await updatePreferences(pool, userId, {
+        reminder_templates: { checkin_followup_urgent_completed: false, reengage_care_circle: false },
+      });
+      await due(queued.notificationId);
+      await expect(deliverNotification(pool, queued.notificationId)).resolves.toMatchObject({ ok: false, skipped: true });
+      await expect(reserveNotification(
+        pool, message({ templateId: 'reengage_care_circle', reengage_patient_id: 42 }, 'caregiver_alert')
+      )).resolves.toBeNull();
+      await expect(reserveNotification(pool, message({}, 'emergency'))).resolves.toMatchObject({ existing: false });
+      await expect(reserveNotification(pool, message({ alertId: 'safety-fixture' }, 'caregiver_alert')))
+        .resolves.toMatchObject({ existing: false });
+    });
+    test('saving one check-in switch changes the whole linked set without touching another group', async () => {
+      await updatePreferences(pool, userId, {
+        reminder_templates: {
+          checkin_followup_in_progress_monitoring: true,
+          checkin_followup_completed: true,
+        },
+      });
+      const saved = async () => (await getPreferences(pool, userId, { refreshInferred: false })).reminder_templates;
+      expect(await saved()).toMatchObject({
+        checkin_followup_in_progress: true,
+        checkin_followup_in_progress_monitoring: true,
+        checkin_followup_urgent_in_progress: true,
+        checkin_followup_urgent_completed: true,
+      });
+      const first = message({ templateId: 'checkin_followup_in_progress' }, 'checkin_followup');
+      const repeat = message({ templateId: 'checkin_followup_urgent_in_progress' }, 'checkin_followup_urgent');
+      const queued = await reserveNotification(pool, repeat);
+      expect(queued).toMatchObject({ existing: false });
+      await updatePreferences(pool, userId, { reminder_templates: { checkin_followup_in_progress: false } });
+      expect(await saved()).toMatchObject({
+        checkin_followup_in_progress: false,
+        checkin_followup_in_progress_monitoring: false,
+        checkin_followup_urgent_in_progress: false,
+        checkin_followup_completed: true,
+        checkin_followup_urgent_completed: true,
+      });
+      await expect(reserveNotification(pool, first)).resolves.toBeNull();
+      await expect(reserveNotification(pool, repeat)).resolves.toBeNull();
+      await due(queued.notificationId);
+      await expect(deliverNotification(pool, queued.notificationId)).resolves.toMatchObject({ ok: false, skipped: true });
+      expect(sendPushNotification).not.toHaveBeenCalled();
+    });
+    test('individual switches allow delivery independently and cancel pending pushes when disabled', async () => {
       const disabledAfternoon = message({ templateId: 'afternoon_has_symptom' }, 'reminder_afternoon');
+      await updatePreferences(pool, userId, { reminder_templates: { afternoon_has_symptom: true } });
       const queued = await reserveNotification(pool, disabledAfternoon);
       expect(queued).toEqual(expect.objectContaining({ existing: false }));
 
       await Promise.all([
-        updatePreferences(pool, userId, { reminder_templates: { morning_checkin: false } }),
+        updatePreferences(pool, userId, { reminder_templates: { afternoon_has_condition: true } }),
         updatePreferences(pool, userId, { reminder_templates: { afternoon_has_symptom: false } }),
       ]);
       expect(await getPreferences(pool, userId, { refreshInferred: false })).toMatchObject({
-        reminders_enabled: true,
-        reminder_templates: { morning_checkin: false, afternoon_has_symptom: false },
+        reminders_enabled: false,
+        reminder_templates: { afternoon_has_condition: true, afternoon_has_symptom: false },
       });
 
       await due(queued.notificationId);
@@ -549,17 +606,24 @@ describeDatabase(
       await expect(reserveNotification(pool, disabledAfternoon)).resolves.toBeNull();
       expect(await inboxCount()).toBe(0);
 
-      await expect(reserveNotification(
+      const sibling = await reserveNotification(
         pool, message({ templateId: 'afternoon_has_condition' }, 'reminder_afternoon')
-      )).resolves.toMatchObject({ existing: false });
+      );
+      expect(sibling).toMatchObject({ existing: false });
+      await expect(deliverNotification(pool, sibling.notificationId)).resolves.toEqual({ ok: true });
       await pool.query('DELETE FROM notifications WHERE user_id = $1', [userId]);
+      await expect(reserveNotification(pool, message({}, 'reminder_afternoon'))).resolves.toBeNull();
+      await expect(reserveNotification(pool, message({}, 'reengagement'))).resolves.toBeNull();
+
+      await updatePreferences(pool, userId, {
+        reminder_templates: { morning_checkin: true, afternoon_default: true },
+      });
       await expect(reserveNotification(pool, message({}, 'reminder_afternoon'))).resolves.toMatchObject({
         existing: false,
       });
-
-      await updatePreferences(pool, userId, { reminder_templates: { morning_checkin: true } });
       expect(await getPreferences(pool, userId, { refreshInferred: false })).toMatchObject({
-        reminder_templates: { morning_checkin: true, afternoon_has_symptom: false },
+        reminders_enabled: false,
+        reminder_templates: { morning_checkin: true, afternoon_default: true, afternoon_has_symptom: false },
       });
     });
     test('retry cancels deleted users and expired notifications', async () => {

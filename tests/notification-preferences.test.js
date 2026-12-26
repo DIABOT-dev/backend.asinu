@@ -38,6 +38,7 @@ describe('notification preferences', () => {
       inferred_afternoon_time: '16:30',
       evening_time: '23:15',
       reminders_enabled: true,
+      reminder_templates: { checkin_followup_completed: true },
     }] }) };
     await expect(getPreferences(pool, 42)).resolves.toMatchObject({
       effective_morning_hour: 8,
@@ -46,7 +47,10 @@ describe('notification preferences', () => {
       effective_evening_hour: 21,
       effective_evening_time: '21:00',
       reminders_enabled: true,
-      reminder_templates: {},
+      reminder_templates: { checkin_inactivity_notice: true, checkin_followup_urgent_completed: true },
+      reminder_template_groups: expect.arrayContaining([
+        ['checkin_followup_completed', 'checkin_followup_urgent_completed'],
+      ]),
     });
     pool.query.mockClear();
     await updatePreferences(pool, 42, { morning_time: '07:30', afternoon_time: '15:00' });
@@ -73,10 +77,29 @@ describe('notification preferences', () => {
     expect(pool.query).toHaveBeenCalledTimes(3);
   });
 
+  test('honors an existing opt-out when previously separate check-in templates disagree', async () => {
+    const pool = { query: jest.fn().mockResolvedValue({ rows: [{
+      inferred_at: new Date(),
+      reminder_templates: { checkin_followup_in_progress: true, checkin_followup_urgent_in_progress: false },
+    }] }) };
+    await expect(getPreferences(pool, 42)).resolves.toMatchObject({
+      reminder_templates: {
+        checkin_followup_in_progress: false,
+        checkin_followup_in_progress_monitoring: false,
+        checkin_followup_urgent_in_progress: false,
+        checkin_followup_completed: false,
+        checkin_inactivity_notice: true,
+      },
+    });
+  });
+
   test.each([
     { fallback: false },
     { fallback_diabetes: false },
+    { emergency: false },
+    { caregiver_alert: false },
     { afternoon_default: 'false' },
+    { checkin_followup_completed: true, checkin_followup_urgent_completed: false },
     ['morning_checkin'],
     null,
   ])('rejects invalid reminder template settings: %j', async (reminder_templates) => {

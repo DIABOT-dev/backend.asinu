@@ -346,11 +346,64 @@ describe('re-engagement respects typed health context', () => {
       });
       const result = await reengagement.generateReengagementMessage(pool, 42, user);
       expect(result.message.templateId).toBe('reengage_condition');
-      expect(result.message.text).toContain('theo dõi tiểu đường');
+      expect(result.message.title).toBe('💚 Nhắc cập nhật sức khỏe');
+      expect(result.message.text).toContain('theo dõi và quản lý tiểu đường');
       expect(result.message.text).not.toMatch(/còn không|vẫn còn|còn kéo dài/);
       expect(result.message.topic.kind).toBe('medical_condition');
     }
   );
+  test.each([
+    [2, true, null, 'd2_gentle_symptom', '💚 Asinu hỏi thăm sức khỏe', 'tình trạng đau đầu của Bạn Đức'],
+    [2, false, null, 'd2_gentle', '💚 Asinu hỏi thăm sức khỏe', 'đã 2 ngày Asinu chưa nhận được thông tin sức khỏe mới'],
+    [4, true, null, 'd4_concerned_symptom', '💚 Nhắc theo dõi sức khỏe', 'Nếu vẫn còn đau đầu'],
+    [4, false, 'high', 'd4_concerned_severe', '🔔 Nhắc theo dõi sức khỏe', 'ghi nhận triệu chứng nghiêm trọng'],
+    [4, false, null, 'd4_concerned', '💚 Asinu hỏi thăm sức khỏe', 'Khi thuận tiện, hãy cập nhật'],
+    [7, true, null, 'd7_worried_symptom', '🔔 Nhắc theo dõi sức khỏe', 'Nếu tình trạng đau đầu vẫn kéo dài'],
+    [7, false, null, 'd7_worried', '💚 Asinu hỏi thăm sức khỏe', 'Asinu đã 7 ngày chưa nhận được'],
+    [8, false, null, 'd8_urgent', '🔔 Nhắc cập nhật tình trạng sức khỏe', 'liên hệ người thân hoặc cơ sở y tế'],
+  ])('renders the localized re-engagement copy for day %i (symptom: %s, severity: %s)', async (
+    inactive_days, hasSymptom, severity, templateId, title, wording
+  ) => {
+    const result = await reengagement.generateReengagementMessage(poolFor({
+      clusters: hasSymptom ? [symptom()] : [],
+      sessions: severity ? [{ severity, created_at: NOW.toISOString() }] : [],
+      lifecycle: { segment: 'inactive', inactive_days, last_checkin_at: '2026-09-28T07:00:00Z' },
+    }), 42, user);
+    expect(result.message).toMatchObject({ templateId: `reengage_${templateId}`, title });
+    expect(result.message.text).toContain(wording);
+    expect(result.message.text).not.toContain('{{');
+  });
+  test('sends the selected title and body with the reengagement payload', async () => {
+    const lifecycle = { user_id: 42, segment: 'inactive', inactive_days: 4, last_checkin_at: '2026-10-01T07:00:00Z' };
+    const context = poolFor({ clusters: [symptom()], lifecycle });
+    const pool = {
+      query: jest.fn(async (sql, args) => {
+        if (sql.includes('WHERE segment =')) return { rows: args[0] === 'inactive' ? [lifecycle] : [] };
+        if (sql.includes(' AS paused')) return { rows: [{ paused: false }] };
+        if (sql.includes('FROM users u')) return { rows: [{ id: 42, ...user }] };
+        if (sql.includes('FROM notifications')) return { rows: [] };
+        return context.query(sql, args);
+      }),
+    };
+    const send = jest.fn(async () => true);
+    await expect(reengagement.runReengagement(pool, send)).resolves.toMatchObject({ sent: 1 });
+    expect(send).toHaveBeenCalledWith(
+      pool, expect.objectContaining({ id: 42 }), 'reengagement', '💚 Nhắc theo dõi sức khỏe',
+      'Bạn Đức ơi, đã 4 ngày Asinu chưa nhận được thông tin cập nhật sức khỏe. Nếu vẫn còn đau đầu, hãy cập nhật tình trạng hiện tại. Nếu triệu chứng trở nặng, hãy liên hệ cơ sở y tế nhé!',
+      expect.objectContaining({ templateId: 'reengage_d4_concerned_symptom', inactive_days: 4 })
+    );
+  });
+  test('sends the caregiver inactivity copy with the patient name and day count', async () => {
+    const guardian = { id: 12, lang: 'vi' };
+    const pool = { query: jest.fn().mockResolvedValueOnce({ rows: [guardian] }).mockResolvedValueOnce({ rows: [] }) };
+    const send = jest.fn(async () => true);
+    await expect(reengagement.sendCareCircleAlert(pool, send, 42, 'Dương Anh Đức', 8)).resolves.toBe(1);
+    expect(send).toHaveBeenCalledWith(
+      pool, guardian, 'caregiver_alert', '💚 Hãy dành chút thời gian hỏi thăm người thân',
+      'Dương Anh Đức đã 8 ngày chưa cập nhật tình trạng sức khỏe trên Asinu. Hãy dành chút thời gian liên hệ, hỏi thăm và động viên người thân cập nhật sức khỏe nhé!',
+      expect.objectContaining({ reengage_patient_id: 42, inactive_days: 8, templateId: 'reengage_care_circle' })
+    );
+  });
   test('old severe sessions are not presented as a recent incident', async () => {
     const pool = poolFor({
       sessions: [{ severity: 'high', created_at: '2026-01-01T00:00:00Z' }],

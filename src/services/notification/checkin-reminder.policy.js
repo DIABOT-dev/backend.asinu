@@ -14,28 +14,46 @@ function completedPhase(session) {
 
 function followUpCopyKeys(session, missCount) {
   if (isRoutineMonitoringCheckin(session)) {
-    return { title: 'checkin.followup_monitoring_title', body: 'checkin.followup_monitoring' };
+    return {
+      templateId: 'checkin_followup_routine',
+      title: 'checkin.followup_monitoring_title',
+      body: 'checkin.followup_monitoring',
+    };
   }
   if (completedPhase(session)) {
     const needsMonitoring = session.flow_state === 'high_alert';
     if (missCount === 1) {
       return {
+        templateId: needsMonitoring ? 'checkin_followup_completed_monitoring' : 'checkin_followup_completed',
         title: 'checkin.followup_completed_title',
         body: needsMonitoring ? 'checkin.followup_completed_monitoring' : 'checkin.followup_completed',
       };
     }
     return {
+      templateId: needsMonitoring ? 'checkin_followup_urgent_completed_monitoring' : 'checkin_followup_urgent_completed',
       title: needsMonitoring ? 'checkin.followup_after_result_title' : 'checkin.followup_completed_title',
       body: needsMonitoring ? 'checkin.followup_after_result_high' : 'checkin.followup_after_result',
     };
   }
   if (missCount > 1) {
-    return { title: 'checkin.no_response_title', body: 'checkin.no_response_body' };
+    return {
+      templateId: 'checkin_followup_urgent_in_progress',
+      title: 'checkin.no_response_title',
+      body: 'checkin.no_response_body',
+    };
   }
   if (session.flow_state === 'high_alert') {
-    return { title: 'checkin.followup_high_alert_title', body: 'checkin.followup_high_alert' };
+    return {
+      templateId: 'checkin_followup_in_progress_monitoring',
+      title: 'checkin.followup_high_alert_title',
+      body: 'checkin.followup_high_alert',
+    };
   }
-  return { title: 'checkin.followup_normal_title', body: 'checkin.followup_normal' };
+  return {
+    templateId: 'checkin_followup_in_progress',
+    title: 'checkin.followup_normal_title',
+    body: 'checkin.followup_normal',
+  };
 }
 
 const timestamp = (value) => {

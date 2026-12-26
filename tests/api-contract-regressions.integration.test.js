@@ -33,6 +33,8 @@ test('startup can read the global Christmas appearance without a session', async
   const previous = process.env.CHRISTMAS_THEME_ENABLED;
   const read = () => request(app).get('/api/mobile/appearance').expect('Cache-Control', 'no-store').expect(200);
   try {
+    delete process.env.CHRISTMAS_THEME_ENABLED;
+    expect((await read()).body).toEqual({ christmas_theme: { enabled: true } });
     process.env.CHRISTMAS_THEME_ENABLED = 'true';
     expect((await read()).body).toEqual({ christmas_theme: { enabled: true } });
     process.env.CHRISTMAS_THEME_ENABLED = 'false';
@@ -166,7 +168,7 @@ describeDatabase('API contract regressions', () => {
     try {
       delete process.env.CHRISTMAS_THEME_ENABLED;
       const first = await readFlags();
-      expect(first.body).toMatchObject({ tier: 'free', plan_code: 'free', christmas_theme: { enabled: false } });
+      expect(first.body).toMatchObject({ tier: 'free', plan_code: 'free', christmas_theme: { enabled: true } });
       expect(flagsPool.query).toHaveBeenCalled();
       flagsPool.query.mockClear();
       const cached = await readFlags();
