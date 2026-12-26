@@ -24,7 +24,7 @@ describe('check-in reminder content follows the current interview phase', () => 
       'vi',
       getHonorifics({ full_name: 'Trần Văn Hùng', birth_year: 1970, gender: 'male' })
     );
-    expect(body).toContain('đã ghi nhận');
+    expect(body).toContain(misses === 1 ? 'so với lần đánh giá sức khỏe trước' : 'đang chờ thông tin sức khỏe mới');
     expect(body).toContain('Chú Hùng');
     expect(body).not.toMatch(/chưa hoàn tất|chưa xong|\{\{|\bbạn\b/u);
     expect(t(keys.body, 'en')).not.toMatch(/not completed|in progress/);

@@ -14,6 +14,7 @@ const {
   previewEngagementNotification,
 } = require('../services/notification/engagement.notification.service');
 const { runBasicNotifications } = require('../services/notification/basic.notification.service');
+const { isReminderTemplatePatch } = require('../services/notification/notification.policy');
 const {
   getPreferences,
   updatePreferences,
@@ -233,6 +234,7 @@ async function updateNotificationPreferences(pool, req, res) {
     water_hour,
     reminders_enabled,
     health_feed_enabled,
+    reminder_templates,
     morning_time,
     afternoon_time,
     evening_time,
@@ -260,6 +262,9 @@ async function updateNotificationPreferences(pool, req, res) {
   if (health_feed_enabled !== undefined && typeof health_feed_enabled !== 'boolean') {
     return res.status(400).json({ ok: false, error: t('error.invalid_params', getLang(req)) });
   }
+  if (reminder_templates !== undefined && !isReminderTemplatePatch(reminder_templates)) {
+    return res.status(400).json({ ok: false, error: t('error.invalid_params', getLang(req)) });
+  }
 
   try {
     await updatePreferences(pool, req.user.id, {
@@ -267,6 +272,7 @@ async function updateNotificationPreferences(pool, req, res) {
       reminders_enabled: reminders_enabled !== undefined ? Boolean(reminders_enabled) : undefined,
       health_feed_enabled:
         health_feed_enabled !== undefined ? Boolean(health_feed_enabled) : undefined,
+      reminder_templates,
     });
     const prefs = await getPreferences(pool, req.user.id);
     return res.status(200).json({ ok: true, ...prefs, reminder_assistant_enabled: reminderAssistantEnabled() });

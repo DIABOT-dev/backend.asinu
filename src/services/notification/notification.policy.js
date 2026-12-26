@@ -5,6 +5,19 @@ const { isHealthMetricReminderSuppressed } = require('./health-metric-reminders.
 
 const DEFAULT_DAILY_CAP = 3;
 const ROUTINE_SPACING_MINUTES = 5;
+const REMINDER_TEMPLATES = new Map([
+  ['morning_checkin', ['morning_checkin']],
+  ['reminder_morning_summary', [
+    'morning_symptom_worsening', 'morning_symptom_stable', 'morning_symptom_improving',
+    'morning_has_condition', 'morning_consecutive_tired', 'morning_streak_good',
+    'morning_high_severity', 'morning_default',
+  ]],
+  ['reminder_afternoon', ['afternoon_has_condition', 'afternoon_has_symptom', 'afternoon_default']],
+  ['reminder_evening_summary', [
+    'evening_has_condition', 'evening_has_symptom', 'evening_improving', 'evening_default',
+  ]],
+]);
+const REMINDER_TEMPLATE_KEYS = new Set([...REMINDER_TEMPLATES.values()].flat());
 const DAILY_CAP_TYPES = new Set([
   'health_feed',
   'morning_checkin',
@@ -44,14 +57,25 @@ function getDailyCap() {
   return Number.isInteger(cap) && cap >= 0 && cap <= 100 ? cap : DEFAULT_DAILY_CAP;
 }
 
-async function hasReminderOptIn(pool, userId) {
+function isReminderTemplatePatch(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.entries(value).every(([key, enabled]) =>
+      REMINDER_TEMPLATE_KEYS.has(key) && typeof enabled === 'boolean'
+    );
+}
+
+async function hasReminderOptIn(pool, userId, type, data) {
   const { rows } = await pool.query(
-    `SELECT reminders_enabled
+    `SELECT reminders_enabled, reminder_templates
        FROM user_notification_preferences
       WHERE user_id = $1`,
     [userId]
   );
-  return rows[0]?.reminders_enabled === true;
+  const preferences = rows[0];
+  if (preferences?.reminders_enabled !== true) return false;
+  const key = type === 'morning_checkin' ? type : data?.templateId;
+  return !REMINDER_TEMPLATES.get(type)?.includes(key) ||
+    preferences.reminder_templates?.[key] !== false;
 }
 
 async function hasReachedDailyCap(pool, userId, excludeNotificationId = null) {
@@ -80,11 +104,11 @@ async function hasReachedDailyCap(pool, userId, excludeNotificationId = null) {
  * Fail closed when preference/cap checks cannot be evaluated. A broken
  * preference query must never turn into an unexpected push to a user.
  */
-async function canSendNonUrgent(pool, userId, type) {
+async function canSendNonUrgent(pool, userId, type, data) {
   if (!isOptInType(type)) return true;
 
   try {
-    if (!(await hasReminderOptIn(pool, userId))) return false;
+    if (!(await hasReminderOptIn(pool, userId, type, data))) return false;
     return !(await hasReachedDailyCap(pool, userId));
   } catch (err) {
     logger.error('notification.policy_check_failed', {
@@ -105,5 +129,6 @@ module.exports = {
   getDailyCap,
   hasReachedDailyCap,
   hasReminderOptIn,
+  isReminderTemplatePatch,
   isOptInType,
 };

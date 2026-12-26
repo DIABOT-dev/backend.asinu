@@ -232,7 +232,7 @@ async function reserveNotification(
       (await getScheduledReminderHoldUntil(client, userId))
     )
       return null;
-    if (!(await canSendNonUrgent(client, userId, type))) return null;
+    if (!(await canSendNonUrgent(client, userId, type, data))) return null;
     if (spacingTypes.length) {
       const recent = await client.query(
         `SELECT 1 FROM notifications WHERE user_id = $1 AND type = ANY($2::text[])
@@ -420,7 +420,8 @@ async function deliverNotification(pool, notificationId) {
       await client.query('COMMIT');
       return { ok: false, skipped: true, reason: 'health_metric_reminders_paused' };
     }
-    const optedIn = !isOptInType(claimed.type) || (await hasReminderOptIn(client, claimed.user_id));
+    const optedIn = !isOptInType(claimed.type) ||
+      (await hasReminderOptIn(client, claimed.user_id, claimed.type, claimed.data));
     const permitted = await hasCurrentRecipientPermission(client, claimed);
     if (
       claimed.expired ||

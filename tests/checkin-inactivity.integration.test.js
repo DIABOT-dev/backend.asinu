@@ -203,16 +203,16 @@ describeDatabase('Care Circle weekly check-in pause (isolated schema, mocked del
     async (misses) => {
       const session = await overdueSession({ misses });
       expect(await runCheckinFollowUps(pool)).toMatchObject({ total: 1, escalated: 0 });
-      const messages = await pool.query('SELECT user_id,type,priority,message FROM notifications');
+      const messages = await pool.query('SELECT user_id,type,priority,title,message FROM notifications');
       expect(messages.rows).toEqual([
         expect.objectContaining({
           user_id: patient,
           type: 'checkin_followup',
           priority: 'high',
-          message: expect.stringContaining('Lần check-in trước bạn thấy khỏe'),
+          title: '💚 Cập nhật tình trạng sức khỏe',
+          message: 'Lần cập nhật trước, Bạn Minh ghi nhận sức khỏe tốt. Hiện tại bạn cảm thấy thế nào? Hãy chia sẻ với Asinu để tiếp tục theo dõi sức khỏe nhé!',
         }),
       ]);
-      expect(messages.rows[0].message).not.toMatch(/báo không khỏe|chưa hoàn tất/);
       expect((await pool.query('SELECT * FROM caregiver_alert_confirmations')).rowCount).toBe(0);
       const saved = (
         await pool.query(
@@ -343,7 +343,15 @@ describeDatabase('Care Circle weekly check-in pause (isolated schema, mocked del
     expect(inbox.rows).toHaveLength(1);
     expect(inbox.rows[0].user_id).toBe(relative);
     expect(inbox.rows[0].data.patient_id).toBe(patient);
-    expect(inbox.rows[0].message).toContain('7 ngày');
+    const title = '🔔 Tạm dừng nhắc cập nhật sức khỏe';
+    const message = 'Nguyễn Minh đã 7 ngày chưa cập nhật tình trạng sức khỏe. Asinu sẽ tạm dừng thông báo nhắc và cuộc gọi hỏi thăm sức khỏe. Lịch nhắc sẽ tự động được khôi phục khi Nguyễn Minh cập nhật trở lại.';
+    expect(inbox.rows[0]).toMatchObject({ title, message });
+    expect(sendPushNotification).toHaveBeenCalledWith(
+      ['ExpoPushToken[relative-fixture]'],
+      title,
+      message,
+      expect.objectContaining({ type: INACTIVITY_NOTICE_TYPE, patient_id: patient })
+    );
     // Advance only the policy's reference clock; the absence anchor is stable.
     const future = await pool.query(inactivityStateSql('$1::int', "NOW() + interval '10 days'"), [
       patient,

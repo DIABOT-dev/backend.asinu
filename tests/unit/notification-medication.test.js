@@ -97,7 +97,8 @@ test.each([
   [null, 'morning_streak_good', 'Thật vui khi Bạn Đức ghi nhận sức khỏe ổn định trong 3 ngày liên tiếp! Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên đo đường huyết hôm nay nhé!'],
   [null, 'morning_high_severity', 'Bạn Đức ơi, Asinu đặc biệt quan tâm đến tình trạng sức khỏe của bạn sau lần ghi nhận triệu chứng nghiêm trọng gần đây. Hôm nay bạn đã thấy khỏe hơn chưa? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết nhé!'],
   [null, 'fallback', 'Chào buổi sáng, Bạn Đức! Hôm nay sức khỏe của bạn thế nào rồi? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!'],
-])('the Vietnamese morning reminder (%s, %s) uses its title and includes tasks once', async (trend, templateId, body) => {
+  [null, 'morning_has_condition', 'How is monitoring diabetes going today? Update the measurements and current health status you track, if needed. Still to do: check blood glucose.', 'en'],
+])('the morning reminder (%s, %s) uses its localized title and includes tasks once', async (trend, templateId, body, lang = 'vi') => {
   reserveNotification.mockClear();
   if (templateId === 'fallback') {
     generateMessage.mockRejectedValueOnce(new Error('Could not read notification context'));
@@ -109,7 +110,7 @@ test.each([
   const user = {
     id: 42,
     full_name: 'Dương Anh Đức',
-    lang: 'vi',
+    lang,
     medical_conditions: ['Tiểu đường'],
     no_glucose_today: true,
   };
@@ -152,7 +153,7 @@ test.each([
     ([, notification]) => notification.type === 'reminder_morning_summary'
   )?.[1];
   expect(reminder).toMatchObject({
-    title: '☀️ Theo dõi sức khỏe buổi sáng',
+    title: lang === 'vi' ? '☀️ Theo dõi sức khỏe buổi sáng' : 'Morning health update',
     body,
   });
   expect(reminder.data.templateId).toBe(templateId === 'fallback' ? undefined : templateId);

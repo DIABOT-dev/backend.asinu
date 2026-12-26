@@ -318,20 +318,19 @@ async function runMorningSummary(pool, hour, minute) {
       });
       contentMetadata = { templateId: msg.templateId, topic: msg.topic || null };
       body = msg.text;
-      if (
-        lang === 'vi' &&
-        [
-          'morning_symptom_worsening',
-          'morning_symptom_stable',
-          'morning_symptom_improving',
-          'morning_has_condition',
-          'morning_consecutive_tired',
-          'morning_streak_good',
-          'morning_high_severity',
-        ].includes(msg.templateId)
-      ) {
+      const includesTasks = [
+        'morning_symptom_worsening',
+        'morning_symptom_stable',
+        'morning_symptom_improving',
+        'morning_has_condition',
+        'morning_consecutive_tired',
+        'morning_streak_good',
+        'morning_high_severity',
+      ].includes(msg.templateId);
+      if (includesTasks && lang === 'vi') {
         title = t('notification.morning.health_tracking_title', lang);
-      } else {
+      }
+      if (!includesTasks) {
         body += t('notification.morning.still_to_do', lang, { tasks: taskList });
       }
     } catch {

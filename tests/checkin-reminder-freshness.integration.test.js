@@ -106,21 +106,76 @@ describeDatabase('queued check-in reminders revalidate real patient state', () =
     expect(await deliverNotification(pool, saved.notificationId)).toEqual({ ok: true });
     expect(sendPushNotification).toHaveBeenCalledTimes(1);
   });
-  test.each([0, 1])(
-    'the scheduler acknowledges a completed result and records miss %i correctly',
-    async (misses) => {
-      const session = await checkin({ completed: true });
+  test.each([
+    {
+      flowState: 'follow_up',
+      title: '💚 Tiếp tục cập nhật sức khỏe',
+      message: 'Bạn Fixture ơi, phần đánh giá sức khỏe trước đó vẫn chưa hoàn thành. Khi thuận tiện, hãy mở Asinu và trả lời tiếp để Asinu hiểu rõ hơn tình trạng sức khỏe của bạn nhé!',
+    },
+    {
+      flowState: 'high_alert',
+      title: '💚 Tiếp tục theo dõi sức khỏe',
+      message: 'Bạn Fixture ơi, phần đánh giá sức khỏe trước đó vẫn chưa hoàn thành. Hãy mở Asinu và tiếp tục cập nhật tình trạng hiện tại để Asinu theo dõi sức khỏe của bạn tốt hơn nhé!',
+    },
+  ])(
+    'the first reminder for an unfinished $flowState assessment uses the matching personalized copy',
+    async ({ flowState, title, message }) => {
+      const session = await checkin();
       await pool.query(
-        "UPDATE health_checkins SET next_checkin_at=NOW()-INTERVAL '1 minute',no_response_count=$2 WHERE id=$1",
-        [session.id, misses]
+        "UPDATE health_checkins SET next_checkin_at=NOW()-INTERVAL '1 minute',no_response_count=0,flow_state=$2 WHERE id=$1",
+        [session.id, flowState]
       );
       expect(await runCheckinFollowUps(pool)).toMatchObject({ total: 1, sent: 1 });
-      const message = (
-        await pool.query('SELECT title,message FROM notifications WHERE user_id=$1', [userId])
-      ).rows[0];
-      expect(message.title).toBe('Asinu hỏi thăm lại');
-      expect(message.message).toContain('đã ghi nhận');
-      expect(message.message).not.toMatch(/chưa hoàn tất|chưa xong/);
+      const { rows } = await pool.query(
+        'SELECT type,title,message FROM notifications WHERE user_id=$1',
+        [userId]
+      );
+      expect(rows).toEqual([{ type: 'checkin_followup', title, message }]);
+    }
+  );
+  test.each([
+    {
+      flowState: 'follow_up',
+      misses: 0,
+      type: 'checkin_followup',
+      title: '💚 Asinu hỏi thăm sức khỏe',
+      message: 'Bạn Fixture ơi, hiện tại bạn cảm thấy thế nào so với lần đánh giá sức khỏe trước? Hãy cập nhật tình trạng hiện tại để Asinu tiếp tục theo dõi nhé!',
+    },
+    {
+      flowState: 'high_alert',
+      misses: 0,
+      type: 'checkin_followup',
+      title: '💚 Asinu hỏi thăm sức khỏe',
+      message: 'Bạn Fixture ơi, tình trạng sức khỏe được ghi nhận lần trước vẫn cần tiếp tục theo dõi. Hiện tại bạn cảm thấy thế nào rồi? Hãy cập nhật để Asinu tiếp tục đồng hành và theo dõi sức khỏe nhé!',
+    },
+    {
+      flowState: 'follow_up',
+      misses: 1,
+      type: 'checkin_followup_urgent',
+      title: '💚 Asinu hỏi thăm sức khỏe',
+      message: 'Bạn Fixture ơi, Asinu vẫn đang chờ thông tin sức khỏe mới từ bạn. Hiện tại bạn cảm thấy thế nào rồi? Hãy dành chút thời gian cập nhật để Asinu tiếp tục theo dõi nhé!',
+    },
+    {
+      flowState: 'high_alert',
+      misses: 1,
+      type: 'checkin_followup_urgent',
+      title: '💚 Nhắc cập nhật tình trạng sức khỏe',
+      message: 'Bạn Fixture ơi, tình trạng sức khỏe lần trước vẫn cần được theo dõi và Asinu chưa nhận được thông tin cập nhật. Hiện tại bạn cảm thấy thế nào rồi? Hãy dành chút thời gian cập nhật sức khỏe nhé!',
+    },
+  ])(
+    'the scheduler uses the matching completed $flowState assessment copy after $misses prior misses',
+    async ({ flowState, misses, type, title, message }) => {
+      const session = await checkin({ completed: true });
+      await pool.query(
+        "UPDATE health_checkins SET next_checkin_at=NOW()-INTERVAL '1 minute',no_response_count=$2,flow_state=$3 WHERE id=$1",
+        [session.id, misses, flowState]
+      );
+      expect(await runCheckinFollowUps(pool)).toMatchObject({ total: 1, sent: 1 });
+      const { rows } = await pool.query(
+        'SELECT type,title,message FROM notifications WHERE user_id=$1',
+        [userId]
+      );
+      expect(rows).toEqual([{ type, title, message }]);
       expect(
         (
           await pool.query('SELECT no_response_count FROM health_checkins WHERE id=$1', [

@@ -43,6 +43,7 @@ const { testNotificationHandler } = require('../src/controllers/notification.con
 const { sendAndSave } = require('../src/services/notification/basic.notification.service');
 const { dispatch } = require('../src/core/notification/notification.orchestrator');
 const { saveInAppNotification } = require('../src/services/notification/notification.service');
+const { getPreferences, updatePreferences } = require('../src/services/notification/smart.schedule.service');
 const {
   reserveNotification,
   deliverNotification,
@@ -515,6 +516,51 @@ describeDatabase(
       );
       await deliverNotification(pool, row.notificationId);
       expect(sendPushNotification).not.toHaveBeenCalled();
+    });
+    test('saving individual switches suppresses only those templates and cancels their queued pushes', async () => {
+      await optIn();
+      const disabledAfternoon = message({ templateId: 'afternoon_has_symptom' }, 'reminder_afternoon');
+      const queued = await reserveNotification(pool, disabledAfternoon);
+      expect(queued).toEqual(expect.objectContaining({ existing: false }));
+
+      await Promise.all([
+        updatePreferences(pool, userId, { reminder_templates: { morning_checkin: false } }),
+        updatePreferences(pool, userId, { reminder_templates: { afternoon_has_symptom: false } }),
+      ]);
+      expect(await getPreferences(pool, userId, { refreshInferred: false })).toMatchObject({
+        reminders_enabled: true,
+        reminder_templates: { morning_checkin: false, afternoon_has_symptom: false },
+      });
+
+      await due(queued.notificationId);
+      await expect(deliverNotification(pool, queued.notificationId)).resolves.toMatchObject({
+        ok: false,
+        skipped: true,
+      });
+      expect(sendPushNotification).not.toHaveBeenCalled();
+      const { rows: [cancelled] } = await pool.query(
+        'SELECT state FROM notification_push_outbox WHERE notification_id = $1',
+        [queued.notificationId]
+      );
+      expect(cancelled.state).toBe('CANCELLED');
+
+      await expect(reserveNotification(pool, message({}, 'morning_checkin'))).resolves.toBeNull();
+      await pool.query('DELETE FROM notifications WHERE user_id = $1', [userId]);
+      await expect(reserveNotification(pool, disabledAfternoon)).resolves.toBeNull();
+      expect(await inboxCount()).toBe(0);
+
+      await expect(reserveNotification(
+        pool, message({ templateId: 'afternoon_has_condition' }, 'reminder_afternoon')
+      )).resolves.toMatchObject({ existing: false });
+      await pool.query('DELETE FROM notifications WHERE user_id = $1', [userId]);
+      await expect(reserveNotification(pool, message({}, 'reminder_afternoon'))).resolves.toMatchObject({
+        existing: false,
+      });
+
+      await updatePreferences(pool, userId, { reminder_templates: { morning_checkin: true } });
+      expect(await getPreferences(pool, userId, { refreshInferred: false })).toMatchObject({
+        reminder_templates: { morning_checkin: true, afternoon_has_symptom: false },
+      });
     });
     test('retry cancels deleted users and expired notifications', async () => {
       const row = await reserveNotification(pool, message({}, 'payment_failed'));

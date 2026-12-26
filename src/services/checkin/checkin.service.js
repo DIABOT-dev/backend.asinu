@@ -1861,6 +1861,7 @@ async function runMorningCheckin(pool, hour) {
        AND u.deleted_at IS NULL
        AND uop.onboarding_completed_at IS NOT NULL
        AND COALESCE(np.reminders_enabled, false) = true
+       AND np.reminder_templates -> 'morning_checkin' IS DISTINCT FROM 'false'::jsonb
        AND NOT EXISTS (
          SELECT 1 FROM health_checkins hc
          WHERE hc.user_id = u.id AND hc.session_date = $1

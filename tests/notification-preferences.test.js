@@ -4,6 +4,7 @@ const {
   getPreferences,
   updatePreferences,
 } = require('../src/services/notification/smart.schedule.service');
+const { updateNotificationPreferences } = require('../src/controllers/notification.controller');
 
 describe('notification preferences', () => {
   test('returns and persists the Health Feed preference independently', async () => {
@@ -45,12 +46,13 @@ describe('notification preferences', () => {
       effective_evening_hour: 21,
       effective_evening_time: '21:00',
       reminders_enabled: true,
+      reminder_templates: {},
     });
     pool.query.mockClear();
     await updatePreferences(pool, 42, { morning_time: '07:30', afternoon_time: '15:00' });
     expect(pool.query).not.toHaveBeenCalled();
     await updatePreferences(pool, 42, { evening_time: '23:59', reminders_enabled: false });
-    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('reminders_enabled'), [42, null, false, true, true, false]);
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('reminders_enabled'), [42, null, false, true, true, false, '{}']);
     expect(pool.query.mock.calls[0][0]).not.toMatch(/morning_time|afternoon_time|evening_time/);
   });
 
@@ -69,5 +71,20 @@ describe('notification preferences', () => {
     expect(pool.query.mock.calls[2][0]).toContain('INSERT INTO user_notification_preferences');
     expect(pool.query.mock.calls[2][0]).toContain('RETURNING');
     expect(pool.query).toHaveBeenCalledTimes(3);
+  });
+
+  test.each([
+    { fallback: false },
+    { fallback_diabetes: false },
+    { afternoon_default: 'false' },
+    ['morning_checkin'],
+    null,
+  ])('rejects invalid reminder template settings: %j', async (reminder_templates) => {
+    const pool = { query: jest.fn() };
+    const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+    await updateNotificationPreferences(pool, { user: { id: 42 }, body: { reminder_templates } }, res);
+
+    expect(res.status).toHaveBeenCalledWith(400);
+    expect(pool.query).not.toHaveBeenCalled();
   });
 });

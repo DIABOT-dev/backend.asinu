@@ -14,7 +14,7 @@ const PREFERENCE_COLUMNS = `morning_hour, evening_hour, water_hour,
   inferred_morning_hour, inferred_evening_hour, inferred_water_hour,
   morning_time, afternoon_time, evening_time,
   inferred_morning_time, inferred_afternoon_time, inferred_evening_time,
-  inferred_at, reminders_enabled, health_feed_enabled`;
+  inferred_at, reminders_enabled, health_feed_enabled, reminder_templates`;
 
 // Số log tối thiểu để infer (tránh kết luận từ quá ít data)
 const MIN_LOGS_MORNING = 5;
@@ -168,6 +168,7 @@ async function getPreferences(pool, userId, { refreshInferred = true } = {}) {
 
     reminders_enabled: p.reminders_enabled === true,
     health_feed_enabled: p.health_feed_enabled !== false,
+    reminder_templates: p.reminder_templates ?? {},
   };
 }
 
@@ -181,6 +182,7 @@ async function updatePreferences(
     water_hour,
     reminders_enabled,
     health_feed_enabled,
+    reminder_templates = {},
   }
 ) {
   const hasReminders = reminders_enabled !== undefined;
@@ -188,16 +190,17 @@ async function updatePreferences(
 
   const waterHour = foodAndWaterLoggingEnabled ? water_hour ?? null : null;
 
-  if (!hasReminders && !hasHealthFeed && waterHour == null) return;
+  if (!hasReminders && !hasHealthFeed && waterHour == null && !Object.keys(reminder_templates).length) return;
 
   await pool.query(
     `INSERT INTO user_notification_preferences
-       (user_id, water_hour, reminders_enabled, health_feed_enabled, updated_at)
-     VALUES ($1, $2, $3, $4, NOW())
+       (user_id, water_hour, reminders_enabled, health_feed_enabled, reminder_templates, updated_at)
+     VALUES ($1, $2, $3, $4, $7::jsonb, NOW())
      ON CONFLICT (user_id) DO UPDATE SET
        water_hour = COALESCE($2, user_notification_preferences.water_hour),
        reminders_enabled = CASE WHEN $5 THEN $3 ELSE user_notification_preferences.reminders_enabled END,
        health_feed_enabled = CASE WHEN $6 THEN $4 ELSE user_notification_preferences.health_feed_enabled END,
+       reminder_templates = user_notification_preferences.reminder_templates || EXCLUDED.reminder_templates,
        updated_at        = NOW()`,
     [
       userId,
@@ -206,6 +209,7 @@ async function updatePreferences(
       hasHealthFeed ? health_feed_enabled === true : true,
       hasReminders,
       hasHealthFeed,
+      JSON.stringify(reminder_templates),
     ]
   );
 }
