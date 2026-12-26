@@ -92,7 +92,7 @@ test.each([
   ['increasing', 'morning_symptom_worsening', `Bạn Đức ơi, gần đây tình trạng đau đầu xuất hiện thường xuyên hơn. ${dailyUpdateAdvice}`],
   ['stable', 'morning_symptom_stable', `Bạn Đức ơi, gần đây bạn có ghi nhận tình trạng đau đầu. ${dailyUpdateAdvice}`],
   ['decreasing', 'morning_symptom_improving', 'Bạn Đức ơi, tình trạng đau đầu đang có dấu hiệu cải thiện. Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên đo đường huyết hôm nay nhé!'],
-  [null, 'morning_has_condition', 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật tình trạng bệnh tiểu đường và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!'],
+  [null, 'morning_has_condition', 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật tình trạng tiểu đường và đừng quên đo đường huyết để Asinu tiếp tục theo dõi nhé!'],
   [null, 'morning_consecutive_tired', 'Bạn Đức ơi, Asinu ghi nhận bạn đã cảm thấy mệt mỏi trong 2 ngày liên tiếp. Hôm nay bạn đã thấy khỏe hơn chưa? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết nhé!'],
   [null, 'morning_streak_good', 'Thật vui khi Bạn Đức ghi nhận sức khỏe ổn định trong 3 ngày liên tiếp! Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên đo đường huyết hôm nay nhé!'],
   [null, 'morning_high_severity', 'Bạn Đức ơi, Asinu đặc biệt quan tâm đến tình trạng sức khỏe của bạn sau lần ghi nhận triệu chứng nghiêm trọng gần đây. Hôm nay bạn đã thấy khỏe hơn chưa? Hãy cập nhật tình trạng hiện tại và đừng quên đo đường huyết nhé!'],
@@ -159,7 +159,7 @@ test.each([
 });
 
 test.each([
-  ['afternoon_has_condition', 'glucose', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật các chỉ số và tình trạng sức khỏe để Asinu tiếp tục đồng hành cùng bạn trong việc theo dõi và quản lý bệnh tiểu đường nhé!'],
+  ['afternoon_has_condition', 'glucose', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Hãy cập nhật các chỉ số và tình trạng sức khỏe để Asinu tiếp tục đồng hành cùng bạn trong việc theo dõi và quản lý tiểu đường nhé!'],
   ['afternoon_has_symptom', 'glucose', 'Bạn Đức ơi, chiều nay tình trạng đau đầu của bạn đã khá hơn chưa? Hãy dành chút thời gian nghỉ ngơi và cập nhật sức khỏe để Asinu tiếp tục theo dõi nhé!'],
   ['afternoon_default', 'home', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên dành chút thời gian nghỉ ngơi, bổ sung nước và cập nhật tình trạng sức khỏe nếu cảm thấy không khỏe nhé!'],
   ['fallback_diabetes', 'glucose', 'Chiều nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên bổ sung nước và kiểm tra đường huyết theo lịch theo dõi hằng ngày nhé!'],
@@ -213,11 +213,11 @@ test.each([
 });
 
 test.each([
-  ['evening_has_condition', null, 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Trước khi nghỉ ngơi, hãy cập nhật tình trạng bệnh tiểu đường và đừng quên ghi chỉ số sức khỏe để Asinu tiếp tục theo dõi nhé!'],
-  ['evening_has_symptom', 'stable', 'Bạn Đức ơi, hôm nay tình trạng đau đầu của bạn đã khá hơn chưa? Trước khi nghỉ ngơi, hãy cập nhật sức khỏe và đừng quên ghi chỉ số sức khỏe để Asinu tiếp tục theo dõi nhé!'],
-  ['evening_improving', 'decreasing', 'Bạn Đức ơi, những ghi nhận sức khỏe gần đây đang cho thấy tín hiệu tích cực. Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên ghi chỉ số sức khỏe trước khi nghỉ ngơi nhé!'],
-  ['evening_default', null, 'Một ngày của Bạn Đức thế nào rồi? Trước khi nghỉ ngơi, đừng quên ghi chỉ số sức khỏe để Asinu có thêm thông tin theo dõi sức khỏe nhé!'],
-  ['fallback', null, 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên ghi chỉ số sức khỏe trước khi nghỉ ngơi để Asinu theo dõi sức khỏe đầy đủ hơn nhé!'],
+  ['evening_has_condition', null, 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Trước khi nghỉ ngơi, hãy cập nhật tình trạng tiểu đường và đừng quên ghi nhận các chỉ số sức khỏe để Asinu tiếp tục theo dõi nhé!'],
+  ['evening_has_symptom', 'stable', 'Bạn Đức ơi, hôm nay tình trạng đau đầu của bạn đã khá hơn chưa? Trước khi nghỉ ngơi, hãy cập nhật sức khỏe và đừng quên ghi nhận các chỉ số sức khỏe để Asinu tiếp tục theo dõi nhé!'],
+  ['evening_improving', 'decreasing', 'Bạn Đức ơi, những ghi nhận sức khỏe gần đây đang cho thấy tín hiệu tích cực. Hãy tiếp tục duy trì thói quen chăm sóc sức khỏe và đừng quên ghi nhận các chỉ số sức khỏe trước khi nghỉ ngơi nhé!'],
+  ['evening_default', null, 'Một ngày của Bạn Đức thế nào rồi? Trước khi nghỉ ngơi, đừng quên ghi nhận các chỉ số sức khỏe để Asinu có thêm thông tin theo dõi sức khỏe nhé!'],
+  ['fallback', null, 'Hôm nay sức khỏe của Bạn Đức thế nào rồi? Đừng quên ghi nhận các chỉ số sức khỏe trước khi nghỉ ngơi để Asinu theo dõi sức khỏe đầy đủ hơn nhé!'],
 ])('the Vietnamese evening reminder %s uses its title and exact message', async (templateId, trend, body) => {
   reserveNotification.mockClear();
   const isFallback = templateId === 'fallback';
@@ -265,6 +265,50 @@ test.each([
     data: { firstMissing: 'log' },
   });
   expect(reminder.data.templateId).toBe(isFallback ? undefined : templateId);
+});
+
+test.each([
+  {
+    hour: 8,
+    profile: { last_glucose: '', last_bp: null, daily_medication: 'Không' },
+    expected: 'đo đường huyết và đo huyết áp',
+  },
+  {
+    hour: 8,
+    profile: { last_glucose: 112, last_bp: '120/80', daily_medication: 'Có' },
+    expected: 'đo đường huyết (Lần gần nhất: 112), đo huyết áp (Lần gần nhất: 120/80) và cập nhật việc dùng thuốc',
+  },
+  {
+    hour: 21,
+    profile: { daily_medication: 'Có' },
+    expected: 'cập nhật việc dùng thuốc buổi tối và ghi nhận các chỉ số sức khỏe',
+  },
+])('the $hour:00 reminder formats the Vietnamese task list as $expected', async ({ hour, profile, expected }) => {
+  reserveNotification.mockClear();
+  generateMessage.mockRejectedValueOnce(new Error('Could not read notification context'));
+  const user = {
+    id: 42,
+    lang: 'vi',
+    medical_conditions: ['Tiểu đường', 'Tăng huyết áp'],
+    no_glucose_today: true,
+    no_bp_today: true,
+    no_medication_today: true,
+    no_evening_log: true,
+    ...profile,
+  };
+  const pool = {
+    query: jest.fn(async (sql) => ({
+      rows: /AS no_log_today|AS no_evening_log/.test(sql) ? [user] : [],
+    })),
+  };
+  const type = hour === 8 ? 'reminder_morning_summary' : 'reminder_evening_summary';
+
+  await runBasicNotifications(pool, hour, 0);
+
+  expect(reserveNotification).toHaveBeenCalledWith(pool, expect.objectContaining({
+    type,
+    body: expect.stringContaining(`${expected} `),
+  }));
 });
 
 test.each([22, 23, 0, 5])(

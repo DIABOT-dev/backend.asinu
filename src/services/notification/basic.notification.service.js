@@ -24,6 +24,15 @@ const { areHealthMetricRemindersEnabled } = require('./health-metric-reminders.p
 const { ROUTINE_REMINDER_HOURS } = require('./routine-reminder-times');
 
 const TZ = 'Asia/Ho_Chi_Minh';
+const vietnameseTaskList = new Intl.ListFormat('vi', { type: 'conjunction' });
+
+function formatTaskList(tasks, lang) {
+  return lang === 'vi' ? vietnameseTaskList.format(tasks) : tasks.join(', ');
+}
+
+function formatLastMeasurement(value, lang) {
+  return value == null || value === '' ? '' : t('notification.task.last_value', lang, { value });
+}
 
 // ─── Priority map ────────────────────────────────────────────────
 const TYPE_PRIORITY = {
@@ -280,15 +289,11 @@ async function runMorningSummary(pool, hour, minute) {
     // Build task list based on what user needs to do today
     const tasks = [];
     if (conditions.hasDiabetes && user.no_glucose_today) {
-      const last = user.last_glucose
-        ? t('notification.task.last_value', lang, { value: user.last_glucose })
-        : '';
+      const last = formatLastMeasurement(user.last_glucose, lang);
       tasks.push(t('notification.task.glucose', lang, { last }));
     }
     if (conditions.hasHypertension && user.no_bp_today) {
-      const last = user.last_bp
-        ? t('notification.task.last_value', lang, { value: user.last_bp })
-        : '';
+      const last = formatLastMeasurement(user.last_bp, lang);
       tasks.push(t('notification.task.blood_pressure', lang, { last }));
     }
     if (!await isV21MedicationUser(pool, user.id) && hasDailyMedication(user.daily_medication) && user.no_medication_today) {
@@ -301,7 +306,7 @@ async function runMorningSummary(pool, hour, minute) {
     // Skip if nothing to remind
     if (tasks.length === 0) continue;
 
-    const taskList = tasks.join(', ');
+    const taskList = formatTaskList(tasks, lang);
     let title = t('push.reminder_log_morning_title', lang);
 
     // Personalized body from Intelligence Layer
@@ -477,6 +482,7 @@ async function runEveningSummary(pool, hour, minute) {
 
     if (tasks.length === 0) continue;
 
+    const taskList = formatTaskList(tasks, lang);
     const title = t(
       lang === 'vi' ? 'notification.evening.health_tracking_title' : 'push.reminder_log_evening_title',
       lang
@@ -487,7 +493,7 @@ async function runEveningSummary(pool, hour, minute) {
     let contentMetadata = {};
     try {
       const msg = await generateMessage(pool, user.id, 'evening', user, {
-        tasks: tasks.join(', '),
+        tasks: taskList,
       });
       contentMetadata = { templateId: msg.templateId, topic: msg.topic || null };
       body = lang === 'vi' ? msg.text : msg.text + ' 🌙';
@@ -496,7 +502,7 @@ async function runEveningSummary(pool, hour, minute) {
       // Avoid quoting an unstructured or stale triage summary as a symptom.
       body = t('notification.evening.fallback_no_data', lang, {
         CallName,
-        tasks: tasks.join(', '),
+        tasks: taskList,
       });
     }
 

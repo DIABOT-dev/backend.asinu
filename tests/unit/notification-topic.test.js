@@ -54,9 +54,9 @@ describe('notification topics preserve the difference between diseases and sympt
   });
 
   test.each([
-    ['morning', 'cập nhật tình trạng bệnh tiểu đường'],
-    ['afternoon', 'theo dõi và quản lý bệnh tiểu đường'],
-    ['evening', 'cập nhật tình trạng bệnh tiểu đường'],
+    ['morning', 'cập nhật tình trạng tiểu đường'],
+    ['afternoon', 'theo dõi và quản lý tiểu đường'],
+    ['evening', 'cập nhật tình trạng tiểu đường'],
   ])(
     '%s uses a dedicated diabetes monitoring message',
     async (trigger, wording) => {
@@ -65,7 +65,7 @@ describe('notification topics preserve the difference between diseases and sympt
         clusters: [symptom({ cluster_key: 'tiu_ng', display_name: 'Tiểu đường' })],
       });
       const message = await intelligence.generateMessage(pool, 42, trigger, user, {
-        tasks: 'ghi chỉ số sức khỏe',
+        tasks: 'ghi nhận các chỉ số sức khỏe',
       });
       expect(message.templateId).toBe(`${trigger}_has_condition`);
       expect(message.text).toContain(wording);
@@ -81,12 +81,17 @@ describe('notification topics preserve the difference between diseases and sympt
   );
 
   test.each([
-    ['Tiểu đường', 'bệnh tiểu đường'],
-    ['Tiền tiểu đường', 'tình trạng tiền tiểu đường'],
-    ['Cao huyết áp', 'tình trạng tăng huyết áp'],
-    ['Đau dạ dày', 'tình trạng đau dạ dày'],
+    ['Tiểu đường', 'tiểu đường'],
+    ['Tiền tiểu đường', 'tiền tiểu đường'],
+    ['Cao huyết áp', 'tăng huyết áp'],
+    ['Bệnh tim', 'bệnh tim'],
+    ['Mỡ máu cao', 'mỡ máu cao'],
+    ['Rối loạn tiền đình', 'rối loạn tiền đình'],
+    ['Đau dạ dày', 'đau dạ dày'],
+    ['Bệnh gút', 'bệnh gút'],
+    ['Tình trạng khác đã khai báo', 'sức khỏe đã khai báo'],
   ])(
-    'condition %s has context-specific wording, not a blind disease prefix',
+    'condition %s renders its standardized label',
     async (condition, label) => {
       const message = await intelligence.generateMessage(
         poolFor({ medical: [condition] }),
@@ -94,8 +99,8 @@ describe('notification topics preserve the difference between diseases and sympt
         'afternoon',
         user
       );
-      expect(message.text).toContain(label);
-      expect(message.text).not.toContain('bệnh đau');
+      expect(message.context.topCondition.display_name).toBe(label);
+      expect(message.text).toContain(`theo dõi và quản lý ${label} nhé!`);
     }
   );
 
@@ -341,7 +346,7 @@ describe('re-engagement respects typed health context', () => {
       });
       const result = await reengagement.generateReengagementMessage(pool, 42, user);
       expect(result.message.templateId).toBe('reengage_condition');
-      expect(result.message.text).toContain('theo dõi bệnh tiểu đường');
+      expect(result.message.text).toContain('theo dõi tiểu đường');
       expect(result.message.text).not.toMatch(/còn không|vẫn còn|còn kéo dài/);
       expect(result.message.topic.kind).toBe('medical_condition');
     }
@@ -366,11 +371,13 @@ describe('re-engagement respects typed health context', () => {
 });
 
 describe('medication reminder wording records instructions rather than inventing a treatment', () => {
-  test.each(['medication', 'evening_medication'])(
+  test.each([
+    ['medication', 'cập nhật việc dùng thuốc'],
+    ['evening_medication', 'cập nhật việc dùng thuốc buổi tối'],
+  ])(
     '%s copy is record-only in both languages',
-    (key) => {
-      expect(t(`notification.task.${key}`, 'vi')).toContain('ghi nhận');
-      expect(t(`notification.task.${key}`, 'vi')).toContain('theo hướng dẫn đã có');
+    (key, wording) => {
+      expect(t(`notification.task.${key}`, 'vi')).toBe(wording);
       expect(t(`notification.task.${key}`, 'en')).toContain('record');
       expect(t(`notification.task.${key}`, 'en')).toContain('existing instructions');
     }
